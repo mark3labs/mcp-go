@@ -35,8 +35,8 @@ func (s *MCPServer) handleMessage(
 
 	// Syntax validation pass: check member names before typed unmarshalling.
 	// This ensures invalid JSON-RPC envelope members return INVALID_REQUEST,
-	// not PARSE_ERROR.
-	if err := json.Valid(message); err != nil {
+	// not PARSE_ERROR. But first, verify the JSON is well-formed.
+	if !json.Valid(message) {
 		return createErrorResponse(
 			nil,
 			mcp.PARSE_ERROR,
