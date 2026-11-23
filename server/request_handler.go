@@ -30,13 +30,44 @@ func (s *MCPServer) handleMessage(
 	ctx = context.WithValue(ctx, serverKey{}, s)
 	var err *requestError
 
+	ctx = context.WithValue(ctx, serverKey{}, s)
+	var err *requestError
+
+	// Syntax validation pass: check member names before typed unmarshalling.
+	// This ensures invalid JSON-RPC envelope members return INVALID_REQUEST,
+	// not PARSE_ERROR.
+	if err := json.Valid(message); err != nil {
+		return createErrorResponse(
+			nil,
+			mcp.PARSE_ERROR,
+			"Failed to parse message",
+		)
+	}
+
+	protocolMethods := protocolDefinedMethods()
+	if err := validateProtocolMemberNames(message, protocolMethods); err != nil {
+		// Extract ID for error response if possible, without full unmarshalling
+		var baseID any
+		var idStruct struct {
+			ID any `json:"id,omitempty"`
+		}
+		if json.Unmarshal(message, &idStruct) == nil {
+			baseID = idStruct.ID
+		}
+		return createErrorResponse(
+			baseID,
+			mcp.INVALID_REQUEST,
+			err.Error(),
+		)
+	}
+
 	type envelope struct {
 		JSONRPC string          `json:"jsonrpc"`
 		Method  mcp.MCPMethod   `json:"method"`
 		RawID   json.RawMessage `json:"id,omitempty"`
 		Result  json.RawMessage `json:"result,omitempty"`
 		Error   json.RawMessage `json:"error,omitempty"`
-	}
+	} (fix: allow custom methods to have arbitrary param names)
 	var baseMessage struct {
 		envelope
 		Params struct {
@@ -89,15 +120,6 @@ func (s *MCPServer) handleMessage(
 		if value, ok := baseMessage.ID.(int64); ok && value >= -9007199254740991 && value <= 9007199254740991 {
 			baseMessage.ID = float64(value)
 		}
-	}
-
-	// encoding/json would also accept "Method" or "paramſ" here.
-	if err := validateProtocolMemberNames(message); err != nil {
-		return createErrorResponse(
-			baseMessage.ID,
-			mcp.INVALID_REQUEST,
-			err.Error(),
-		)
 	}
 
 	// encoding/json would also accept "Method" or "paramſ" here.
