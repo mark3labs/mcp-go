@@ -3643,6 +3643,8 @@ func (s *MCPServer) cancelTask(ctx context.Context, taskID string, rejectTermina
 }
 
 // cancelTaskEntry records a cancellation and invokes observers after unlocking.
+// TODO: When integrating #1388, update its shutdown callback to call
+// s.cancelTaskEntry(hookCtx, entry, "Task cancelled by server shutdown", false).
 func (s *MCPServer) cancelTaskEntry(ctx context.Context, entry *taskEntry, message string, rejectTerminal bool) error {
 	s.tasksMu.Lock()
 

@@ -242,8 +242,12 @@ func TestTaskInputRequired_RegularToolRoundTrip(t *testing.T) {
 		return e == nil && got.Status == mcp.TaskStatusCompleted
 	}, 5*time.Second, 10*time.Millisecond)
 
-	result, e := srv.handleTaskResult(ctx, 6, mcp.TaskResultRequest{Params: mcp.TaskResultParams{TaskId: taskID}})
+	completed, e := srv.handleGetTask(ctx, 6, mcp.GetTaskRequest{Params: mcp.GetTaskParams{TaskId: taskID}})
 	require.Nil(t, e)
+	require.Equal(t, mcp.TaskStatusCompleted, completed.Status)
+	require.NotEmpty(t, completed.TaskResult)
+	var result mcp.CallToolResult
+	require.NoError(t, json.Unmarshal(completed.TaskResult, &result))
 	require.False(t, result.IsError)
 	require.Len(t, result.Content, 1)
 	text, ok := result.Content[0].(mcp.TextContent)
@@ -440,7 +444,7 @@ func TestTaskInputRequired_CancelWhileParked(t *testing.T) {
 	assert.False(t, resumed.Load(), "handler must not resume after cancellation")
 }
 
-// TestTaskInputRequired_SlotFreedOnExpiry verifies that cancelling a task
+// TestTaskInputRequired_SlotFreedOnExpiry verifies that TTL cleanup of a task
 // parked in input_required frees its concurrency slot.
 func TestTaskInputRequired_SlotFreedOnExpiry(t *testing.T) {
 	srv := NewMCPServer("test", "1.0.0",
@@ -465,7 +469,12 @@ func TestTaskInputRequired_SlotFreedOnExpiry(t *testing.T) {
 		Params: mcp.CallToolParams{Name: "ask"},
 	})
 	require.Nil(t, reqErr)
-	taskID := created.(*mcp.CreateTaskResult).Task.TaskId
+	task, ok := created.(*mcp.CreateTaskResult)
+	require.True(t, ok, "got %T", created)
+	taskID := task.Task.TaskId
+	entry, err := srv.getTaskEntry(ctx, taskID)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = srv.cancelTaskEntry(ctx, entry, "test cleanup", false) })
 
 	// Wait until parked in input_required (slot is held).
 	require.Eventually(t, func() bool {
@@ -473,19 +482,27 @@ func TestTaskInputRequired_SlotFreedOnExpiry(t *testing.T) {
 		return e == nil && got.Status == mcp.TaskStatusInputRequired
 	}, 5*time.Second, 10*time.Millisecond)
 
-	// Cancel the parked task, the executor must free the slot.
-	_, e := srv.handleCancelTask(ctx, 3, mcp.CancelTaskRequest{Params: mcp.CancelTaskParams{TaskId: taskID}})
-	require.Nil(t, e)
+	// Exercise TTL cleanup immediately, without waiting for a wall-clock timer.
+	srv.scheduleTaskCleanup(taskID, entry, 0)
+	srv.tasksMu.RLock()
+	assert.NotContains(t, srv.tasks, taskID)
+	assert.Contains(t, srv.expiredTasks, taskID)
+	srv.tasksMu.RUnlock()
+	_, reqErr = srv.handleGetTask(ctx, 3, mcp.GetTaskRequest{Params: mcp.GetTaskParams{TaskId: taskID}})
+	require.NotNil(t, reqErr)
+	assert.Contains(t, reqErr.err.Error(), "expired")
 
-	// A new task must now be creatable despite the 1-task limit.
 	require.Eventually(t, func() bool {
-		c2, re := srv.handleToolCall(ctx, 4, mcp.CallToolRequest{Params: mcp.CallToolParams{Name: "ask"}})
-		if re != nil {
-			return false
-		}
-		_, ok := c2.(*mcp.CreateTaskResult)
-		return ok
-	}, 5*time.Second, 10*time.Millisecond, "concurrency slot must be freed after the parked task is cancelled")
+		srv.tasksMu.RLock()
+		defer srv.tasksMu.RUnlock()
+		return srv.activeTasks == 0
+	}, 5*time.Second, 10*time.Millisecond, "TTL cleanup must free the parked task's concurrency slot")
+	created, reqErr = srv.handleToolCall(ctx, 4, mcp.CallToolRequest{Params: mcp.CallToolParams{Name: "ask"}})
+	require.Nil(t, reqErr, "a replacement task must start despite the one-task limit")
+	replacement, ok := created.(*mcp.CreateTaskResult)
+	require.True(t, ok, "got %T", created)
+	assert.NotEmpty(t, replacement.Task.TaskId)
+	t.Cleanup(func() { _ = srv.cancelTask(ctx, replacement.Task.TaskId, false) })
 }
 
 // TestTaskInputRequired_LegacyFailsCleanly verifies a legacy client on the task
