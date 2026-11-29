@@ -977,6 +977,78 @@ func TestTaskAugmentedToolCall_TasksCancelStopsHandler(t *testing.T) {
 	}
 }
 
+func TestRegularToolAsTaskChecksStateBeforeRound(t *testing.T) {
+	tests := []struct {
+		name     string
+		status   mcp.TaskStatus
+		wantCall bool
+	}{
+		{name: "live task", status: mcp.TaskStatusCompleted, wantCall: true},
+		{name: "cancelled task", status: mcp.TaskStatusCancelled},
+		{name: "expired task", status: mcp.TaskStatusCancelled},
+		{name: "completed task", status: mcp.TaskStatusCompleted},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ready := make(chan struct{})
+			release := make(chan struct{})
+			var releaseOnce sync.Once
+			resume := func() { releaseOnce.Do(func() { close(release) }) }
+			srv := NewMCPServer("test", "1.0.0", WithTasksExtension(),
+				WithToolHandlerMiddleware(func(next ToolHandlerFunc) ToolHandlerFunc {
+					close(ready)
+					<-release
+					return next
+				}))
+			ctx := buildModernContext(t.Context(), srv)
+			entry, err := srv.createTask(ctx, "round-guard", "work", nil, nil)
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				_ = srv.cancelTaskEntry(ctx, entry, "test cleanup", false)
+				resume()
+			})
+			var called atomic.Bool
+			returned := make(chan struct{})
+			go func() {
+				defer close(returned)
+				srv.executeRegularToolAsTask(ctx, entry, ServerTool{
+					Tool: mcp.NewTool("work", mcp.WithTaskSupport(mcp.TaskSupportOptional)),
+					Handler: func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+						called.Store(true)
+						return mcp.NewToolResultText("done"), nil
+					},
+				}, mcp.CallToolRequest{Params: mcp.CallToolParams{Name: "work"}})
+			}()
+			select {
+			case <-ready:
+			case <-time.After(5 * time.Second):
+				t.Fatal("worker did not reach middleware setup")
+			}
+			switch tt.name {
+			case "cancelled task":
+				_, reqErr := srv.handleCancelTask(ctx, 1, mcp.CancelTaskRequest{Params: mcp.CancelTaskParams{TaskId: entry.task.TaskId}})
+				require.Nil(t, reqErr)
+			case "expired task":
+				srv.scheduleTaskCleanup(entry.task.TaskId, entry, 0)
+			case "completed task":
+				srv.completeTask(entry, mcp.NewToolResultText("already done"), nil)
+			}
+			resume()
+			select {
+			case <-returned:
+			case <-time.After(5 * time.Second):
+				t.Fatal("worker did not exit")
+			}
+			assert.Equal(t, tt.wantCall, called.Load())
+			srv.tasksMu.RLock()
+			assert.Equal(t, tt.status, entry.task.Status)
+			assert.True(t, entry.completed)
+			assert.Zero(t, srv.activeTasks)
+			srv.tasksMu.RUnlock()
+		})
+	}
+}
+
 // TestTaskCancelledBeforeWorkerStarts verifies that a task cancelled through
 // tasks/cancel before its worker registers a cancel func never runs its handler.
 func TestTaskCancelledBeforeWorkerStarts(t *testing.T) {

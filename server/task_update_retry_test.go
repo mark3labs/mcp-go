@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -12,6 +13,104 @@ import (
 
 	"github.com/mark3labs/mcp-go/mcp"
 )
+
+func TestUpdateTask_DecodesAnswersBeforeCommitting(t *testing.T) {
+	tests := []struct {
+		name    string
+		request mcp.InputRequest
+		valid   json.RawMessage
+		invalid json.RawMessage
+	}{
+		{name: "elicitation", request: mcp.NewElicitationInputRequest(mcp.ElicitationParams{Mode: mcp.ElicitationModeForm, Message: "Continue?"}),
+			valid: json.RawMessage(`{"action":"accept","content":{"approved":true}}`), invalid: json.RawMessage("42")},
+		{name: "sampling", request: mcp.NewSamplingInputRequest(mcp.CreateMessageParams{}),
+			valid: json.RawMessage(`{"role":"assistant","content":{"type":"text","text":"done"},"model":"test"}`), invalid: json.RawMessage("false")},
+		{name: "roots", request: mcp.NewRootsInputRequest(),
+			valid: json.RawMessage(`{"roots":[{"uri":"file:///workspace"}]}`), invalid: json.RawMessage(`{"roots":42}`)},
+	}
+	for _, tt := range tests {
+		for _, initial := range []string{"no accepted answers", "previously accepted answer"} {
+			t.Run(tt.name+"/"+initial, func(t *testing.T) {
+				srv := NewMCPServer("test", "1.0.0", WithTasksExtension())
+				ctx := buildModernContext(t.Context(), srv)
+				entry, err := srv.createTask(ctx, "decode-before-commit", "work", nil, nil)
+				require.NoError(t, err)
+				t.Cleanup(func() { _ = srv.cancelTaskEntry(ctx, entry, "test cleanup", false) })
+				srv.tasksMu.Lock()
+				entry.task.Status = mcp.TaskStatusInputRequired
+				entry.inputRequests = mcp.InputRequests{"A": tt.request, "B": tt.request}
+				if initial == "previously accepted answer" {
+					entry.inputResponses = answerFor("prior")
+				}
+				originalTask := entry.task
+				originalRequests := maps.Clone(entry.inputRequests)
+				originalResponses := maps.Clone(entry.inputResponses)
+				srv.tasksMu.Unlock()
+				update := func(responses map[string]json.RawMessage) mcp.JSONRPCMessage {
+					wire, err := json.Marshal(map[string]any{
+						"jsonrpc": "2.0", "id": 1, "method": mcp.MethodTasksUpdate,
+						"params": map[string]any{"taskId": entry.task.TaskId, "_meta": modernTaskMeta(), "inputResponses": responses},
+					})
+					require.NoError(t, err)
+					return srv.HandleMessage(ctx, wire)
+				}
+				response := update(map[string]json.RawMessage{"A": tt.valid, "B": tt.invalid})
+				rejected, ok := response.(mcp.JSONRPCError)
+				require.True(t, ok, "malformed update must be rejected, got %T", response)
+				assert.Equal(t, mcp.INVALID_PARAMS, rejected.Error.Code)
+				assert.Contains(t, rejected.Error.Message, string(tt.request.Method))
+				srv.tasksMu.RLock()
+				assert.Equal(t, originalTask, entry.task)
+				assert.Equal(t, originalRequests, entry.inputRequests)
+				assert.Equal(t, originalResponses, entry.inputResponses, "a rejected update must not commit any answer")
+				srv.tasksMu.RUnlock()
+				select {
+				case <-entry.inputReady:
+					t.Error("rejected update must not signal resume")
+				default:
+				}
+
+				response = update(map[string]json.RawMessage{"A": tt.valid, "unknown": tt.invalid})
+				require.IsType(t, mcp.JSONRPCResponse{}, response)
+				srv.tasksMu.RLock()
+				assert.Equal(t, mcp.TaskStatusInputRequired, entry.task.Status)
+				assert.Equal(t, mcp.InputRequests{"B": tt.request}, entry.inputRequests)
+				accepted := entry.inputResponses["A"]
+				assert.NotContains(t, entry.inputResponses, "unknown")
+				srv.tasksMu.RUnlock()
+				switch tt.request.Method {
+				case mcp.MethodElicitationCreate:
+					assert.NotNil(t, accepted.Elicitation)
+				case mcp.MethodSamplingCreateMessage:
+					assert.NotNil(t, accepted.Sampling)
+				case mcp.MethodListRoots:
+					assert.NotNil(t, accepted.Roots)
+				}
+				select {
+				case <-entry.inputReady:
+					t.Error("partial update must not signal resume")
+				default:
+				}
+
+				response = update(map[string]json.RawMessage{"A": tt.invalid, "B": tt.valid})
+				require.IsType(t, mcp.JSONRPCResponse{}, response, "corrected B must be accepted and already-answered A ignored")
+				srv.tasksMu.RLock()
+				assert.Equal(t, mcp.TaskStatusWorking, entry.task.Status)
+				assert.Empty(t, entry.inputRequests)
+				assert.Equal(t, accepted, entry.inputResponses["A"], "duplicate must not replace an accepted answer")
+				if initial == "previously accepted answer" {
+					assert.Equal(t, originalResponses["prior"], entry.inputResponses["prior"])
+				}
+				srv.tasksMu.RUnlock()
+				select {
+				case <-entry.inputReady:
+				default:
+					t.Error("all valid answers must signal resume")
+				}
+			})
+		}
+	}
+}
 
 func TestUpdateTask_RequiresInputResponsesObject(t *testing.T) {
 	tests := []struct {

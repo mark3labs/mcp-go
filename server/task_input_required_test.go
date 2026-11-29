@@ -14,6 +14,67 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestGetTaskHookCannotChangePendingInputs(t *testing.T) {
+	hooks := &Hooks{}
+	var hookResult *mcp.GetTaskResult
+	hooks.AddAfterGetTask(func(_ context.Context, _ any, _ *mcp.GetTaskRequest, result *mcp.GetTaskResult) {
+		hookResult = result
+		delete(result.InputRequests, "B")
+	})
+	srv := NewMCPServer("test", "1.0.0", WithTasksExtension(), WithHooks(hooks))
+	ctx := buildModernContext(t.Context(), srv)
+	entry, err := srv.createTask(ctx, "pending-snapshot", "work", nil, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = srv.cancelTaskEntry(ctx, entry, "test cleanup", false) })
+	srv.tasksMu.Lock()
+	entry.task.Status = mcp.TaskStatusInputRequired
+	entry.inputRequests = mcp.InputRequests{
+		"A": mcp.NewElicitationInputRequest(mcp.ElicitationParams{Mode: mcp.ElicitationModeForm, Message: "First answer?"}),
+		"B": mcp.NewElicitationInputRequest(mcp.ElicitationParams{Mode: mcp.ElicitationModeForm, Message: "Second answer?"}),
+	}
+	srv.tasksMu.Unlock()
+	wire, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": mcp.MethodTasksGet,
+		"params": map[string]any{"taskId": entry.task.TaskId, "_meta": modernTaskMeta()},
+	})
+	require.NoError(t, err)
+	response := srv.HandleMessage(ctx, wire)
+	require.IsType(t, mcp.JSONRPCResponse{}, response)
+	require.NotNil(t, hookResult)
+	assert.Contains(t, hookResult.InputRequests, "A")
+	assert.NotContains(t, hookResult.InputRequests, "B")
+
+	_, reqErr := srv.handleUpdateTask(ctx, 2, mcp.UpdateTaskRequest{
+		Params: mcp.UpdateTaskParams{TaskId: entry.task.TaskId, InputResponses: answerFor("A")},
+	})
+	require.Nil(t, reqErr)
+	srv.tasksMu.RLock()
+	assert.Equal(t, mcp.TaskStatusInputRequired, entry.task.Status)
+	assert.Len(t, entry.inputRequests, 1)
+	assert.Contains(t, entry.inputRequests, "B", "the hook must not remove a task's outstanding input")
+	srv.tasksMu.RUnlock()
+	assert.Contains(t, hookResult.InputRequests, "A", "updates must not change the earlier response snapshot")
+	select {
+	case <-entry.inputReady:
+		t.Error("task must not resume until B is answered")
+	default:
+	}
+
+	_, reqErr = srv.handleUpdateTask(ctx, 3, mcp.UpdateTaskRequest{
+		Params: mcp.UpdateTaskParams{TaskId: entry.task.TaskId, InputResponses: answerFor("B")},
+	})
+	require.Nil(t, reqErr)
+	srv.tasksMu.RLock()
+	assert.Equal(t, mcp.TaskStatusWorking, entry.task.Status)
+	assert.Empty(t, entry.inputRequests)
+	srv.tasksMu.RUnlock()
+	select {
+	case <-entry.inputReady:
+	default:
+		t.Error("task must resume once both inputs are answered")
+	}
+}
+
 // taskInputSelectContext pauses select evaluation until the test has queued an
 // answer and, optionally, expired the task.
 type taskInputSelectContext struct {
