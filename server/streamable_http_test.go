@@ -2749,6 +2749,40 @@ func TestStreamableHTTP_Delete(t *testing.T) {
 	assert.Equal(t, sessionID, hookSession.SessionID())
 }
 
+func TestStreamableHTTP_DefaultSessionRejectsDelete(t *testing.T) {
+	testServer := httptest.NewServer(NewStreamableHTTPServer(NewMCPServer("test-mcp-server", "1.0")))
+	defer testServer.Close()
+	sessionID := establishLegacySession(t, testServer.URL)
+
+	deleteReq, err := http.NewRequestWithContext(t.Context(), http.MethodDelete, testServer.URL, nil)
+	require.NoError(t, err)
+	deleteReq.Header.Set(HeaderKeySessionID, sessionID)
+	deleteReq.Header.Set(mcp.HeaderProtocolVersion, mcp.ProtocolVersion20251125)
+	deleteResp, err := testServer.Client().Do(deleteReq)
+	require.NoError(t, err)
+	deleteResp.Body.Close()
+
+	pingReq, err := http.NewRequestWithContext(t.Context(), http.MethodPost, testServer.URL,
+		strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"ping"}`))
+	require.NoError(t, err)
+	pingReq.Header.Set("Content-Type", "application/json")
+	pingReq.Header.Set("Accept", "application/json, text/event-stream")
+	pingReq.Header.Set(HeaderKeySessionID, sessionID)
+	pingReq.Header.Set(mcp.HeaderProtocolVersion, mcp.ProtocolVersion20251125)
+	pingResp, err := testServer.Client().Do(pingReq)
+	require.NoError(t, err)
+	defer pingResp.Body.Close()
+
+	assert.Equal(t, http.StatusMethodNotAllowed, deleteResp.StatusCode,
+		"DELETE must not report successful termination; subsequent ping returned HTTP %d", pingResp.StatusCode)
+	require.Equal(t, http.StatusOK, pingResp.StatusCode)
+	var pong jsonRPCResponse
+	require.NoError(t, json.NewDecoder(pingResp.Body).Decode(&pong))
+	assert.Equal(t, 2, pong.ID)
+	assert.NotNil(t, pong.Result)
+	assert.Nil(t, pong.Error)
+}
+
 func TestStreamableHTTP_HeadReturns200(t *testing.T) {
 	mcpServer := NewMCPServer("test-mcp-server", "1.0")
 	sseServer := NewStreamableHTTPServer(mcpServer)

@@ -2503,9 +2503,9 @@ func (s *StatelessGeneratingSessionIdManager) Validate(sessionID string) (isTerm
 	return false, nil
 }
 
+// Terminate disallows client termination because the manager does not track sessions.
 func (s *StatelessGeneratingSessionIdManager) Terminate(sessionID string) (isNotAllowed bool, err error) {
-	// No-op termination since we don't track sessions
-	return false, nil
+	return true, nil
 }
 
 // InsecureStatefulSessionIdManager generate id with uuid and tracks active sessions.
