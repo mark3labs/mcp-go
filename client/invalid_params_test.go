@@ -75,3 +75,54 @@ func TestClient_HandleIncomingRequest_InvalidParams(t *testing.T) {
 		})
 	}
 }
+
+func TestClient_HandleIncomingRequest_UndeclaredElicitationMode(t *testing.T) {
+	urlRequest := map[string]any{
+		"mode":          "url",
+		"message":       "sign in",
+		"elicitationId": "1",
+		"url":           "https://example.com/login",
+	}
+
+	tests := []struct {
+		name         string
+		capabilities mcp.ClientCapabilities
+		wantError    bool
+	}{
+		{name: "nothing declared means form only", wantError: true},
+		{
+			name:         "form declared",
+			capabilities: mcp.ClientCapabilities{Elicitation: &mcp.ElicitationCapability{Form: &struct{}{}}},
+			wantError:    true,
+		},
+		{
+			name:         "url declared",
+			capabilities: mcp.ClientCapabilities{Elicitation: &mcp.ElicitationCapability{URL: &struct{}{}}},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := &Client{
+				clientCapabilities: tt.capabilities,
+				elicitationHandler: &mockElicitationHandler{result: &mcp.ElicitationResult{}},
+			}
+
+			response, err := c.handleIncomingRequest(t.Context(), transport.JSONRPCRequest{
+				JSONRPC: mcp.JSONRPC_VERSION,
+				ID:      mcp.NewRequestId(int64(1)),
+				Method:  string(mcp.MethodElicitationCreate),
+				Params:  urlRequest,
+			})
+
+			require.NoError(t, err)
+			require.NotNil(t, response)
+			if !tt.wantError {
+				assert.Nil(t, response.Error)
+				return
+			}
+			require.NotNil(t, response.Error)
+			assert.Equal(t, mcp.INVALID_PARAMS, response.Error.Code)
+		})
+	}
+}

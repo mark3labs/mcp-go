@@ -977,6 +977,21 @@ func (c *Client) handleListRootsRequestTransport(ctx context.Context, request tr
 	return response, nil
 }
 
+// elicitationModeDeclared reports whether capability allows mode. An empty
+// mode is form mode, and a capability with neither mode set means form only.
+func elicitationModeDeclared(capability *mcp.ElicitationCapability, mode string) bool {
+	if capability == nil {
+		return false
+	}
+	switch mode {
+	case "", mcp.ElicitationModeForm:
+		return capability.Form != nil || capability.URL == nil
+	case mcp.ElicitationModeURL:
+		return capability.URL != nil
+	}
+	return false
+}
+
 // handleElicitationRequestTransport handles elicitation requests at the transport level.
 func (c *Client) handleElicitationRequestTransport(ctx context.Context, request transport.JSONRPCRequest) (*transport.JSONRPCResponse, error) {
 	if c.elicitationHandler == nil {
@@ -997,6 +1012,9 @@ func (c *Client) handleElicitationRequestTransport(ctx context.Context, request 
 
 	if err := params.Validate(); err != nil {
 		return invalidParams(request, fmt.Errorf("invalid elicitation params: %w", err)), nil
+	}
+	if !elicitationModeDeclared(c.effectiveCapabilities().Elicitation, params.Mode) {
+		return invalidParams(request, fmt.Errorf("elicitation mode %q was not declared by the client", params.Mode)), nil
 	}
 
 	// Create the MCP request
