@@ -1479,6 +1479,11 @@ func (s *StreamableHTTPServer) handleDelete(w HTTPResponseWriter, r *HTTPRequest
 		return
 	}
 	if notAllowed {
+		allow := http.MethodHead + ", " + http.MethodPost
+		if !s.disableStreaming && w.CanStream() {
+			allow = http.MethodGet + ", " + allow
+		}
+		w.Header().Set("Allow", allow)
 		writeHTTPError(w, "Session termination not allowed", http.StatusMethodNotAllowed)
 		return
 	}
