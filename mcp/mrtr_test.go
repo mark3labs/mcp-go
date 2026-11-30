@@ -261,3 +261,26 @@ func TestInputSamplingPayloadsDecodeTypedContent(t *testing.T) {
 	require.NoError(t, json.Unmarshal([]byte(`{"model":"m","role":"assistant","content":{"type":"bogus"}}`), &invalid))
 	require.Error(t, invalid.DecodeFor(MethodSamplingCreateMessage))
 }
+
+// An explicitly empty tool_result content must not turn into null when the
+// decoded payload is encoded again.
+func TestInputSamplingPayloadsKeepEmptyToolResultContent(t *testing.T) {
+	const toolResult = `{"type":"tool_result","toolUseId":"t1","content":[]}`
+
+	var request InputRequest
+	require.NoError(t, json.Unmarshal([]byte(
+		`{"method":"sampling/createMessage","params":{"maxTokens":10,"messages":[{"role":"user","content":`+toolResult+`}]}}`,
+	), &request))
+	encoded, err := json.Marshal(request)
+	require.NoError(t, err)
+	assert.Contains(t, string(encoded), `"content":[]`)
+	assert.NotContains(t, string(encoded), `"content":null`)
+
+	var response InputResponse
+	require.NoError(t, json.Unmarshal([]byte(`{"model":"m","role":"user","content":`+toolResult+`}`), &response))
+	require.NoError(t, response.DecodeFor(MethodSamplingCreateMessage))
+	encoded, err = json.Marshal(response)
+	require.NoError(t, err)
+	assert.Contains(t, string(encoded), `"content":[]`)
+	assert.NotContains(t, string(encoded), `"content":null`)
+}
