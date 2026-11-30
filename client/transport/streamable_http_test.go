@@ -555,6 +555,63 @@ func TestStreamableHTTP(t *testing.T) {
 	})
 }
 
+func TestStreamableHTTP_ResponseID(t *testing.T) {
+	const mismatched = `{"jsonrpc":"2.0","id":"1","result":"mismatched"}`
+	const matched = `{"jsonrpc":"2.0","id":1,"result":"matched"}`
+	tests := []struct {
+		name        string
+		contentType string
+		body        string
+		wantErr     string
+	}{
+		{
+			name:        "JSON mismatched ID",
+			contentType: "application/json",
+			body:        mismatched,
+			wantErr:     "response ID mismatch",
+		},
+		{
+			name:        "SSE skips mismatched ID",
+			contentType: "text/event-stream",
+			body:        "data: " + mismatched + "\n\ndata: " + matched + "\n\n",
+		},
+		{
+			name:        "SSE ends after mismatched ID",
+			contentType: "text/event-stream",
+			body:        "data: " + mismatched + "\n\n",
+			wantErr:     "SSE stream ended without a response",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", tt.contentType)
+				_, _ = io.WriteString(w, tt.body)
+			}))
+			defer server.Close()
+
+			trans, err := NewStreamableHTTP(server.URL)
+			require.NoError(t, err)
+			defer trans.Close()
+
+			resp, err := trans.SendRequest(t.Context(), JSONRPCRequest{
+				JSONRPC: "2.0",
+				ID:      mcp.NewRequestId(1.0),
+				Method:  "tools/list",
+			})
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				require.Nil(t, resp)
+				return
+			}
+			require.NoError(t, err)
+			require.NotNil(t, resp)
+			require.Equal(t, int64(1), resp.ID.Value())
+			require.Equal(t, json.RawMessage(`"matched"`), resp.Result)
+		})
+	}
+}
+
 func TestStreamableHTTPErrors(t *testing.T) {
 	t.Run("InvalidURL", func(t *testing.T) {
 		// Create a new StreamableHTTP transport with an invalid URL
@@ -2018,7 +2075,8 @@ func TestStreamableHTTP_PreservesSSEReadErrors(t *testing.T) {
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
-			_, err = trans.handleSSEResponse(ctx, io.NopCloser(reader), false)
+			requestID := mcp.NewRequestId(int64(1))
+			_, err = trans.handleSSEResponse(ctx, io.NopCloser(reader), &requestID)
 			require.ErrorIs(t, err, readErr)
 			if resumed {
 				assert.Equal(t, 1, gets)

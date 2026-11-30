@@ -43,7 +43,7 @@ func TestStreamableHTTP_WithOAuth(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 		if err := json.NewEncoder(w).Encode(map[string]any{
 			"jsonrpc": "2.0",
-			"id":      1,
+			"id":      2,
 			"result":  "success",
 		}); err != nil {
 			t.Errorf("Failed to encode JSON response: %v", err)
