@@ -30,15 +30,18 @@ func TestHandleMessageRejectsInvalidIDBeforeDispatch(t *testing.T) {
 	assert.True(t, errResp.ID.IsNil(), "an error about the id itself must answer with a null id")
 }
 
-func TestHandleMessage_MalformedParamsAreInvalidParams(t *testing.T) {
+func TestHandleMessage_MalformedParamsErrorCode(t *testing.T) {
 	tests := []struct {
-		name    string
-		message string
+		name     string
+		message  string
+		wantCode int
 	}{
-		{name: "tool name is a number", message: `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":123}}`},
-		{name: "cursor is a number", message: `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"cursor":5}}`},
-		{name: "prompt argument is a number", message: `{"jsonrpc":"2.0","id":1,"method":"prompts/get","params":{"name":"p","arguments":{"x":5}}}`},
-		{name: "params is a string", message: `{"jsonrpc":"2.0","id":1,"method":"resources/read","params":"x"}`},
+		{name: "tool name is a number", message: `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":123}}`, wantCode: mcp.INVALID_PARAMS},
+		{name: "cursor is a number", message: `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"cursor":5}}`, wantCode: mcp.INVALID_PARAMS},
+		{name: "prompt argument is a number", message: `{"jsonrpc":"2.0","id":1,"method":"prompts/get","params":{"name":"p","arguments":{"x":5}}}`, wantCode: mcp.INVALID_PARAMS},
+		{name: "params is an array", message: `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":[1]}`, wantCode: mcp.INVALID_PARAMS},
+		{name: "params is a string", message: `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":"x"}`, wantCode: mcp.INVALID_REQUEST},
+		{name: "params is a number", message: `{"jsonrpc":"2.0","id":1,"method":"resources/read","params":5}`, wantCode: mcp.INVALID_REQUEST},
 	}
 
 	for _, tt := range tests {
@@ -53,7 +56,7 @@ func TestHandleMessage_MalformedParamsAreInvalidParams(t *testing.T) {
 
 			errResp, ok := resp.(mcp.JSONRPCError)
 			require.True(t, ok, "want JSONRPCError, got %T", resp)
-			assert.Equal(t, mcp.INVALID_PARAMS, errResp.Error.Code)
+			assert.Equal(t, tt.wantCode, errResp.Error.Code)
 			assert.Equal(t, mcp.NewRequestId(float64(1)), errResp.ID)
 		})
 	}

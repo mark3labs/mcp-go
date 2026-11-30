@@ -2733,6 +2733,16 @@ func createResponse(id any, result any) mcp.JSONRPCMessage {
 	return mcp.NewJSONRPCResultResponse(mcp.NewRequestId(id), result)
 }
 
+// paramsErrorCode returns the code for params that failed to decode: params
+// that is not an object or array breaks the request itself, anything else is
+// a wrong method parameter.
+func paramsErrorCode(rawParams json.RawMessage) int {
+	if len(rawParams) > 0 && rawParams[0] != '{' && rawParams[0] != '[' {
+		return mcp.INVALID_REQUEST
+	}
+	return mcp.INVALID_PARAMS
+}
+
 func createErrorResponse(
 	id any,
 	code int,
