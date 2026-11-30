@@ -126,8 +126,8 @@ func (s *MCPServer) handleMessage(
 		return len(member) > 0 && !bytes.Equal(member, []byte("null"))
 	}
 	// A message with a method is a request, even if it carries an extra
-	// "error" member.
-	if isResponse(baseMessage.Result) || (baseMessage.Method == "" && isResponse(baseMessage.Error)) {
+	// "error" member. Without a method, "result":null is still a response.
+	if isResponse(baseMessage.Result) || (baseMessage.Method == "" && (len(baseMessage.Result) > 0 || isResponse(baseMessage.Error))) {
 		// this is a response to a request sent by the server (e.g. from a ping
 		// sent due to WithKeepAlive option)
 		return nil

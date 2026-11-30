@@ -45,6 +45,7 @@ func TestHandleMessage_ParsesEnvelope(t *testing.T) {
 		{name: "invalid id", message: `{"jsonrpc":"2.0","id":{,"method":"ping"}`, wantError: mcp.PARSE_ERROR},
 		{name: "response with result", message: `{"jsonrpc":"2.0","id":7,"result":{"content":[]}}`, wantNil: true},
 		{name: "null result is a request", message: `{"jsonrpc":"2.0","id":3,"result":null,"method":"ping"}`, wantID: float64(3)},
+		{name: "null result without a method is a response", message: `{"jsonrpc":"2.0","id":3,"result":null}`, wantNil: true},
 		{name: "string id", message: `{"jsonrpc":"2.0","id":"abc","method":"ping"}`, wantID: "abc"},
 		{name: "large id keeps precision", message: `{"jsonrpc":"2.0","id":9007199254740993,"method":"ping"}`, wantID: int64(9007199254740993)},
 		{name: "params array is an invalid request", message: `{"jsonrpc":"2.0","id":4,"method":"ping","params":[1]}`, wantError: mcp.INVALID_REQUEST},

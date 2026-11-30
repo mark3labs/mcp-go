@@ -28,6 +28,8 @@ func TestStdioServer_ResponseSharingInflightRequestIDIsNotAnswered(t *testing.T)
 	stdoutReader, stdoutWriter := io.Pipe()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
+	// A write to stdin blocks until it is read; release it on timeout.
+	context.AfterFunc(ctx, func() { _ = stdinReader.CloseWithError(context.Cause(ctx)) })
 
 	listenDone := make(chan error, 1)
 	go func() {
@@ -63,6 +65,7 @@ func TestStdioServer_ResponseSharingInflightRequestIDIsNotAnswered(t *testing.T)
 	// Responses to server requests that are no longer pending, such as a
 	// sampling request the handler gave up on.
 	send(`{"jsonrpc":"2.0","id":1,"result":{}}`)
+	send(`{"jsonrpc":"2.0","id":1,"result":null}`)
 	send(`{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"late"}}`)
 	send(`{"jsonrpc":"2.0","id":2,"method":"ping"}`)
 
@@ -85,4 +88,8 @@ func TestStdioServer_ResponseSharingInflightRequestIDIsNotAnswered(t *testing.T)
 
 	require.NoError(t, stdinWriter.Close())
 	require.NoError(t, <-listenDone)
+	// Listen waits for its writers, so anything left is an answer to a response.
+	for msg := range messages {
+		t.Errorf("unexpected message: %v", msg)
+	}
 }
