@@ -2873,15 +2873,16 @@ func (s *MCPServer) handleTaskResult(
 
 	// Return error if task failed
 	if resultErr != nil {
-		code := mcp.INTERNAL_ERROR
 		if errors.Is(resultErr, context.Canceled) {
-			code = mcp.REQUEST_INTERRUPTED
+			return nil, &requestError{
+				id:   id,
+				code: mcp.REQUEST_INTERRUPTED,
+				err:  resultErr,
+			}
 		}
-		return nil, &requestError{
-			id:   id,
-			code: code,
-			err:  resultErr,
-		}
+		// tasks/result must return the same JSON-RPC error the underlying
+		// tools/call would have returned.
+		return nil, handlerError(ctx, id, resultErr)
 	}
 
 	// Extract the CallToolResult and populate TaskResultResult
