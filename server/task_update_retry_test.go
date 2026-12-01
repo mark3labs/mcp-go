@@ -15,18 +15,31 @@ import (
 )
 
 func TestUpdateTask_DecodesAnswersBeforeCommitting(t *testing.T) {
+	elicitationRequest := mcp.NewElicitationInputRequest(mcp.ElicitationParams{Mode: mcp.ElicitationModeForm, Message: "Continue?"})
 	tests := []struct {
 		name    string
 		request mcp.InputRequest
 		valid   json.RawMessage
 		invalid json.RawMessage
 	}{
-		{name: "elicitation", request: mcp.NewElicitationInputRequest(mcp.ElicitationParams{Mode: mcp.ElicitationModeForm, Message: "Continue?"}),
+		{name: "elicitation", request: elicitationRequest,
 			valid: json.RawMessage(`{"action":"accept","content":{"approved":true}}`), invalid: json.RawMessage("42")},
 		{name: "sampling", request: mcp.NewSamplingInputRequest(mcp.CreateMessageParams{}),
 			valid: json.RawMessage(`{"role":"assistant","content":{"type":"text","text":"done"},"model":"test"}`), invalid: json.RawMessage("false")},
 		{name: "roots", request: mcp.NewRootsInputRequest(),
 			valid: json.RawMessage(`{"roots":[{"uri":"file:///workspace"}]}`), invalid: json.RawMessage(`{"roots":42}`)},
+		{name: "null elicitation", request: elicitationRequest,
+			valid: json.RawMessage(`{"action":"accept"}`), invalid: json.RawMessage("null")},
+		{name: "missing elicitation action", request: elicitationRequest,
+			valid: json.RawMessage(`{"action":"accept"}`), invalid: json.RawMessage("{}")},
+		{name: "null elicitation action", request: elicitationRequest,
+			valid: json.RawMessage(`{"action":"accept"}`), invalid: json.RawMessage(`{"action":null}`)},
+		{name: "invalid elicitation action", request: elicitationRequest,
+			valid: json.RawMessage(`{"action":"accept"}`), invalid: json.RawMessage(`{"action":"approve"}`)},
+		{name: "decline is valid", request: elicitationRequest,
+			valid: json.RawMessage(`{"action":"decline"}`), invalid: json.RawMessage("null")},
+		{name: "cancel is valid", request: elicitationRequest,
+			valid: json.RawMessage(`{"action":"cancel"}`), invalid: json.RawMessage("null")},
 	}
 	for _, tt := range tests {
 		for _, initial := range []string{"no accepted answers", "previously accepted answer"} {
@@ -109,6 +122,50 @@ func TestUpdateTask_DecodesAnswersBeforeCommitting(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestUpdateTask_RejectsInvalidTypedElicitation(t *testing.T) {
+	tests := []struct {
+		name     string
+		response mcp.InputResponse
+	}{
+		{name: "missing variant"},
+		{name: "missing action", response: mcp.NewElicitationInputResponse(mcp.ElicitationResult{})},
+		{name: "invalid action", response: mcp.NewElicitationInputResponse(mcp.ElicitationResult{
+			ElicitationResponse: mcp.ElicitationResponse{Action: "approve"},
+		})},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := NewMCPServer("test", "1.0.0", WithTasksExtension())
+			ctx := buildModernContext(t.Context(), srv)
+			entry, err := srv.createTask(ctx, "typed-answer", "work", nil, nil)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = srv.cancelTaskEntry(ctx, entry, "test cleanup", false) })
+			srv.tasksMu.Lock()
+			entry.task.Status = mcp.TaskStatusInputRequired
+			entry.inputRequests = mcp.InputRequests{"confirm": mcp.NewElicitationInputRequest(mcp.ElicitationParams{Message: "Continue?"})}
+			srv.tasksMu.Unlock()
+			_, reqErr := srv.handleUpdateTask(ctx, 1, mcp.UpdateTaskRequest{
+				Params: mcp.UpdateTaskParams{TaskId: entry.task.TaskId, InputResponses: mcp.InputResponses{"confirm": tt.response}},
+			})
+			require.NotNil(t, reqErr)
+			assert.Equal(t, mcp.INVALID_PARAMS, reqErr.code)
+			srv.tasksMu.RLock()
+			assert.Equal(t, mcp.TaskStatusInputRequired, entry.task.Status)
+			assert.Contains(t, entry.inputRequests, "confirm")
+			assert.Nil(t, entry.inputResponses)
+			srv.tasksMu.RUnlock()
+			_, reqErr = srv.handleUpdateTask(ctx, 2, mcp.UpdateTaskRequest{
+				Params: mcp.UpdateTaskParams{TaskId: entry.task.TaskId, InputResponses: answerFor("confirm")},
+			})
+			require.Nil(t, reqErr, "a corrected typed answer must still be accepted")
+			srv.tasksMu.RLock()
+			assert.Equal(t, mcp.TaskStatusWorking, entry.task.Status)
+			assert.Empty(t, entry.inputRequests)
+			srv.tasksMu.RUnlock()
+		})
 	}
 }
 

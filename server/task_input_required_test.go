@@ -14,6 +14,140 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestGetTaskHookCannotChangeNestedInputs(t *testing.T) {
+	tests := []struct {
+		name    string
+		request mcp.InputRequest
+		mutate  func(mcp.InputRequest)
+	}{
+		{
+			name: "elicitation",
+			request: mcp.NewElicitationInputRequest(mcp.ElicitationParams{
+				Message: "original message",
+				Meta:    &mcp.Meta{AdditionalFields: map[string]any{"tags": []any{"original"}}},
+				RequestedSchema: map[string]any{"type": "object", "properties": map[string]any{
+					"answer": map[string]any{"type": "string", "enum": []any{"original"}},
+				}},
+			}),
+			mutate: func(request mcp.InputRequest) {
+				request.Elicitation.Message = "changed"
+				request.Elicitation.Meta.AdditionalFields["tags"].([]any)[0] = "changed"
+				properties := request.Elicitation.RequestedSchema.(map[string]any)["properties"].(map[string]any)
+				properties["answer"].(map[string]any)["enum"].([]any)[0] = "changed"
+			},
+		},
+		{
+			name: "sampling",
+			request: mcp.NewSamplingInputRequest(mcp.CreateMessageParams{
+				SystemPrompt: "original",
+				Messages: []mcp.SamplingMessage{{Role: mcp.RoleUser, Content: map[string]any{
+					"type": "text", "text": "original", "annotations": map[string]any{"audience": []any{"user"}},
+				}}},
+				ModelPreferences: &mcp.ModelPreferences{Hints: []mcp.ModelHint{{Name: "original"}}},
+				StopSequences:    []string{"original"},
+				Metadata:         map[string]any{"tags": []any{"original"}},
+				Tools:            []mcp.Tool{mcp.NewTool("original", mcp.WithString("answer", mcp.Enum("original")))},
+				ToolChoice:       &mcp.ToolChoice{Mode: mcp.ToolChoiceModeAuto},
+			}),
+			mutate: func(request mcp.InputRequest) {
+				request.Sampling.SystemPrompt = "changed"
+				request.Sampling.Messages[0].Role = mcp.RoleAssistant
+				content := request.Sampling.Messages[0].Content.(map[string]any)
+				content["text"] = "changed"
+				content["annotations"].(map[string]any)["audience"].([]any)[0] = "assistant"
+				request.Sampling.ModelPreferences.Hints[0].Name = "changed"
+				request.Sampling.StopSequences[0] = "changed"
+				request.Sampling.Metadata.(map[string]any)["tags"].([]any)[0] = "changed"
+				request.Sampling.Tools[0].Name = "changed"
+				request.Sampling.Tools[0].InputSchema.Properties["answer"].(map[string]any)["enum"] = []any{"changed"}
+				request.Sampling.ToolChoice.Mode = mcp.ToolChoiceModeNone
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			hooks := &Hooks{}
+			var hookResult *mcp.GetTaskResult
+			hooks.AddAfterGetTask(func(_ context.Context, _ any, _ *mcp.GetTaskRequest, result *mcp.GetTaskResult) {
+				hookResult = result
+				tt.mutate(result.InputRequests["A"])
+			})
+			srv := NewMCPServer("test", "1.0.0", WithTasksExtension(), WithHooks(hooks))
+			ctx := buildModernContext(t.Context(), srv)
+			entry, err := srv.createTask(ctx, "nested-snapshot", "work", nil, nil)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = srv.cancelTaskEntry(ctx, entry, "test cleanup", false) })
+			srv.tasksMu.Lock()
+			entry.task.Status = mcp.TaskStatusInputRequired
+			entry.inputRequests = mcp.InputRequests{"A": tt.request}
+			srv.tasksMu.Unlock()
+			original, err := json.Marshal(entry.inputRequests)
+			require.NoError(t, err)
+			earlier, reqErr := srv.handleGetTask(ctx, 1, mcp.GetTaskRequest{Params: mcp.GetTaskParams{TaskId: entry.task.TaskId}})
+			require.Nil(t, reqErr)
+			wire, err := json.Marshal(map[string]any{
+				"jsonrpc": "2.0", "id": 2, "method": mcp.MethodTasksGet,
+				"params": map[string]any{"taskId": entry.task.TaskId, "_meta": modernTaskMeta()},
+			})
+			require.NoError(t, err)
+			require.IsType(t, mcp.JSONRPCResponse{}, srv.HandleMessage(ctx, wire))
+			require.NotNil(t, hookResult)
+			modified, err := json.Marshal(hookResult.InputRequests)
+			require.NoError(t, err)
+			assert.NotEqual(t, string(original), string(modified), "hook must exercise nested mutations")
+			for _, snapshot := range []mcp.InputRequests{entry.inputRequests, earlier.InputRequests} {
+				encoded, err := json.Marshal(snapshot)
+				require.NoError(t, err)
+				assert.JSONEq(t, string(original), string(encoded), "task and earlier poll must retain their original parameters")
+			}
+		})
+	}
+}
+
+func TestGetTaskUnencodableInputsReturnError(t *testing.T) {
+	tests := []struct {
+		name    string
+		request mcp.InputRequest
+	}{
+		{name: "elicitation schema", request: mcp.NewElicitationInputRequest(mcp.ElicitationParams{
+			Message: "Continue?", RequestedSchema: func() {},
+		})},
+		{name: "sampling metadata", request: mcp.NewSamplingInputRequest(mcp.CreateMessageParams{
+			Metadata: make(chan struct{}),
+		})},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			hooks := &Hooks{}
+			var afterCalled bool
+			hooks.AddAfterGetTask(func(context.Context, any, *mcp.GetTaskRequest, *mcp.GetTaskResult) { afterCalled = true })
+			srv := NewMCPServer("test", "1.0.0", WithTasksExtension(), WithHooks(hooks))
+			ctx := buildModernContext(t.Context(), srv)
+			entry, err := srv.createTask(ctx, "invalid-snapshot", "work", nil, nil)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = srv.cancelTaskEntry(ctx, entry, "test cleanup", false) })
+			srv.tasksMu.Lock()
+			entry.task.Status = mcp.TaskStatusInputRequired
+			entry.inputRequests = mcp.InputRequests{"A": tt.request}
+			srv.tasksMu.Unlock()
+			wire, err := json.Marshal(map[string]any{
+				"jsonrpc": "2.0", "id": 1, "method": mcp.MethodTasksGet,
+				"params": map[string]any{"taskId": entry.task.TaskId, "_meta": modernTaskMeta()},
+			})
+			require.NoError(t, err)
+			response, ok := srv.HandleMessage(ctx, wire).(mcp.JSONRPCError)
+			require.True(t, ok)
+			assert.Equal(t, mcp.INTERNAL_ERROR, response.Error.Code)
+			assert.Contains(t, response.Error.Message, "input requests cannot be copied")
+			assert.False(t, afterCalled, "an uncopyable response must not expose task parameters to hooks")
+			srv.tasksMu.RLock()
+			assert.Equal(t, mcp.TaskStatusInputRequired, entry.task.Status)
+			assert.Len(t, entry.inputRequests, 1)
+			srv.tasksMu.RUnlock()
+		})
+	}
+}
+
 func TestGetTaskHookCannotChangePendingInputs(t *testing.T) {
 	hooks := &Hooks{}
 	var hookResult *mcp.GetTaskResult

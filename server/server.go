@@ -3064,7 +3064,18 @@ func (s *MCPServer) handleGetTask(
 				result.TaskError = taskErrorDetails(resultErr)
 			}
 		case mcp.TaskStatusInputRequired:
-			result.InputRequests = pendingInputRequests
+			// Copy the wire representation so hooks cannot mutate nested task parameters.
+			raw, snapshotErr := json.Marshal(pendingInputRequests)
+			if snapshotErr == nil {
+				snapshotErr = json.Unmarshal(raw, &result.InputRequests)
+			}
+			if snapshotErr != nil {
+				return nil, &requestError{
+					id:   id,
+					code: mcp.INTERNAL_ERROR,
+					err:  fmt.Errorf("task %q input requests cannot be copied: %w", request.Params.TaskId, snapshotErr),
+				}
+			}
 		}
 
 		return &result, nil
@@ -3117,7 +3128,15 @@ func (s *MCPServer) handleUpdateTask(
 		if !outstanding {
 			continue
 		}
-		if err := response.DecodeFor(req.Method); err != nil {
+		err := response.DecodeFor(req.Method)
+		if err == nil && req.Method == mcp.MethodElicitationCreate &&
+			(response.Elicitation == nil ||
+				(response.Elicitation.Action != mcp.ElicitationResponseActionAccept &&
+					response.Elicitation.Action != mcp.ElicitationResponseActionDecline &&
+					response.Elicitation.Action != mcp.ElicitationResponseActionCancel)) {
+			err = fmt.Errorf("input response %s: action must be accept, decline, or cancel", req.Method)
+		}
+		if err != nil {
 			s.tasksMu.Unlock()
 			return nil, &requestError{
 				id:   id,
