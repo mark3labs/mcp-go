@@ -559,16 +559,41 @@ func TestStreamableHTTP_ResponseID(t *testing.T) {
 	const mismatched = `{"jsonrpc":"2.0","id":"1","result":"mismatched"}`
 	const matched = `{"jsonrpc":"2.0","id":1,"result":"matched"}`
 	tests := []struct {
-		name        string
-		contentType string
-		body        string
-		wantErr     string
+		name          string
+		statusCode    int
+		contentType   string
+		body          string
+		wantErr       string
+		wantRPCErr    int
+		wantNilRespID bool
 	}{
 		{
 			name:        "JSON mismatched ID",
 			contentType: "application/json",
 			body:        mismatched,
 			wantErr:     "response ID mismatch",
+		},
+		{
+			name:        "HTTP error mismatched ID",
+			statusCode:  http.StatusBadRequest,
+			contentType: "application/json",
+			body:        `{"jsonrpc":"2.0","id":"1","error":{"code":-32600,"message":"mismatched"}}`,
+			wantErr:     "response ID mismatch",
+		},
+		{
+			name:        "HTTP error matching ID",
+			statusCode:  http.StatusBadRequest,
+			contentType: "application/json",
+			body:        `{"jsonrpc":"2.0","id":1,"error":{"code":-32600,"message":"invalid request"}}`,
+			wantRPCErr:  mcp.INVALID_REQUEST,
+		},
+		{
+			name:          "HTTP error null ID",
+			statusCode:    http.StatusBadRequest,
+			contentType:   "application/json",
+			body:          `{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"parse error"}}`,
+			wantRPCErr:    mcp.PARSE_ERROR,
+			wantNilRespID: true,
 		},
 		{
 			name:        "SSE skips mismatched ID",
@@ -586,6 +611,9 @@ func TestStreamableHTTP_ResponseID(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", tt.contentType)
+				if tt.statusCode != 0 {
+					w.WriteHeader(tt.statusCode)
+				}
 				_, _ = io.WriteString(w, tt.body)
 			}))
 			defer server.Close()
@@ -606,7 +634,16 @@ func TestStreamableHTTP_ResponseID(t *testing.T) {
 			}
 			require.NoError(t, err)
 			require.NotNil(t, resp)
-			require.Equal(t, int64(1), resp.ID.Value())
+			if tt.wantNilRespID {
+				require.True(t, resp.ID.IsNil())
+			} else {
+				require.Equal(t, int64(1), resp.ID.Value())
+			}
+			if tt.wantRPCErr != 0 {
+				require.NotNil(t, resp.Error)
+				require.Equal(t, tt.wantRPCErr, resp.Error.Code)
+				return
+			}
 			require.Equal(t, json.RawMessage(`"matched"`), resp.Result)
 		})
 	}

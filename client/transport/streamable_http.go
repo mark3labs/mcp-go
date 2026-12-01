@@ -859,6 +859,11 @@ func (c *StreamableHTTP) SendRequest(
 		body := readErrorBody(resp.Body)
 		if isJSONRPCErrorBody(body) {
 			if err := json.Unmarshal(body, &errResponse); err == nil && errResponse.Error != nil {
+				// JSON-RPC 2.0 allows id: null on error responses when the request ID
+				// could not be determined (e.g. parse errors or body-limit rejections).
+				if !errResponse.ID.IsNil() && errResponse.ID.String() != request.ID.String() {
+					return nil, fmt.Errorf("response ID mismatch: got %s, want %s", errResponse.ID, request.ID)
+				}
 				return &errResponse, nil
 			}
 		}
