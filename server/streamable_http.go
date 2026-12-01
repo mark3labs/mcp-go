@@ -1070,6 +1070,17 @@ func (s *StreamableHTTPServer) handlePost(w HTTPResponseWriter, r *HTTPRequest) 
 
 	// Process message through MCPServer
 	response := s.server.HandleMessage(ctx, rawData)
+	// A result that cannot be encoded, such as one holding NaN, is answered
+	// with an INTERNAL_ERROR rather than an empty body or no event at all.
+	if result, ok := response.(mcp.JSONRPCResponse); ok {
+		if _, err := json.Marshal(result); err != nil {
+			response = createErrorResponse(
+				result.ID.Value(),
+				mcp.INTERNAL_ERROR,
+				fmt.Sprintf("failed to marshal response: %v", err),
+			)
+		}
+	}
 	if listening {
 		// Stop broadcasts before draining what is already queued.
 		s.server.unregisterListenSession(session)
@@ -1259,6 +1270,19 @@ func (s *StreamableHTTPServer) handleGet(w HTTPResponseWriter, r *HTTPRequest) {
 		return
 	}
 
+	// A terminated or unknown session must get 404, as it does on POST.
+	if sessionID := r.header().Get(HeaderKeySessionID); sessionID != "" {
+		isTerminated, err := s.resolveSessionIdManager(r).Validate(sessionID)
+		if err != nil {
+			writeHTTPError(w, "Invalid session ID", http.StatusNotFound)
+			return
+		}
+		if isTerminated {
+			writeHTTPError(w, "Session terminated", http.StatusNotFound)
+			return
+		}
+	}
+
 	// A GET carrying Last-Event-ID resumes a previously broken SSE stream
 	// rather than opening a fresh listening stream.
 	if s.eventStore != nil {
@@ -1269,7 +1293,6 @@ func (s *StreamableHTTPServer) handleGet(w HTTPResponseWriter, r *HTTPRequest) {
 	}
 
 	sessionID := r.header().Get(HeaderKeySessionID)
-	// The MCP specification doesn't require validating session ID for GET requests.
 	// If no session ID is provided by the client, generate one using the configured SessionIdManager
 	// so that custom session id generators are honored consistently across POST/GET flows.
 	if sessionID == "" {
