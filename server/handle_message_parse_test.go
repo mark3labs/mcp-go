@@ -30,6 +30,35 @@ func TestHandleMessageRejectsInvalidIDBeforeDispatch(t *testing.T) {
 	assert.True(t, errResp.ID.IsNil(), "an error about the id itself must answer with a null id")
 }
 
+func TestHandleMessageRejectsNullRequestID(t *testing.T) {
+	server := NewMCPServer("test", "1.0.0", WithToolCapabilities(true))
+	called := false
+	server.AddTool(mcp.NewTool("work"), func(_ context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		called = true
+		return mcp.NewToolResultText("ran"), nil
+	})
+
+	resp := server.HandleMessage(t.Context(), json.RawMessage(
+		`{"jsonrpc":"2.0","id":null,"method":"tools/call","params":{"name":"work","arguments":{}}}`,
+	))
+
+	require.False(t, called, "a request with a null id must not reach its handler")
+	errResp, ok := resp.(mcp.JSONRPCError)
+	require.True(t, ok, "want JSONRPCError, got %T", resp)
+	assert.Equal(t, mcp.INVALID_REQUEST, errResp.Error.Code)
+	assert.True(t, errResp.ID.IsNil())
+}
+
+func TestHandleMessageNotificationWithoutIDStillAccepted(t *testing.T) {
+	server := NewMCPServer("test", "1.0.0")
+
+	resp := server.HandleMessage(t.Context(), json.RawMessage(
+		`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
+	))
+
+	assert.Nil(t, resp, "a notification without an id gets no response")
+}
+
 func TestHandleMessage_ParsesEnvelope(t *testing.T) {
 	tests := []struct {
 		name      string

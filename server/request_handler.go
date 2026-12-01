@@ -109,6 +109,13 @@ func (s *MCPServer) handleMessage(
 		)
 	}
 
+	// MCP requests must not use null as their id: an explicit "id": null on a
+	// message with a method is an invalid request, not a notification, or the
+	// method would run silently and the client would wait forever for a reply.
+	if baseMessage.Method != "" && bytes.Equal(bytes.TrimSpace(baseMessage.RawID), []byte("null")) {
+		return createErrorResponse(nil, mcp.INVALID_REQUEST, "Invalid request id")
+	}
+
 	if baseMessage.ID == nil {
 		var notification mcp.JSONRPCNotification
 		if err := json.Unmarshal(message, &notification); err != nil {
