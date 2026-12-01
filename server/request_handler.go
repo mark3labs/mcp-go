@@ -112,11 +112,18 @@ func (s *MCPServer) handleMessage(
 	// MCP requests must not use null as their id: an explicit "id": null on a
 	// message that is not a response is an invalid request, not a
 	// notification, or it would run silently and the client would wait
-	// forever for a reply. Only a methodless message carrying result or error
-	// is a response.
-	isResponse := baseMessage.Method == "" && (baseMessage.Result != nil || baseMessage.Error != nil)
-	if !isResponse && bytes.Equal(bytes.TrimSpace(baseMessage.RawID), []byte("null")) {
-		return createErrorResponse(nil, mcp.INVALID_REQUEST, "Invalid request id")
+	// forever for a reply. Only a message without a method member that carries
+	// result or error is a response.
+	if bytes.Equal(bytes.TrimSpace(baseMessage.RawID), []byte("null")) {
+		// Method is "" both when the member is absent and when it is empty, so
+		// check the member itself; this only runs for the rare null id.
+		var members map[string]json.RawMessage
+		_ = json.Unmarshal(message, &members)
+		_, hasMethod := members["method"]
+		isResponse := !hasMethod && (baseMessage.Result != nil || baseMessage.Error != nil)
+		if !isResponse {
+			return createErrorResponse(nil, mcp.INVALID_REQUEST, "Invalid request id")
+		}
 	}
 
 	if baseMessage.ID == nil {
