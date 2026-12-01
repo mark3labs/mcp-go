@@ -62,6 +62,25 @@ func TestHandleMessageRejectsNullIDWithEmptyMethod(t *testing.T) {
 	assert.True(t, errResp.ID.IsNil())
 }
 
+func TestHandleMessageRejectsNullIDWithMethodAndResult(t *testing.T) {
+	server := NewMCPServer("test", "1.0.0", WithToolCapabilities(true))
+	called := false
+	server.AddTool(mcp.NewTool("work"), func(_ context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		called = true
+		return mcp.NewToolResultText("ran"), nil
+	})
+
+	resp := server.HandleMessage(t.Context(), json.RawMessage(
+		`{"jsonrpc":"2.0","id":null,"method":"tools/call","params":{"name":"work","arguments":{}},"result":null}`,
+	))
+
+	require.False(t, called)
+	errResp, ok := resp.(mcp.JSONRPCError)
+	require.True(t, ok, "want JSONRPCError, got %T", resp)
+	assert.Equal(t, mcp.INVALID_REQUEST, errResp.Error.Code)
+	assert.True(t, errResp.ID.IsNil())
+}
+
 func TestHandleMessageNullIDErrorResponseStillConsumed(t *testing.T) {
 	server := NewMCPServer("test", "1.0.0")
 
