@@ -1163,3 +1163,73 @@ func (c *Client) GetTask(
 
 	return mcp.ParseGetTaskResult(response)
 }
+
+// ListSkillsByPage lists one page of skills (SEP-2640). It parses the result
+// itself instead of using listByPage so malformed skill entries can be skipped
+// individually as SEP-2640 requires.
+func (c *Client) ListSkillsByPage(
+	ctx context.Context,
+	request mcp.ListSkillsRequest,
+) (*mcp.ListSkillsResult, error) {
+	response, err := c.sendRequest(ctx, string(mcp.MethodSkillsList), request.Params, outboundHeader(request.Header, request.Method))
+	if err != nil {
+		return nil, err
+	}
+
+	return mcp.ParseListSkillsResult(response)
+}
+
+// ListSkills lists all skills by following paginated responses (SEP-2640).
+func (c *Client) ListSkills(
+	ctx context.Context,
+	request mcp.ListSkillsRequest,
+) (*mcp.ListSkillsResult, error) {
+	seen := map[mcp.Cursor]struct{}{request.Params.Cursor: {}}
+	result, err := c.ListSkillsByPage(ctx, request)
+	if err != nil {
+		return nil, err
+	}
+	for result.NextCursor != "" {
+		if err := noteListCursor(seen, result.NextCursor); err != nil {
+			return nil, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		default:
+			request.Params.Cursor = result.NextCursor
+			page, err := c.ListSkillsByPage(ctx, request)
+			if err != nil {
+				return nil, err
+			}
+			result.Skills = append(result.Skills, page.Skills...)
+			result.NextCursor = page.NextCursor
+		}
+	}
+	return result, nil
+}
+
+// GetSkill returns the entry for a single skill named by its SKILL.md URI
+// (SEP-2640). A server answers for every skill it serves, whether or not the
+// skill appeared in a skills/list result.
+func (c *Client) GetSkill(
+	ctx context.Context,
+	request mcp.GetSkillRequest,
+) (*mcp.GetSkillResult, error) {
+	if request.Params.URI == "" {
+		return nil, fmt.Errorf("skills/get requires a uri")
+	}
+	response, err := c.sendRequest(ctx, string(mcp.MethodSkillsGet), request.Params, outboundHeader(request.Header, request.Method))
+	if err != nil {
+		return nil, err
+	}
+
+	result, err := mcp.ParseGetSkillResult(response)
+	if err != nil {
+		return nil, err
+	}
+	if result.Skill.URI != request.Params.URI {
+		return nil, fmt.Errorf("skills/get returned skill %q for requested uri %q", result.Skill.URI, request.Params.URI)
+	}
+	return result, nil
+}

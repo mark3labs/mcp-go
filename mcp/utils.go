@@ -1416,3 +1416,49 @@ func ParseGetTaskResult(rawMessage *json.RawMessage) (*GetTaskResult, error) {
 	}
 	return &result, nil
 }
+
+// ParseListSkillsResult parses a JSON message and converts it to a ListSkillsResult.
+func ParseListSkillsResult(rawMessage *json.RawMessage) (*ListSkillsResult, error) {
+	if rawMessage == nil {
+		return nil, fmt.Errorf("response is nil")
+	}
+	var wire struct {
+		PaginatedResult
+		Skills []json.RawMessage `json:"skills"`
+	}
+	if err := json.Unmarshal(*rawMessage, &wire); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal response: %w", err)
+	}
+	if wire.Skills == nil {
+		return nil, fmt.Errorf("failed to unmarshal response: skills is missing")
+	}
+	result := ListSkillsResult{
+		PaginatedResult: wire.PaginatedResult,
+		Skills:          make([]Skill, 0, len(wire.Skills)),
+	}
+	for _, rawSkill := range wire.Skills {
+		var skill Skill
+		if err := json.Unmarshal(rawSkill, &skill); err != nil {
+			// SEP-2640 says an invalid skill entry must not be loaded. It does
+			// not invalidate the other entries in the same partial listing.
+			continue
+		}
+		result.Skills = append(result.Skills, skill)
+	}
+	return &result, nil
+}
+
+// ParseGetSkillResult parses a JSON message and converts it to a GetSkillResult.
+func ParseGetSkillResult(rawMessage *json.RawMessage) (*GetSkillResult, error) {
+	if rawMessage == nil {
+		return nil, fmt.Errorf("response is nil")
+	}
+	var result GetSkillResult
+	if err := json.Unmarshal(*rawMessage, &result); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal response: %w", err)
+	}
+	if result.Skill.URI == "" {
+		return nil, fmt.Errorf("failed to unmarshal response: skill is missing")
+	}
+	return &result, nil
+}

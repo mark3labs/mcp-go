@@ -109,6 +109,16 @@ const (
 	// https://modelcontextprotocol.io/specification/2025-11-25/basic/utilities/tasks
 	MethodTasksCancel MCPMethod = "tasks/cancel"
 
+	// MethodSkillsList lists the skills a server serves through the Skills
+	// extension (SEP-2640).
+	// https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/seps/2640-skills-extension.md
+	MethodSkillsList MCPMethod = "skills/list"
+
+	// MethodSkillsGet returns a single skill entry by its SKILL.md URI
+	// (SEP-2640).
+	// https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/seps/2640-skills-extension.md
+	MethodSkillsGet MCPMethod = "skills/get"
+
 	// MethodNotificationInitialized indicates that the client completed initialization.
 	// https://modelcontextprotocol.io/specification/2024-11-05/basic/lifecycle/#initialization
 	MethodNotificationInitialized MCPMethod = "notifications/initialized"
