@@ -49,6 +49,29 @@ func TestHandleMessageRejectsNullRequestID(t *testing.T) {
 	assert.True(t, errResp.ID.IsNil())
 }
 
+func TestHandleMessageRejectsNullIDWithEmptyMethod(t *testing.T) {
+	server := NewMCPServer("test", "1.0.0")
+
+	resp := server.HandleMessage(t.Context(), json.RawMessage(
+		`{"jsonrpc":"2.0","method":"","id":null}`,
+	))
+
+	errResp, ok := resp.(mcp.JSONRPCError)
+	require.True(t, ok, "want JSONRPCError, got %T", resp)
+	assert.Equal(t, mcp.INVALID_REQUEST, errResp.Error.Code)
+	assert.True(t, errResp.ID.IsNil())
+}
+
+func TestHandleMessageNullIDErrorResponseStillConsumed(t *testing.T) {
+	server := NewMCPServer("test", "1.0.0")
+
+	resp := server.HandleMessage(t.Context(), json.RawMessage(
+		`{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}`,
+	))
+
+	assert.Nil(t, resp, "a client error response with a null id is consumed without a reply")
+}
+
 func TestHandleMessageNotificationWithoutIDStillAccepted(t *testing.T) {
 	server := NewMCPServer("test", "1.0.0")
 
