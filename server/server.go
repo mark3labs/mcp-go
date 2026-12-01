@@ -2735,9 +2735,16 @@ func createResponse(id any, result any) mcp.JSONRPCMessage {
 
 // paramsErrorCode returns the code for params that failed to decode: params
 // that is not an object or array breaks the request itself, anything else is
-// a wrong method parameter.
-func paramsErrorCode(rawParams json.RawMessage) int {
-	if len(rawParams) > 0 && rawParams[0] != '{' && rawParams[0] != '[' {
+// a wrong method parameter. It only runs after a decode failed, so reading
+// params again here costs nothing on the normal path.
+func paramsErrorCode(message json.RawMessage) int {
+	var raw struct {
+		Params json.RawMessage `json:"params"`
+	}
+	if err := json.Unmarshal(message, &raw); err != nil {
+		return mcp.INVALID_REQUEST
+	}
+	if len(raw.Params) > 0 && raw.Params[0] != '{' && raw.Params[0] != '[' {
 		return mcp.INVALID_REQUEST
 	}
 	return mcp.INVALID_PARAMS

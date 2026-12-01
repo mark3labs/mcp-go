@@ -42,6 +42,7 @@ func TestHandleMessage_MalformedParamsErrorCode(t *testing.T) {
 		{name: "params is an array", message: `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":[1]}`, wantCode: mcp.INVALID_PARAMS},
 		{name: "params is a string", message: `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":"x"}`, wantCode: mcp.INVALID_REQUEST},
 		{name: "params is a number", message: `{"jsonrpc":"2.0","id":1,"method":"resources/read","params":5}`, wantCode: mcp.INVALID_REQUEST},
+		{name: "params is null", message: `{"jsonrpc":"2.0","id":1,"method":"completion/complete","params":null}`, wantCode: mcp.INVALID_REQUEST},
 	}
 
 	for _, tt := range tests {
@@ -50,6 +51,7 @@ func TestHandleMessage_MalformedParamsErrorCode(t *testing.T) {
 				WithToolCapabilities(true),
 				WithPromptCapabilities(true),
 				WithResourceCapabilities(true, true),
+				WithCompletions(),
 			)
 
 			resp := s.HandleMessage(t.Context(), json.RawMessage(tt.message))

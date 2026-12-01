@@ -36,8 +36,6 @@ func (s *MCPServer) handleMessage(
 		RawID   json.RawMessage `json:"id,omitempty"`
 		Result  json.RawMessage `json:"result,omitempty"`
 		Error   json.RawMessage `json:"error,omitempty"`
-		// Only filled when the typed Params below fails to decode.
-		RawParams json.RawMessage `json:"params,omitempty"`
 	}
 	var baseMessage struct {
 		envelope
@@ -235,7 +233,7 @@ func (s *MCPServer) handleMessage(
 		} else if unmarshalErr := json.Unmarshal(message, &request); unmarshalErr != nil {
 			err = &requestError{
 				id:   baseMessage.ID,
-				code: paramsErrorCode(baseMessage.RawParams),
+				code: paramsErrorCode(message),
 				err:  &UnparsableMessageError{message: message, err: unmarshalErr, method: baseMessage.Method},
 			}
 		} else {
@@ -261,7 +259,7 @@ func (s *MCPServer) handleMessage(
 		} else if unmarshalErr := json.Unmarshal(message, &request); unmarshalErr != nil {
 			err = &requestError{
 				id:   baseMessage.ID,
-				code: paramsErrorCode(baseMessage.RawParams),
+				code: paramsErrorCode(message),
 				err:  &UnparsableMessageError{message: message, err: unmarshalErr, method: baseMessage.Method},
 			}
 		} else {
@@ -287,7 +285,7 @@ func (s *MCPServer) handleMessage(
 		} else if unmarshalErr := json.Unmarshal(message, &request); unmarshalErr != nil {
 			err = &requestError{
 				id:   baseMessage.ID,
-				code: paramsErrorCode(baseMessage.RawParams),
+				code: paramsErrorCode(message),
 				err:  &UnparsableMessageError{message: message, err: unmarshalErr, method: baseMessage.Method},
 			}
 		} else {
@@ -313,7 +311,7 @@ func (s *MCPServer) handleMessage(
 		} else if unmarshalErr := json.Unmarshal(message, &request); unmarshalErr != nil {
 			err = &requestError{
 				id:   baseMessage.ID,
-				code: paramsErrorCode(baseMessage.RawParams),
+				code: paramsErrorCode(message),
 				err:  &UnparsableMessageError{message: message, err: unmarshalErr, method: baseMessage.Method},
 			}
 		} else {
@@ -345,7 +343,7 @@ func (s *MCPServer) handleMessage(
 		} else if unmarshalErr := json.Unmarshal(message, &request); unmarshalErr != nil {
 			err = &requestError{
 				id:   baseMessage.ID,
-				code: paramsErrorCode(baseMessage.RawParams),
+				code: paramsErrorCode(message),
 				err:  &UnparsableMessageError{message: message, err: unmarshalErr, method: baseMessage.Method},
 			}
 		} else {
@@ -371,7 +369,7 @@ func (s *MCPServer) handleMessage(
 		} else if unmarshalErr := json.Unmarshal(message, &request); unmarshalErr != nil {
 			err = &requestError{
 				id:   baseMessage.ID,
-				code: paramsErrorCode(baseMessage.RawParams),
+				code: paramsErrorCode(message),
 				err:  &UnparsableMessageError{message: message, err: unmarshalErr, method: baseMessage.Method},
 			}
 		} else {
@@ -397,7 +395,7 @@ func (s *MCPServer) handleMessage(
 		} else if unmarshalErr := json.Unmarshal(message, &request); unmarshalErr != nil {
 			err = &requestError{
 				id:   baseMessage.ID,
-				code: paramsErrorCode(baseMessage.RawParams),
+				code: paramsErrorCode(message),
 				err:  &UnparsableMessageError{message: message, err: unmarshalErr, method: baseMessage.Method},
 			}
 		} else {
@@ -423,7 +421,7 @@ func (s *MCPServer) handleMessage(
 		} else if unmarshalErr := json.Unmarshal(message, &request); unmarshalErr != nil {
 			err = &requestError{
 				id:   baseMessage.ID,
-				code: paramsErrorCode(baseMessage.RawParams),
+				code: paramsErrorCode(message),
 				err:  &UnparsableMessageError{message: message, err: unmarshalErr, method: baseMessage.Method},
 			}
 		} else {
@@ -455,7 +453,7 @@ func (s *MCPServer) handleMessage(
 		} else if unmarshalErr := json.Unmarshal(message, &request); unmarshalErr != nil {
 			err = &requestError{
 				id:   baseMessage.ID,
-				code: paramsErrorCode(baseMessage.RawParams),
+				code: paramsErrorCode(message),
 				err:  &UnparsableMessageError{message: message, err: unmarshalErr, method: baseMessage.Method},
 			}
 		} else {
@@ -487,7 +485,7 @@ func (s *MCPServer) handleMessage(
 		} else if unmarshalErr := json.Unmarshal(message, &request); unmarshalErr != nil {
 			err = &requestError{
 				id:   baseMessage.ID,
-				code: paramsErrorCode(baseMessage.RawParams),
+				code: paramsErrorCode(message),
 				err:  &UnparsableMessageError{message: message, err: unmarshalErr, method: baseMessage.Method},
 			}
 		} else {
@@ -513,7 +511,7 @@ func (s *MCPServer) handleMessage(
 		} else if unmarshalErr := json.Unmarshal(message, &request); unmarshalErr != nil {
 			err = &requestError{
 				id:   baseMessage.ID,
-				code: paramsErrorCode(baseMessage.RawParams),
+				code: paramsErrorCode(message),
 				err:  &UnparsableMessageError{message: message, err: unmarshalErr, method: baseMessage.Method},
 			}
 		} else {
@@ -539,7 +537,7 @@ func (s *MCPServer) handleMessage(
 		} else if unmarshalErr := json.Unmarshal(message, &request); unmarshalErr != nil {
 			err = &requestError{
 				id:   baseMessage.ID,
-				code: paramsErrorCode(baseMessage.RawParams),
+				code: paramsErrorCode(message),
 				err:  &UnparsableMessageError{message: message, err: unmarshalErr, method: baseMessage.Method},
 			}
 		} else {
@@ -565,7 +563,7 @@ func (s *MCPServer) handleMessage(
 		} else if unmarshalErr := json.Unmarshal(message, &request); unmarshalErr != nil {
 			err = &requestError{
 				id:   baseMessage.ID,
-				code: paramsErrorCode(baseMessage.RawParams),
+				code: paramsErrorCode(message),
 				err:  &UnparsableMessageError{message: message, err: unmarshalErr, method: baseMessage.Method},
 			}
 		} else {
@@ -591,7 +589,7 @@ func (s *MCPServer) handleMessage(
 		} else if unmarshalErr := json.Unmarshal(message, &request); unmarshalErr != nil {
 			err = &requestError{
 				id:   baseMessage.ID,
-				code: paramsErrorCode(baseMessage.RawParams),
+				code: paramsErrorCode(message),
 				err:  &UnparsableMessageError{message: message, err: unmarshalErr, method: baseMessage.Method},
 			}
 		} else {
@@ -617,7 +615,7 @@ func (s *MCPServer) handleMessage(
 		} else if unmarshalErr := json.Unmarshal(message, &request); unmarshalErr != nil {
 			err = &requestError{
 				id:   baseMessage.ID,
-				code: paramsErrorCode(baseMessage.RawParams),
+				code: paramsErrorCode(message),
 				err:  &UnparsableMessageError{message: message, err: unmarshalErr, method: baseMessage.Method},
 			}
 		} else {
@@ -649,7 +647,7 @@ func (s *MCPServer) handleMessage(
 		} else if unmarshalErr := json.Unmarshal(message, &request); unmarshalErr != nil {
 			err = &requestError{
 				id:   baseMessage.ID,
-				code: paramsErrorCode(baseMessage.RawParams),
+				code: paramsErrorCode(message),
 				err:  &UnparsableMessageError{message: message, err: unmarshalErr, method: baseMessage.Method},
 			}
 		} else {
@@ -681,7 +679,7 @@ func (s *MCPServer) handleMessage(
 		} else if unmarshalErr := json.Unmarshal(message, &request); unmarshalErr != nil {
 			err = &requestError{
 				id:   baseMessage.ID,
-				code: paramsErrorCode(baseMessage.RawParams),
+				code: paramsErrorCode(message),
 				err:  &UnparsableMessageError{message: message, err: unmarshalErr, method: baseMessage.Method},
 			}
 		} else {
@@ -707,7 +705,7 @@ func (s *MCPServer) handleMessage(
 		} else if unmarshalErr := json.Unmarshal(message, &request); unmarshalErr != nil {
 			err = &requestError{
 				id:   baseMessage.ID,
-				code: paramsErrorCode(baseMessage.RawParams),
+				code: paramsErrorCode(message),
 				err:  &UnparsableMessageError{message: message, err: unmarshalErr, method: baseMessage.Method},
 			}
 		} else {
@@ -733,7 +731,7 @@ func (s *MCPServer) handleMessage(
 		} else if unmarshalErr := json.Unmarshal(message, &request); unmarshalErr != nil {
 			err = &requestError{
 				id:   baseMessage.ID,
-				code: paramsErrorCode(baseMessage.RawParams),
+				code: paramsErrorCode(message),
 				err:  &UnparsableMessageError{message: message, err: unmarshalErr, method: baseMessage.Method},
 			}
 		} else {
