@@ -619,6 +619,38 @@ func TestStreamableHTTP_SessionOwner_StatelessResolverCannotBypass(t *testing.T)
 	assert.Equal(t, http.StatusNotFound, resp.StatusCode, "body: %s", bodyText)
 }
 
+func TestStreamableHTTP_SessionOwner_StatelessClientChosenGETUnaffected(t *testing.T) {
+	mcpServer := NewMCPServer("owner-test", "1.0.0")
+	httpServer := NewStreamableHTTPServer(mcpServer,
+		WithStateLess(true),
+		WithSessionOwner(headerSessionOwner),
+	)
+	t.Cleanup(func() { _ = httpServer.Shutdown(t.Context()) })
+	ts := httptest.NewServer(httpServer)
+	t.Cleanup(ts.Close)
+
+	sessionID := "mcp-session-" + uuid.NewString()
+	getResp, cancelGET := openOwnerGET(t, ts.URL, sessionID, "alice", "")
+	require.Equal(t, http.StatusOK, getResp.StatusCode,
+		"a stateless GET with a client-chosen ID must remain unaffected")
+
+	resp, body := postOwnerPing(t, ts.URL, sessionID, "bob")
+	assert.Equal(t, http.StatusOK, resp.StatusCode,
+		"a stateless session created without an owner record must remain usable; body: %s", body)
+
+	delReq, err := http.NewRequestWithContext(t.Context(), http.MethodDelete, ts.URL, nil)
+	require.NoError(t, err)
+	delReq.Header.Set(HeaderKeySessionID, sessionID)
+	delResp, err := http.DefaultClient.Do(delReq)
+	require.NoError(t, err)
+	defer delResp.Body.Close()
+	assert.Equal(t, http.StatusOK, delResp.StatusCode)
+
+	cancelGET()
+	assert.Zero(t, ownerRecordCount(httpServer.sessionOwners),
+		"stateless requests must not create owner records")
+}
+
 func TestStreamableHTTP_SessionOwner_ModernProtocolUnaffected(t *testing.T) {
 	mcpServer := NewMCPServer("owner-test", "1.0.0", WithToolCapabilities(true))
 	httpServer := NewStreamableHTTPServer(mcpServer,

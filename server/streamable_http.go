@@ -128,7 +128,9 @@ func WithStateful(stateful bool) StreamableHTTPOption {
 // abandoned sessions do not retain owner records indefinitely.
 //
 // Ownership binding is defense in depth: combine it with unguessable session
-// IDs and HTTPS.
+// IDs and HTTPS. If initialization is interrupted before the session is
+// registered, the provisional owner record is rolled back; the client must
+// initialize again rather than resume.
 func WithSessionOwner(owner func(r *http.Request) string) StreamableHTTPOption {
 	return func(s *StreamableHTTPServer) {
 		s.sessionOwner = owner
@@ -1887,9 +1889,10 @@ func (s *StreamableHTTPServer) sessionOwnerEnabled(mgr SessionIdManager) bool {
 }
 
 // ownershipApplies reports whether a non-empty session ID must be owner-bound
-// on this request. Stateless requests normally remain untouched, but an active
-// session means the ID is real state even if this request resolved a stateless
-// manager, so ownership still applies and the stateless path cannot be used to
+// on this request. Stateless requests normally remain untouched, including a
+// stateless GET that creates a session without an owner record. If an active
+// session already has an owner record, ownership still applies even when this
+// request resolved a stateless manager, so a custom resolver cannot be used to
 // reach another caller's session.
 func (s *StreamableHTTPServer) ownershipApplies(sessionID string, mgr SessionIdManager) bool {
 	if sessionID == "" || s.sessionOwner == nil {
@@ -1898,8 +1901,11 @@ func (s *StreamableHTTPServer) ownershipApplies(sessionID string, mgr SessionIdM
 	if s.sessionOwnerEnabled(mgr) {
 		return true
 	}
-	_, active := s.activeSessions.Load(sessionID)
-	return active
+	if _, active := s.activeSessions.Load(sessionID); !active {
+		return false
+	}
+	_, hasOwner := s.sessionOwners.load(sessionID)
+	return hasOwner
 }
 
 // sessionOwnerFor resolves the principal for r. It must only be called when
