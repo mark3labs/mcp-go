@@ -10,7 +10,7 @@ import (
 )
 
 func TestSchemaForRaw_InvalidJSONTagName(t *testing.T) {
-	//nolint:staticcheck // Verify encoding/json's fallback for an invalid tag name.
+	//nolint:staticcheck // Verify the runtime's handling of an unusual tag name.
 	type request struct {
 		Value string `json:"bad\\name" jsonschema_description:"The value"`
 	}
@@ -18,15 +18,17 @@ func TestSchemaForRaw_InvalidJSONTagName(t *testing.T) {
 	require.NoError(t, err)
 	var schema jsonschema.Schema
 	require.NoError(t, json.Unmarshal(raw, &schema))
-	require.Contains(t, schema.Properties, "Value")
-	require.NotContains(t, schema.Properties, `bad\name`)
 	resolved, err := schema.Resolve(nil)
 	require.NoError(t, err)
 	payload, err := json.Marshal(request{Value: "hello"})
 	require.NoError(t, err)
-	require.JSONEq(t, `{"Value":"hello"}`, string(payload))
-	var value any
+	var value map[string]any
 	require.NoError(t, json.Unmarshal(payload, &value))
+	require.Len(t, schema.Properties, 1)
+	for name := range value {
+		require.Contains(t, schema.Properties, name)
+		assert.Equal(t, "The value", schema.Properties[name].Description)
+	}
 	require.NoError(t, resolved.Validate(value))
 }
 
@@ -34,7 +36,7 @@ func TestSchemaForRaw_JSONTagNames(t *testing.T) {
 	//nolint:staticcheck // Exercise invalid names and punctuation accepted by encoding/json.
 	type Fields struct {
 		Backslash string `json:"bad\\name" jsonschema_description:"Preserved description"`
-		Quote     int    `json:"bad\"name,string"`
+		Quote     int    `json:"quote\"name,string"`
 		Control   string `json:"bad\tname,omitempty"`
 		Symbol    string `json:"snow☃man"`
 		Valid     string `json:"温度 !#$%&()*+-./:;<=>?@[]^_{|}~"`
@@ -45,7 +47,7 @@ func TestSchemaForRaw_JSONTagNames(t *testing.T) {
 		Fields
 		Mode string `json:"mode" jsonschema:"enum=fast,enum=safe"`
 	}
-	fields := Fields{Backslash: "hello", Quote: 7, Symbol: "snow", Valid: "valid", Dash: "dash", Hidden: "hidden"}
+	fields := Fields{Backslash: "hello", Quote: 7, Control: "control", Symbol: "snow", Valid: "valid", Dash: "dash", Hidden: "hidden"}
 	tests := []struct {
 		name      string
 		raw       func() (json.RawMessage, error)
@@ -61,19 +63,23 @@ func TestSchemaForRaw_JSONTagNames(t *testing.T) {
 			require.NoError(t, err)
 			var schema jsonschema.Schema
 			require.NoError(t, json.Unmarshal(raw, &schema))
-			for _, name := range []string{"Backslash", "Quote", "Control", "Symbol", "温度 !#$%&()*+-./:;<=>?@[]^_{|}~", "-"} {
-				require.Contains(t, schema.Properties, name)
-			}
-			assert.Len(t, schema.Properties, test.wantCount)
-			assert.Equal(t, "Preserved description", schema.Properties["Backslash"].Description)
-			assert.Equal(t, "string", schema.Properties["Quote"].Type)
-			assert.NotContains(t, schema.Required, "Control")
 			payload, err := json.Marshal(test.value)
 			require.NoError(t, err)
 			var value map[string]any
 			require.NoError(t, json.Unmarshal(payload, &value))
-			assert.Equal(t, "7", value["Quote"])
-			assert.NotContains(t, value, "Hidden")
+			assert.Len(t, schema.Properties, test.wantCount)
+			assert.Len(t, value, test.wantCount)
+			for name, fieldValue := range value {
+				require.Contains(t, schema.Properties, name)
+				switch fieldValue {
+				case "hello":
+					assert.Equal(t, "Preserved description", schema.Properties[name].Description)
+				case "7":
+					assert.Equal(t, "string", schema.Properties[name].Type)
+				case "control":
+					assert.NotContains(t, schema.Required, name)
+				}
+			}
 			resolved, err := schema.Resolve(nil)
 			require.NoError(t, err)
 			require.NoError(t, resolved.Validate(value))
@@ -85,7 +91,7 @@ func TestSchemaForRaw_InvalidJSONTagEmbedding(t *testing.T) {
 	type Embedded struct {
 		Value string `json:"value"`
 	}
-	//nolint:staticcheck // An invalid tag name must not prevent anonymous field promotion.
+	//nolint:staticcheck // Anonymous promotion depends on whether the runtime accepts the tag name.
 	type request struct {
 		Embedded `json:"bad\\name"`
 	}
@@ -93,12 +99,21 @@ func TestSchemaForRaw_InvalidJSONTagEmbedding(t *testing.T) {
 	require.NoError(t, err)
 	var schema jsonschema.Schema
 	require.NoError(t, json.Unmarshal(raw, &schema))
-	require.Contains(t, schema.Properties, "value")
+	payload, err := json.Marshal(request{Embedded: Embedded{Value: "hello"}})
+	require.NoError(t, err)
+	var value map[string]any
+	require.NoError(t, json.Unmarshal(payload, &value))
 	require.Len(t, schema.Properties, 1)
+	for name := range value {
+		require.Contains(t, schema.Properties, name)
+	}
+	resolved, err := schema.Resolve(nil)
+	require.NoError(t, err)
+	require.NoError(t, resolved.Validate(value))
 }
 
 func TestSchemaForRaw_InvalidJSONTagDominance(t *testing.T) {
-	//nolint:staticcheck // An invalid tag name must not count as an explicit JSON name.
+	//nolint:staticcheck // Exercise dominance after the runtime resolves the tag name.
 	type Invalid struct {
 		Value string `json:"bad\\name"`
 	}
@@ -113,23 +128,27 @@ func TestSchemaForRaw_InvalidJSONTagDominance(t *testing.T) {
 	require.NoError(t, err)
 	var schema jsonschema.Schema
 	require.NoError(t, json.Unmarshal(raw, &schema))
-	require.Len(t, schema.Properties, 1)
-	require.Contains(t, schema.Properties, "Value")
-	require.Equal(t, "integer", schema.Properties["Value"].Type)
 	payload, err := json.Marshal(request{Invalid: Invalid{Value: "ignored"}, Tagged: Tagged{Other: 7}})
 	require.NoError(t, err)
-	require.JSONEq(t, `{"Value":7}`, string(payload))
+	var value map[string]any
+	require.NoError(t, json.Unmarshal(payload, &value))
+	require.Len(t, schema.Properties, len(value))
+	require.Contains(t, schema.Properties, "Value")
+	require.Equal(t, "integer", schema.Properties["Value"].Type)
+	resolved, err := schema.Resolve(nil)
+	require.NoError(t, err)
+	require.NoError(t, resolved.Validate(value))
 }
 
 func TestSchemaForRaw_InvalidJSONTagLosingAnnotations(t *testing.T) {
 	type Tagged struct {
 		Other string `json:"Value" jsonschema_description:"Selected field"`
 	}
-	//nolint:staticcheck // The invalid tag falls back to the name Value.
+	//nolint:staticcheck // This tag falls back to Value with the original JSON implementation.
 	type Invalid struct {
 		Value string `json:"bad\\name" jsonschema_description:"Ignored field"`
 	}
-	//nolint:staticcheck // The losing field also carries an enum for the fallback path.
+	//nolint:staticcheck // The competing field also carries an enum for the fallback path.
 	type InvalidEnum struct {
 		Value string `json:"bad\\name" jsonschema:"enum=ignored" jsonschema_description:"Ignored field"`
 	}
@@ -149,7 +168,7 @@ func TestSchemaForRaw_InvalidJSONTagLosingAnnotations(t *testing.T) {
 		input any
 	}{
 		{name: "native", raw: SchemaForRaw[native], input: native{Tagged: tagged}},
-		{name: "enum fallback", raw: SchemaForRaw[fallback], input: fallback{Tagged: tagged, Mode: "safe"}},
+		{name: "enum fallback", raw: SchemaForRaw[fallback], input: fallback{Tagged: tagged, InvalidEnum: InvalidEnum{Value: "ignored"}, Mode: "safe"}},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

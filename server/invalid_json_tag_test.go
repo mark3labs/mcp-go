@@ -10,11 +10,19 @@ import (
 )
 
 func TestToolValidation_InvalidJSONTagNames(t *testing.T) {
-	//nolint:staticcheck // Exercise binding and validation of deliberately invalid tag names.
+	//nolint:staticcheck // Exercise binding and validation of tag names that differ across JSON implementations.
 	type request struct {
-		Value string `json:"bad\\name"`
-		Count int    `json:"bad\"count,string"`
+		Value  string `json:"bad\\name"`
+		Count  int    `json:"quote\"count,string"`
+		Symbol string `json:"snow☃man"`
 	}
+	want := request{Value: "hello", Count: 7, Symbol: "snow"}
+	payload, err := json.Marshal(want)
+	require.NoError(t, err)
+	var arguments map[string]any
+	require.NoError(t, json.Unmarshal(payload, &arguments))
+	t.Logf("encoding/json produced %s", payload)
+
 	tests := []struct {
 		name    string
 		options []ServerOption
@@ -30,14 +38,14 @@ func TestToolValidation_InvalidJSONTagNames(t *testing.T) {
 			tool := mcp.NewTool("echo", mcp.WithInputSchema[request](), mcp.WithOutputSchema[request]())
 			srv.AddTool(tool, mcp.NewStructuredToolHandler(func(_ context.Context, _ mcp.CallToolRequest, args request) (request, error) {
 				called = true
-				require.Equal(t, request{Value: "hello", Count: 7}, args)
+				require.Equal(t, want, args)
 				return args, nil
 			}))
-			result := requireToolSuccess(t, callTool(t, srv, "echo", map[string]any{"Value": "hello", "Count": "7"}))
+			result := requireToolSuccess(t, callTool(t, srv, "echo", arguments))
 			require.True(t, called)
 			encoded, err := json.Marshal(result.StructuredContent)
 			require.NoError(t, err)
-			require.JSONEq(t, `{"Value":"hello","Count":"7"}`, string(encoded))
+			require.JSONEq(t, string(payload), string(encoded))
 		})
 	}
 }

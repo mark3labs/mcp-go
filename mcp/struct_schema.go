@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strconv"
 	"strings"
 	"unicode"
 
@@ -605,9 +606,14 @@ func fieldJSONTagInfo(field reflect.StructField) jsonFieldInfo {
 	if name == "-" && !found {
 		return jsonFieldInfo{omit: true}
 	}
-	if validJSONTagName(name) {
-		info.name = name
-		info.explicitName = true
+	if name != "" {
+		if !validJSONTagName(name) {
+			name = runtimeJSONTagName(name)
+		}
+		if name != "" {
+			info.name = name
+			info.explicitName = true
+		}
 	}
 	if rest != "" {
 		info.settings = map[string]bool{}
@@ -616,6 +622,40 @@ func fieldJSONTagInfo(field reflect.StructField) jsonFieldInfo {
 		}
 	}
 	return info
+}
+
+// runtimeJSONTagName asks encoding/json how it interprets a name outside the
+// original tag grammar. The answer also depends on the active JSON experiment.
+func runtimeJSONTagName(name string) string {
+	tag := reflect.StructTag("json:" + strconv.Quote(name))
+	keyFor := func(fieldName string) string {
+		t := reflect.StructOf([]reflect.StructField{
+			{Name: fieldName, Type: reflect.TypeFor[bool](), Tag: tag},
+		})
+		raw, err := json.Marshal(reflect.Zero(t).Interface())
+		if err != nil {
+			return fieldName
+		}
+		var object map[string]bool
+		if err := json.Unmarshal(raw, &object); err != nil {
+			return fieldName
+		}
+		for key := range object {
+			return key
+		}
+		return fieldName
+	}
+
+	const first = "Field"
+	if key := keyFor(first); key != first {
+		return key
+	}
+	// If the tag really resolves to "Field", renaming the probe leaves the key
+	// unchanged. A rejected tag follows the renamed Go field.
+	if keyFor("Alternate") == first {
+		return first
+	}
+	return ""
 }
 
 func validJSONTagName(name string) bool {
