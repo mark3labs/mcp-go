@@ -190,6 +190,27 @@ func TestMarkedHandlerJSONRPCError(t *testing.T) {
 	}
 }
 
+// tasks/result must return the same JSON-RPC error the underlying tools/call
+// would have returned, not a generic internal error.
+func TestTaskResultReturnsHandlerJSONRPCError(t *testing.T) {
+	srv := NewMCPServer("test-server", "1.0.0", WithTaskCapabilities(true, true, true))
+	srv.AddTool(mcp.NewTool("public_error_action", mcp.WithTaskSupport(mcp.TaskSupportOptional)),
+		func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			return nil, fmt.Errorf("validating request: %w", NewHandlerError(testHandlerJSONRPCError{}))
+		})
+
+	response := srv.HandleMessage(t.Context(), []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"public_error_action","task":{}}}`))
+	created, ok := response.(mcp.JSONRPCResponse)
+	require.True(t, ok, "expected a result response, got %T", response)
+	task, ok := created.Result.(*mcp.CreateTaskResult)
+	require.True(t, ok, "task creation result: %T", created.Result)
+
+	errorResponse := handleForError(t, srv, fmt.Sprintf(`{"jsonrpc":"2.0","id":7,"method":"tasks/result","params":{"taskId":%q}}`, task.Task.TaskId))
+	assert.Equal(t, mcp.INVALID_PARAMS, errorResponse.Error.Code)
+	assert.Equal(t, "invalid customer ID", errorResponse.Error.Message)
+	assert.Equal(t, map[string]any{"field": "customer_id"}, errorResponse.Error.Data)
+}
+
 // TestNewHandlerErrorWithTypedNilProvider verifies typed nils are treated as nil errors.
 func TestNewHandlerErrorWithTypedNilProvider(t *testing.T) {
 	var provider *testHandlerJSONRPCError

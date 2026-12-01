@@ -2254,6 +2254,11 @@ func (s *MCPServer) handleToolCall(
 	id any,
 	request mcp.CallToolRequest,
 ) (any, *requestError) {
+	tracing.SpanFromContext(ctx).SetAttributes(
+		tracing.String(attrGenAIToolName, request.Params.Name),
+		tracing.String(attrToolName, request.Params.Name),
+	)
+
 	// First check session-specific tools
 	var tool ServerTool
 	var ok bool
@@ -2745,6 +2750,21 @@ func createErrorResponse(
 	}
 }
 
+// marshalResponse encodes a message for the wire. A result that cannot be
+// encoded, such as one holding NaN, becomes an INTERNAL_ERROR for the same
+// request id, so the client is not left waiting for a response.
+func marshalResponse(response mcp.JSONRPCMessage) ([]byte, error) {
+	data, err := json.Marshal(response)
+	if result, ok := response.(mcp.JSONRPCResponse); ok && err != nil {
+		return json.Marshal(createErrorResponse(
+			result.ID.Value(),
+			mcp.INTERNAL_ERROR,
+			fmt.Sprintf("failed to marshal response: %v", err),
+		))
+	}
+	return data, err
+}
+
 //
 // Task Request Handlers
 //
@@ -2853,15 +2873,16 @@ func (s *MCPServer) handleTaskResult(
 
 	// Return error if task failed
 	if resultErr != nil {
-		code := mcp.INTERNAL_ERROR
 		if errors.Is(resultErr, context.Canceled) {
-			code = mcp.REQUEST_INTERRUPTED
+			return nil, &requestError{
+				id:   id,
+				code: mcp.REQUEST_INTERRUPTED,
+				err:  resultErr,
+			}
 		}
-		return nil, &requestError{
-			id:   id,
-			code: code,
-			err:  resultErr,
-		}
+		// tasks/result must return the same JSON-RPC error the underlying
+		// tools/call would have returned.
+		return nil, handlerError(ctx, id, resultErr)
 	}
 
 	// Extract the CallToolResult and populate TaskResultResult

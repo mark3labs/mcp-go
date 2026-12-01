@@ -44,6 +44,8 @@ func TestHandleMessage_ParsesEnvelope(t *testing.T) {
 		{name: "not an object", message: `[1,2]`, wantError: mcp.PARSE_ERROR},
 		{name: "invalid id", message: `{"jsonrpc":"2.0","id":{,"method":"ping"}`, wantError: mcp.PARSE_ERROR},
 		{name: "response with result", message: `{"jsonrpc":"2.0","id":7,"result":{"content":[]}}`, wantNil: true},
+		{name: "response with null result", message: `{"jsonrpc":"2.0","id":1,"result":null}`, wantNil: true},
+		{name: "null error without result", message: `{"jsonrpc":"2.0","id":2,"error":null}`, wantError: mcp.METHOD_NOT_FOUND},
 		{name: "null result is a request", message: `{"jsonrpc":"2.0","id":3,"result":null,"method":"ping"}`, wantID: float64(3)},
 		{name: "null result without a method is a response", message: `{"jsonrpc":"2.0","id":3,"result":null}`, wantNil: true},
 		{name: "string id", message: `{"jsonrpc":"2.0","id":"abc","method":"ping"}`, wantID: "abc"},
