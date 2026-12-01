@@ -1320,7 +1320,12 @@ drainLoop:
 	// Register session after successful initialization
 	// Only register if not already registered (e.g., by a GET connection)
 	if isInitializeRequest && sessionID != "" {
-		if _, exists := s.server.sessions.Load(sessionID); !exists {
+		if _, exists := s.server.sessions.Load(sessionID); exists {
+			// The session already exists (e.g. a GET registered it), so the
+			// owner record just bound belongs to a live session and must be
+			// kept rather than rolled back.
+			ownerKept = true
+		} else {
 			// Store in activeSessions to prevent duplicate registration from GET
 			s.activeSessions.Store(sessionID, session)
 			// Register the session with the MCPServer for notification support
@@ -1890,19 +1895,16 @@ func (s *StreamableHTTPServer) sessionOwnerEnabled(mgr SessionIdManager) bool {
 
 // ownershipApplies reports whether a non-empty session ID must be owner-bound
 // on this request. Stateless requests normally remain untouched, including a
-// stateless GET that creates a session without an owner record. If an active
-// session already has an owner record, ownership still applies even when this
-// request resolved a stateless manager, so a custom resolver cannot be used to
-// reach another caller's session.
+// stateless GET that creates a session without an owner record. If an owner
+// record already claims the ID, ownership applies even when this request
+// resolved a stateless manager, so a custom resolver cannot be used to reach
+// another caller's session.
 func (s *StreamableHTTPServer) ownershipApplies(sessionID string, mgr SessionIdManager) bool {
 	if sessionID == "" || s.sessionOwner == nil {
 		return false
 	}
 	if s.sessionOwnerEnabled(mgr) {
 		return true
-	}
-	if _, active := s.activeSessions.Load(sessionID); !active {
-		return false
 	}
 	_, hasOwner := s.sessionOwners.load(sessionID)
 	return hasOwner
@@ -1932,6 +1934,26 @@ func (s *StreamableHTTPServer) cleanupSessionState(ctx context.Context, sessionI
 	if s.eventStore != nil {
 		s.cleanupResumableState(ctx, sessionID)
 	}
+	// Cancel pending server-initiated requests for this session so their
+	// waiting goroutines exit with an error instead of lingering on a
+	// deleted session. A response that arrives afterwards is rejected by
+	// deliverSamplingResponse's active-session check.
+	s.pendingRequests.Range(func(key, value any) bool {
+		pendingKey, ok := key.(pendingRequestKey)
+		if !ok || pendingKey.sessionID != sessionID {
+			return true
+		}
+		if pending, ok := value.(pendingClientRequest); ok {
+			select {
+			case pending.response <- samplingResponseItem{
+				err: fmt.Errorf("session %s was terminated", sessionID),
+			}:
+			default:
+			}
+		}
+		s.pendingRequests.Delete(key)
+		return true
+	})
 	// Unregister first to stop notification routing before deleting data.
 	s.server.UnregisterSession(ctx, sessionID)
 	s.activeSessions.Delete(sessionID)

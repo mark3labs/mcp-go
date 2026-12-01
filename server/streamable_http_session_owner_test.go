@@ -651,6 +651,57 @@ func TestStreamableHTTP_SessionOwner_StatelessClientChosenGETUnaffected(t *testi
 		"stateless requests must not create owner records")
 }
 
+func TestStreamableHTTP_SessionOwner_CleanupCancelsPendingRequests(t *testing.T) {
+	mcpServer := NewMCPServer("owner-test", "1.0.0")
+	httpServer := NewStreamableHTTPServer(mcpServer, WithSessionOwner(headerSessionOwner))
+	t.Cleanup(func() { _ = httpServer.Shutdown(t.Context()) })
+
+	sessionID := "mcp-session-" + uuid.NewString()
+	responseChan := make(chan samplingResponseItem, 1)
+	httpServer.pendingRequests.Store(pendingRequestKey{sessionID: sessionID, requestID: 7}, pendingClientRequest{
+		method:   mcp.MethodSamplingCreateMessage,
+		response: responseChan,
+	})
+
+	httpServer.cleanupSessionState(t.Context(), sessionID)
+
+	_, exists := httpServer.pendingRequests.Load(pendingRequestKey{sessionID: sessionID, requestID: 7})
+	assert.False(t, exists, "cleanup must remove the pending request")
+
+	// The response channel is buffered, so cleanup's cancellation is
+	// available to the waiting goroutine whenever it is scheduled.
+	select {
+	case response := <-responseChan:
+		require.Error(t, response.err, "the waiting goroutine must be released with an error")
+		assert.Contains(t, response.err.Error(), "was terminated")
+	default:
+		t.Fatal("cleanup did not deliver a cancellation to the pending request")
+	}
+}
+
+func TestStreamableHTTP_SessionOwner_InitializeCollisionKeepsOwner(t *testing.T) {
+	mcpServer := NewMCPServer("owner-test", "1.0.0")
+	sessionID := "mcp-session-" + uuid.NewString()
+	httpServer := NewStreamableHTTPServer(mcpServer,
+		WithSessionIdManager(&fixedSessionIDManager{id: sessionID}),
+		WithSessionOwner(headerSessionOwner),
+	)
+	t.Cleanup(func() { _ = httpServer.Shutdown(t.Context()) })
+	ts := httptest.NewServer(httpServer)
+	t.Cleanup(ts.Close)
+
+	// Occupy the ID in the server's session table so initialize finds an
+	// existing session instead of registering a new one.
+	mcpServer.sessions.Store(sessionID, httpServer.newSession(sessionID))
+
+	resp := postOwnerJSON(t, ts.URL, "", "alice", initRequest)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+
+	recorded, ok := httpServer.sessionOwners.load(sessionID)
+	require.True(t, ok, "an initialize that collides with an existing session must keep its owner record")
+	assert.Equal(t, "alice", recorded)
+}
+
 func TestStreamableHTTP_SessionOwner_ModernProtocolUnaffected(t *testing.T) {
 	mcpServer := NewMCPServer("owner-test", "1.0.0", WithToolCapabilities(true))
 	httpServer := NewStreamableHTTPServer(mcpServer,
