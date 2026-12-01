@@ -1802,6 +1802,9 @@ func (h *OAuthHandler) GetAuthorizationURL(ctx context.Context, state, codeChall
 		params.Set("scope", strings.Join(h.config.Scopes, " "))
 	}
 
+	// Without PKCE, a challenge carried in the endpoint query has no verifier.
+	params.Del("code_challenge")
+	params.Del("code_challenge_method")
 	if transaction.pkceEnabled {
 		params.Set("code_challenge", codeChallenge)
 		params.Set("code_challenge_method", "S256")
