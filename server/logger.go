@@ -18,9 +18,12 @@ const (
 	logKeyDurationSeconds = "duration_s"
 	logKeyOutcome         = "outcome"
 	logKeyError           = "error"
+	logKeyRateLimitKey    = "mcp.rate_limit.key"
+	logKeyRateLimitScope  = "mcp.rate_limit.scope"
 
-	logMessageRequest = "mcp.request"
-	logMessageTool    = "mcp.tool"
+	logMessageRequest         = "mcp.request"
+	logMessageTool            = "mcp.tool"
+	logMessageRateLimitDenied = "mcp.rate_limit.denied"
 
 	logOutcomeOK          = "ok"
 	logOutcomeError       = "error"

@@ -238,6 +238,7 @@ type MCPServer struct {
 	tools                      map[string]ServerTool
 	taskTools                  map[string]ServerTaskTool
 	toolHandlerMiddlewares     []ToolHandlerMiddleware
+	toolCallRateLimit          *rateLimitStore
 	resourceHandlerMiddlewares []ResourceHandlerMiddleware
 	promptHandlerMiddlewares   []PromptHandlerMiddleware
 	toolFilters                []ToolFilterFunc
@@ -2258,6 +2259,18 @@ func (s *MCPServer) handleToolCall(
 		tracing.String(attrGenAIToolName, request.Params.Name),
 		tracing.String(attrToolName, request.Params.Name),
 	)
+
+	// Rate-limit every tools/call before tool lookup, synchronous dispatch, or
+	// task creation. Applying it here, rather than only in the tool middleware
+	// chain, covers task-augmented and task-only tools too.
+	s.toolMiddlewareMu.RLock()
+	rateLimit := s.toolCallRateLimit
+	s.toolMiddlewareMu.RUnlock()
+	if rateLimit != nil {
+		if result, reqErr := rateLimit.admit(ctx, id, request); result != nil || reqErr != nil {
+			return result, reqErr
+		}
+	}
 
 	// First check session-specific tools
 	var tool ServerTool
