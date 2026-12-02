@@ -24,16 +24,25 @@ func TestGetTaskHookCannotChangeNestedInputs(t *testing.T) {
 			name: "elicitation",
 			request: mcp.NewElicitationInputRequest(mcp.ElicitationParams{
 				Message: "original message",
-				Meta:    &mcp.Meta{AdditionalFields: map[string]any{"tags": []any{"original"}}},
+				Meta: &mcp.Meta{AdditionalFields: map[string]any{
+					"tags": []any{"original"}, "sequence": int64(9007199254740993),
+				}},
 				RequestedSchema: map[string]any{"type": "object", "properties": map[string]any{
-					"answer": map[string]any{"type": "string", "enum": []any{"original"}},
+					"answer": map[string]any{
+						"type": "integer", "enum": []any{int64(9007199254740993)},
+						"minimum": int64(-9007199254740993), "maximum": int64(9007199254740993),
+						"multipleOf": json.Number("0.12345678901234567890123456789"),
+					},
 				}},
 			}),
 			mutate: func(request mcp.InputRequest) {
 				request.Elicitation.Message = "changed"
 				request.Elicitation.Meta.AdditionalFields["tags"].([]any)[0] = "changed"
+				request.Elicitation.Meta.AdditionalFields["sequence"] = json.Number("1")
 				properties := request.Elicitation.RequestedSchema.(map[string]any)["properties"].(map[string]any)
-				properties["answer"].(map[string]any)["enum"].([]any)[0] = "changed"
+				answer := properties["answer"].(map[string]any)
+				answer["enum"].([]any)[0] = "changed"
+				answer["maximum"] = json.Number("1")
 			},
 		},
 		{
@@ -46,8 +55,11 @@ func TestGetTaskHookCannotChangeNestedInputs(t *testing.T) {
 				ModelPreferences: &mcp.ModelPreferences{Hints: []mcp.ModelHint{{Name: "original"}}},
 				StopSequences:    []string{"original"},
 				Metadata:         map[string]any{"tags": []any{"original"}},
-				Tools:            []mcp.Tool{mcp.NewTool("original", mcp.WithString("answer", mcp.Enum("original")))},
-				ToolChoice:       &mcp.ToolChoice{Mode: mcp.ToolChoiceModeAuto},
+				Tools: []mcp.Tool{mcp.NewTool("original", mcp.WithNumber("answer",
+					func(schema map[string]any) { schema["enum"] = []any{int64(9007199254740993)} },
+					mcp.Max(int64(9007199254740993)),
+					mcp.Min(int64(-9007199254740993))))},
+				ToolChoice: &mcp.ToolChoice{Mode: mcp.ToolChoiceModeAuto},
 			}),
 			mutate: func(request mcp.InputRequest) {
 				request.Sampling.SystemPrompt = "changed"
@@ -60,6 +72,7 @@ func TestGetTaskHookCannotChangeNestedInputs(t *testing.T) {
 				request.Sampling.Metadata.(map[string]any)["tags"].([]any)[0] = "changed"
 				request.Sampling.Tools[0].Name = "changed"
 				request.Sampling.Tools[0].InputSchema.Properties["answer"].(map[string]any)["enum"] = []any{"changed"}
+				request.Sampling.Tools[0].InputSchema.Properties["answer"].(map[string]any)["maximum"] = json.Number("1")
 				request.Sampling.ToolChoice.Mode = mcp.ToolChoiceModeNone
 			},
 		},
@@ -85,6 +98,19 @@ func TestGetTaskHookCannotChangeNestedInputs(t *testing.T) {
 			require.NoError(t, err)
 			earlier, reqErr := srv.handleGetTask(ctx, 1, mcp.GetTaskRequest{Params: mcp.GetTaskParams{TaskId: entry.task.TaskId}})
 			require.Nil(t, reqErr)
+			if tt.name == "elicitation" {
+				assert.Equal(t, json.Number("9007199254740993"), earlier.InputRequests["A"].Elicitation.Meta.AdditionalFields["sequence"])
+				schema := earlier.InputRequests["A"].Elicitation.RequestedSchema.(map[string]any)
+				answer := schema["properties"].(map[string]any)["answer"].(map[string]any)
+				assert.Equal(t, json.Number("9007199254740993"), answer["maximum"])
+				assert.Equal(t, json.Number("-9007199254740993"), answer["minimum"])
+				assert.Equal(t, json.Number("0.12345678901234567890123456789"), answer["multipleOf"])
+			} else {
+				answer := earlier.InputRequests["A"].Sampling.Tools[0].InputSchema.Properties["answer"].(map[string]any)
+				assert.Equal(t, json.Number("9007199254740993"), answer["maximum"])
+				assert.Equal(t, json.Number("-9007199254740993"), answer["minimum"])
+				assert.Equal(t, json.Number("9007199254740993"), answer["enum"].([]any)[0])
+			}
 			wire, err := json.Marshal(map[string]any{
 				"jsonrpc": "2.0", "id": 2, "method": mcp.MethodTasksGet,
 				"params": map[string]any{"taskId": entry.task.TaskId, "_meta": modernTaskMeta()},
@@ -99,12 +125,19 @@ func TestGetTaskHookCannotChangeNestedInputs(t *testing.T) {
 				encoded, err := json.Marshal(snapshot)
 				require.NoError(t, err)
 				assert.JSONEq(t, string(original), string(encoded), "task and earlier poll must retain their original parameters")
+				assert.Contains(t, string(encoded), "9007199254740993")
+				assert.Contains(t, string(encoded), "-9007199254740993")
+				if tt.name == "elicitation" {
+					assert.Contains(t, string(encoded), "0.12345678901234567890123456789")
+				}
 			}
 		})
 	}
 }
 
 func TestGetTaskUnencodableInputsReturnError(t *testing.T) {
+	cycle := make(map[string]any)
+	cycle["self"] = cycle
 	tests := []struct {
 		name    string
 		request mcp.InputRequest
@@ -114,6 +147,12 @@ func TestGetTaskUnencodableInputsReturnError(t *testing.T) {
 		})},
 		{name: "sampling metadata", request: mcp.NewSamplingInputRequest(mcp.CreateMessageParams{
 			Metadata: make(chan struct{}),
+		})},
+		{name: "cyclic schema", request: mcp.NewElicitationInputRequest(mcp.ElicitationParams{
+			Message: "Continue?", RequestedSchema: cycle,
+		})},
+		{name: "invalid raw schema", request: mcp.NewElicitationInputRequest(mcp.ElicitationParams{
+			Message: "Continue?", RequestedSchema: json.RawMessage("{"),
 		})},
 	}
 	for _, tt := range tests {

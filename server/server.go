@@ -3064,11 +3064,8 @@ func (s *MCPServer) handleGetTask(
 				result.TaskError = taskErrorDetails(resultErr)
 			}
 		case mcp.TaskStatusInputRequired:
-			// Copy the wire representation so hooks cannot mutate nested task parameters.
-			raw, snapshotErr := json.Marshal(pendingInputRequests)
-			if snapshotErr == nil {
-				snapshotErr = json.Unmarshal(raw, &result.InputRequests)
-			}
+			var snapshotErr error
+			result.InputRequests, snapshotErr = copyTaskInputRequests(pendingInputRequests)
 			if snapshotErr != nil {
 				return nil, &requestError{
 					id:   id,
