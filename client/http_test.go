@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
@@ -207,6 +208,68 @@ func TestHTTPClient(t *testing.T) {
 		})
 
 	})
+}
+
+type forwardSamplingResult struct{}
+
+func (forwardSamplingResult) CreateMessage(_ context.Context, request mcp.CreateMessageRequest) (*mcp.CreateMessageResult, error) {
+	if len(request.Messages) != 2 {
+		return nil, fmt.Errorf("expected tool use and result, got %d messages", len(request.Messages))
+	}
+	encoded, err := json.Marshal(request.Messages[1].Content)
+	if err != nil {
+		return nil, err
+	}
+	return &mcp.CreateMessageResult{
+		SamplingMessage: mcp.SamplingMessage{Role: mcp.RoleAssistant, Content: mcp.NewTextContent(string(encoded))},
+		Model:           "test-model",
+	}, nil
+}
+
+func TestStreamableHTTPSamplingPreservesStructuredContent(t *testing.T) {
+	const recordID int64 = 9007199254740993
+	mcpServer := server.NewMCPServer("sampling", "1.0.0")
+	mcpServer.EnableSampling()
+	mcpServer.AddTool(mcp.NewTool("forward"), func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		result := mcp.NewToolResultContent("call", []mcp.Content{mcp.NewTextContent("found")}, false)
+		result.StructuredContent = map[string]int64{"recordId": recordID}
+		sample, err := mcpServer.RequestSampling(ctx, mcp.CreateMessageRequest{CreateMessageParams: mcp.CreateMessageParams{
+			Messages: []mcp.SamplingMessage{
+				{Role: mcp.RoleAssistant, Content: mcp.NewToolUseContent("call", "lookup", map[string]any{})},
+				{Role: mcp.RoleUser, Content: result},
+			},
+			MaxTokens: 10,
+		}})
+		if err != nil {
+			return nil, err
+		}
+		return mcp.NewToolResultText(mcp.GetTextFromContent(sample.Content)), nil
+	})
+	httpServer := servertest.NewTestStreamableHTTPServer(mcpServer)
+	defer httpServer.Close()
+	tr, err := transport.NewStreamableHTTP(httpServer.URL)
+	require.NoError(t, err)
+	c := NewClient(tr, WithProtocolVersion(mcp.ProtocolVersion20251125), WithSamplingHandler(forwardSamplingResult{}))
+	defer c.Close()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	require.NoError(t, c.Start(ctx))
+	init, err := c.Initialize(ctx, mcp.InitializeRequest{Params: mcp.InitializeParams{
+		ProtocolVersion: mcp.ProtocolVersion20251125, ClientInfo: mcp.Implementation{Name: "test-client", Version: "1.0.0"},
+	}})
+	require.NoError(t, err)
+	require.Equal(t, mcp.ProtocolVersion20251125, init.ProtocolVersion)
+
+	result, err := c.CallTool(ctx, mcp.CallToolRequest{Params: mcp.CallToolParams{Name: "forward"}})
+	require.NoError(t, err)
+	require.False(t, result.IsError)
+	require.Len(t, result.Content, 1)
+	var forwarded struct {
+		StructuredContent map[string]int64 `json:"structuredContent"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(mcp.GetTextFromContent(result.Content[0])), &forwarded))
+	require.Equal(t, recordID, forwarded.StructuredContent["recordId"])
 }
 
 func TestHTTPClientDoesNotForwardServerReceivedHeaders(t *testing.T) {
