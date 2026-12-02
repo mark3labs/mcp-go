@@ -30,9 +30,6 @@ func (s *MCPServer) handleMessage(
 	ctx = context.WithValue(ctx, serverKey{}, s)
 	var err *requestError
 
-	ctx = context.WithValue(ctx, serverKey{}, s)
-	var err *requestError
-
 	// Syntax validation pass: check member names before typed unmarshalling.
 	// This ensures invalid JSON-RPC envelope members return INVALID_REQUEST,
 	// not PARSE_ERROR. But first, verify the JSON is well-formed.
@@ -67,7 +64,7 @@ func (s *MCPServer) handleMessage(
 		RawID   json.RawMessage `json:"id,omitempty"`
 		Result  json.RawMessage `json:"result,omitempty"`
 		Error   json.RawMessage `json:"error,omitempty"`
-	} (fix: allow custom methods to have arbitrary param names)
+	}
 	var baseMessage struct {
 		envelope
 		Params struct {
@@ -120,15 +117,6 @@ func (s *MCPServer) handleMessage(
 		if value, ok := baseMessage.ID.(int64); ok && value >= -9007199254740991 && value <= 9007199254740991 {
 			baseMessage.ID = float64(value)
 		}
-	}
-
-	// encoding/json would also accept "Method" or "paramſ" here.
-	if err := validateProtocolMemberNames(message); err != nil {
-		return createErrorResponse(
-			baseMessage.ID,
-			mcp.INVALID_REQUEST,
-			err.Error(),
-		)
 	}
 
 	// Check for valid JSONRPC version

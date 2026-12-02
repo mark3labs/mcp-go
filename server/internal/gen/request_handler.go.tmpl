@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 
 	"github.com/mark3labs/mcp-go/mcp"
 )
@@ -89,15 +90,6 @@ func (s *MCPServer) handleMessage(
 		if value, ok := baseMessage.ID.(int64); ok && value >= -9007199254740991 && value <= 9007199254740991 {
 			baseMessage.ID = float64(value)
 		}
-	}
-
-	// encoding/json would also accept "Method" or "paramſ" here.
-	if err := validateProtocolMemberNames(message); err != nil {
-		return createErrorResponse(
-			baseMessage.ID,
-			mcp.INVALID_REQUEST,
-			err.Error(),
-		)
 	}
 
 	// encoding/json would also accept "Method" or "paramſ" here.
