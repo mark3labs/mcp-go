@@ -3,7 +3,10 @@ package client
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"net"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -142,6 +145,64 @@ func TestClient_HandleSamplingRequestArrayContent(t *testing.T) {
 			},
 		},
 	}, handler.request.Messages)
+}
+
+func TestStdioSamplingPreservesStructuredContent(t *testing.T) {
+	clientPipe, serverPipe := net.Pipe()
+	t.Cleanup(func() { _ = serverPipe.Close() })
+	require.NoError(t, serverPipe.SetDeadline(time.Now().Add(5*time.Second)))
+	handler := &mockSamplingHandler{result: &mcp.CreateMessageResult{
+		SamplingMessage: mcp.SamplingMessage{Role: mcp.RoleAssistant, Content: mcp.NewTextContent("OK")},
+		Model:           "test-model",
+	}}
+	client := NewClient(transport.NewIO(clientPipe, clientPipe, nil), WithSamplingHandler(handler))
+	require.NoError(t, client.Start(t.Context()))
+	t.Cleanup(func() { _ = client.Close() })
+
+	const toolResult = `{"type":"tool_result","toolUseId":"lookup","content":[{"type":"text","text":"found"}],"structuredContent":{"recordId":9007199254740993,"count":2},"StructuredContent":{"recordId":0}}`
+	const toolUse = `{"role":"assistant","content":{"type":"tool_use","name":"lookup","id":"lookup","input":{"count":2}}}`
+	for _, content := range []string{toolResult, "[" + toolResult + "]"} {
+		_, err := fmt.Fprintf(serverPipe, `{"jsonrpc":"2.0","id":1,"method":"sampling/createMessage","params":{"messages":[%s,{"role":"user","content":%s}],"maxTokens":3}}`+"\n", toolUse, content)
+		require.NoError(t, err)
+		var reply transport.JSONRPCResponse
+		require.NoError(t, json.NewDecoder(serverPipe).Decode(&reply))
+		require.Nil(t, reply.Error)
+
+		messages := handler.request.Messages
+		require.Len(t, messages, 2)
+		assert.Equal(t, float64(2), messages[0].Content.(mcp.ToolUseContent).Input.(map[string]any)["count"])
+		block := messages[1].Content
+		if blocks, ok := block.([]mcp.Content); ok {
+			require.Len(t, blocks, 1)
+			block = blocks[0]
+		}
+		result := block.(mcp.ToolResultContent)
+		assert.Equal(t, float64(2), result.StructuredContent.(map[string]any)["count"])
+		encoded, err := json.Marshal(result)
+		require.NoError(t, err)
+		assert.Contains(t, string(encoded), `"recordId":9007199254740993`)
+	}
+}
+
+func TestSamplingHandlerCanEditStructuredContentFromCustomTransport(t *testing.T) {
+	handler := &mockSamplingHandler{result: &mcp.CreateMessageResult{}}
+	client := &Client{samplingHandler: handler}
+	params := map[string]any{"messages": []mcp.SamplingMessage{{
+		Role: mcp.RoleUser, Content: mcp.ToolResultContent{
+			Type: mcp.ContentTypeToolResult, ToolUseID: "lookup",
+			Content: []mcp.Content{mcp.NewTextContent("found")}, StructuredContent: map[string]any{"count": 2},
+		},
+	}}}
+	reply, err := client.handleIncomingRequest(t.Context(), transport.JSONRPCRequest{
+		JSONRPC: mcp.JSONRPC_VERSION, ID: mcp.NewRequestId(1), Method: string(mcp.MethodSamplingCreateMessage), Params: params,
+	})
+	require.NoError(t, err)
+	require.Nil(t, reply.Error)
+	result := handler.request.Messages[0].Content.(mcp.ToolResultContent)
+	result.StructuredContent.(map[string]any)["count"] = 3
+	encoded, err := json.Marshal(result)
+	require.NoError(t, err)
+	assert.Contains(t, string(encoded), `"count":3`)
 }
 
 func TestWithSamplingHandler(t *testing.T) {

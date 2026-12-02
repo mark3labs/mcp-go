@@ -612,8 +612,8 @@ func (c *Stdio) readResponses(ready chan struct{}) {
 
 			// If it has a method and an ID, it's an incoming request
 			if baseMessage.Method != "" && baseMessage.ID != nil {
-				var request JSONRPCRequest
-				if err := json.Unmarshal([]byte(line), &request); err == nil {
+				request, err := unmarshalIncomingRequest([]byte(line), nil)
+				if err == nil {
 					c.handleIncomingRequest(request)
 					continue
 				}

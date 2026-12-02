@@ -879,22 +879,39 @@ func (c *Client) handleSamplingRequestTransport(ctx context.Context, request tra
 		return methodNotSupported(request), nil
 	}
 
-	// Parse the request parameters
-	var params mcp.CreateMessageParams
-	if request.Params != nil {
-		paramsBytes, err := json.Marshal(request.Params)
+	wireParams := request.RawSamplingParams
+	if wireParams == nil {
+		wireParams, _ = request.Params.(json.RawMessage)
+	}
+	paramsBytes := wireParams
+	if paramsBytes == nil && request.Params != nil {
+		var err error
+		paramsBytes, err = json.Marshal(request.Params)
 		if err != nil {
 			return nil, fmt.Errorf("failed to marshal params: %w", err)
 		}
+	}
+	var params mcp.CreateMessageParams
+	if paramsBytes != nil {
 		if err := json.Unmarshal(paramsBytes, &params); err != nil {
 			return invalidParams(request, fmt.Errorf("failed to unmarshal params: %w", err)), nil
 		}
 	}
-
-	// Fix content parsing - HTTP transport unmarshals TextContent as map[string]any
-	// Use the helper function to properly handle content from different transports
+	var wire struct {
+		Messages []struct {
+			Content json.RawMessage `json:"content"`
+		} `json:"messages"`
+	}
+	if wireParams != nil {
+		if err := json.Unmarshal(wireParams, &wire); err != nil {
+			return invalidParams(request, err), nil
+		}
+	}
 	for i := range params.Messages {
 		content, err := mcp.ParseSamplingContent(params.Messages[i].Content)
+		if err == nil && wireParams != nil {
+			content, err = preserveSamplingResultJSON(content, wire.Messages[i].Content)
+		}
 		if err != nil {
 			return invalidParams(request, fmt.Errorf("failed to parse content for message %d: %w", i, err)), nil
 		}
