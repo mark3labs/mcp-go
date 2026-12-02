@@ -178,9 +178,24 @@ func TestStdioSamplingPreservesStructuredContent(t *testing.T) {
 		}
 		result := block.(mcp.ToolResultContent)
 		assert.Equal(t, float64(2), result.StructuredContent.(map[string]any)["count"])
+		result.StructuredContent.(map[string]any)["count"] = float64(3)
 		encoded, err := json.Marshal(result)
 		require.NoError(t, err)
 		assert.Contains(t, string(encoded), `"recordId":9007199254740993`)
+		assert.Contains(t, string(encoded), `"count":2`)
+
+		var fields map[string]json.RawMessage
+		require.NoError(t, json.Unmarshal(result.RawStructuredContent, &fields))
+		fields["count"] = json.RawMessage(`3`)
+		result.RawStructuredContent, err = json.Marshal(fields)
+		require.NoError(t, err)
+		encoded, err = json.Marshal(result)
+		require.NoError(t, err)
+		var forwarded struct {
+			StructuredContent map[string]int64 `json:"structuredContent"`
+		}
+		require.NoError(t, json.Unmarshal(encoded, &forwarded))
+		assert.Equal(t, map[string]int64{"count": 3, "recordId": 9007199254740993}, forwarded.StructuredContent)
 	}
 }
 
