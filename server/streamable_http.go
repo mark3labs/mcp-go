@@ -887,15 +887,15 @@ func (s *StreamableHTTPServer) handlePost(w HTTPResponseWriter, r *HTTPRequest) 
 				writeHTTPError(w, "Invalid session ID", http.StatusNotFound)
 				return
 			}
-			if isTerminated {
-				writeHTTPError(w, "Session terminated", http.StatusNotFound)
-				return
-			}
-			// Ownership is checked after the session ID manager has accepted
-			// the ID and before any session state is reused or created. A
-			// mismatch is indistinguishable from an unknown session.
+			// Ownership is checked before the termination state so a caller
+			// that does not own the session cannot learn from a different
+			// response whether a leaked ID belonged to a terminated session.
 			if !s.sessionOwnedBy(r, sessionIdManager, sessionID) {
 				writeHTTPError(w, "Invalid session ID", http.StatusNotFound)
+				return
+			}
+			if isTerminated {
+				writeHTTPError(w, "Session terminated", http.StatusNotFound)
 				return
 			}
 		}
@@ -1369,8 +1369,15 @@ func (s *StreamableHTTPServer) handleGet(w HTTPResponseWriter, r *HTTPRequest) {
 
 	// A terminated or unknown session must get 404, as it does on POST.
 	if sessionID := r.header().Get(HeaderKeySessionID); sessionID != "" {
-		isTerminated, err := s.resolveSessionIdManager(r).Validate(sessionID)
+		mgr := s.resolveSessionIdManager(r)
+		isTerminated, err := mgr.Validate(sessionID)
 		if err != nil {
+			writeHTTPError(w, "Invalid session ID", http.StatusNotFound)
+			return
+		}
+		// Check ownership before the termination state so non-owners cannot
+		// distinguish a terminated session from an unknown one.
+		if !s.sessionOwnedBy(r, mgr, sessionID) {
 			writeHTTPError(w, "Invalid session ID", http.StatusNotFound)
 			return
 		}
@@ -1691,17 +1698,19 @@ func (s *StreamableHTTPServer) handleSamplingResponse(w HTTPResponseWriter, r *H
 		writeHTTPError(w, "Invalid session ID", http.StatusNotFound)
 		return err
 	}
-	if isTerminated {
-		writeHTTPError(w, "Session terminated", http.StatusNotFound)
-		return fmt.Errorf("session terminated")
-	}
 
 	// A client response bypasses the ordinary POST path, so ownership must be
 	// checked here as well, before the response can reach the session's
-	// pending request table.
+	// pending request table. Ownership is checked before the termination state
+	// so non-owners cannot distinguish a terminated session from an unknown
+	// one.
 	if !s.sessionOwnedBy(r, sessionIdManager, sessionID) {
 		writeHTTPError(w, "Invalid session ID", http.StatusNotFound)
 		return fmt.Errorf("session owner mismatch")
+	}
+	if isTerminated {
+		writeHTTPError(w, "Session terminated", http.StatusNotFound)
+		return fmt.Errorf("session terminated")
 	}
 
 	// Parse the request ID

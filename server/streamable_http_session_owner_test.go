@@ -241,6 +241,52 @@ func TestStreamableHTTP_SessionOwner_Delete(t *testing.T) {
 	assert.False(t, ok)
 }
 
+func TestStreamableHTTP_SessionOwner_TerminatedSessionDoesNotRevealState(t *testing.T) {
+	mcpServer := NewMCPServer("owner-test", "1.0.0")
+	httpServer := NewStreamableHTTPServer(mcpServer,
+		WithStateful(true),
+		WithSessionOwner(headerSessionOwner),
+	)
+	t.Cleanup(func() { _ = httpServer.Shutdown(t.Context()) })
+	ts := httptest.NewServer(httpServer)
+	t.Cleanup(ts.Close)
+
+	sessionID := initOwnerSession(t, ts.URL, "alice")
+
+	deleteReq, err := http.NewRequestWithContext(t.Context(), http.MethodDelete, ts.URL, nil)
+	require.NoError(t, err)
+	deleteReq.Header.Set(HeaderKeySessionID, sessionID)
+	deleteReq.Header.Set(sessionOwnerHeader, "alice")
+	delResp, err := http.DefaultClient.Do(deleteReq)
+	require.NoError(t, err)
+	delResp.Body.Close()
+	require.Equal(t, http.StatusOK, delResp.StatusCode)
+
+	for _, tc := range []struct {
+		name  string
+		owner string
+	}{
+		{name: "owner", owner: "alice"},
+		{name: "non-owner", owner: "bob"},
+	} {
+		t.Run(tc.name+"/POST", func(t *testing.T) {
+			resp, body := postOwnerPing(t, ts.URL, sessionID, tc.owner)
+			assert.Equal(t, http.StatusNotFound, resp.StatusCode)
+			assert.Contains(t, body, "Invalid session ID")
+			assert.NotContains(t, body, "Session terminated",
+				"a terminated session must not be distinguishable from an unknown one")
+		})
+		t.Run(tc.name+"/GET", func(t *testing.T) {
+			resp, _ := openOwnerGET(t, ts.URL, sessionID, tc.owner, "")
+			body, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+			assert.Equal(t, http.StatusNotFound, resp.StatusCode)
+			assert.Contains(t, string(body), "Invalid session ID")
+			assert.NotContains(t, string(body), "Session terminated")
+		})
+	}
+}
+
 func TestStreamableHTTP_SessionOwner_GETRejectsUnknownSession(t *testing.T) {
 	mcpServer := NewMCPServer("owner-test", "1.0.0")
 	httpServer := NewStreamableHTTPServer(mcpServer, WithSessionOwner(headerSessionOwner))
