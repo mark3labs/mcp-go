@@ -378,10 +378,10 @@ type StreamableHTTPServer struct {
 	sessionTools             *sessionToolsStore
 	sessionResources         *sessionResourcesStore
 	sessionResourceTemplates *sessionResourceTemplatesStore
-	activeSessions           sync.Map     // sessionId --> *streamableHttpSession (for sampling responses)
-	pendingRequests          sync.Map     // pendingRequestKey --> pendingClientRequest, for every session
-	modernListeners          sync.Map     // *streamableHttpSession --> context.CancelFunc
-	requestIDCounter         atomic.Int64 // server -> client request IDs, shared across sessions
+	activeSessions           sync.Map             // sessionId --> *streamableHttpSession (for sampling responses)
+	pendingRequests          *pendingRequestTable // pendingRequestKey --> pendingClientRequest, for every session
+	modernListeners          sync.Map             // *streamableHttpSession --> context.CancelFunc
+	requestIDCounter         atomic.Int64         // server -> client request IDs, shared across sessions
 
 	eventStore         EventStore
 	resumableStreams   sync.Map // streamID --> *resumableStream
@@ -462,6 +462,7 @@ func NewStreamableHTTPServer(server *MCPServer, opts ...StreamableHTTPOption) *S
 		sessionResourceTemplates: newSessionResourceTemplatesStore(),
 		sessionOwners:            newSessionOwnerStore(),
 	}
+	s.pendingRequests = newPendingRequestTable(s.sessionOwners)
 
 	// Apply all options
 	for _, opt := range opts {
@@ -837,6 +838,11 @@ func (s *StreamableHTTPServer) handlePost(w HTTPResponseWriter, r *HTTPRequest) 
 	var owner string
 	ownerBound := false
 	ownerKept := false
+	// sessionOwnerBound reports whether the session is bound to a caller. It is
+	// decided by the ownership check, not by the owner record, so a session
+	// torn down between the check and the session's creation cannot make the
+	// session look unbound.
+	sessionOwnerBound := false
 	listening := false
 	if era.modern {
 		if !s.validateModernRequest(w, r, era, requestID) {
@@ -877,6 +883,7 @@ func (s *StreamableHTTPServer) handlePost(w HTTPResponseWriter, r *HTTPRequest) 
 					return
 				}
 				ownerBound = !loaded
+				sessionOwnerBound = true
 			}
 		} else {
 			// Get session ID from header.
@@ -894,6 +901,10 @@ func (s *StreamableHTTPServer) handlePost(w HTTPResponseWriter, r *HTTPRequest) 
 				writeHTTPError(w, "Invalid session ID", http.StatusNotFound)
 				return
 			}
+			// The session belongs to this caller, so the requests it issues
+			// must stay bound to the same owner even if the session is torn
+			// down while this request is still being served.
+			sessionOwnerBound = s.ownershipApplies(sessionID, sessionIdManager)
 			if isTerminated {
 				writeHTTPError(w, "Session terminated", http.StatusNotFound)
 				return
@@ -937,6 +948,7 @@ func (s *StreamableHTTPServer) handlePost(w HTTPResponseWriter, r *HTTPRequest) 
 	// Create ephemeral session if no persistent session exists
 	if session == nil {
 		session = s.newSession(sessionID)
+		session.ownerBound = sessionOwnerBound
 	}
 
 	// Broadcasts only reach sessions the server knows of, and a modern
@@ -1318,26 +1330,52 @@ drainLoop:
 	}
 
 	// Register session after successful initialization
-	// Only register if not already registered (e.g., by a GET connection)
 	if isInitializeRequest && sessionID != "" {
-		if _, exists := s.server.sessions.Load(sessionID); exists {
-			// The session already exists (e.g. a GET registered it), so the
-			// owner record just bound belongs to a live session and must be
-			// kept rather than rolled back.
-			ownerKept = true
-		} else {
-			// Store in activeSessions to prevent duplicate registration from GET
-			s.activeSessions.Store(sessionID, session)
-			// Register the session with the MCPServer for notification support
-			if err := s.server.RegisterSession(ctx, session); err != nil {
-				s.logger.Error("Failed to register POST session", "err", err)
-				s.activeSessions.Delete(sessionID)
-				// Don't fail the request, just log the error
-			} else {
-				ownerKept = true
+		// Registration is best effort: the request is answered either way. The
+		// owner record is only rolled back when no live session is left.
+		ownerKept = s.registerInitializedSession(ctx, sessionID, session)
+	}
+}
+
+// registerInitializedSession registers the session an initialize request
+// created and reports whether its provisional owner record must be kept. It
+// reports false only when registration failed and left no live session behind,
+// so the caller can roll the record back.
+//
+// RegisterSession is the single authority on whether the ID is already taken.
+// Checking the session table first and registering afterwards would leave a
+// window in which a concurrent GET registers the ID, the POST reads the
+// collision as a registration failure, and the deferred rollback removes the
+// owner record of a session that stays live.
+func (s *StreamableHTTPServer) registerInitializedSession(ctx context.Context, sessionID string, session *streamableHttpSession) bool {
+	// Claim the ID in activeSessions before registering so a concurrent GET
+	// cannot install and register a different session object for it.
+	actual, claimed := s.activeSessions.LoadOrStore(sessionID, session)
+	registered, ok := actual.(*streamableHttpSession)
+	if !ok {
+		registered = session
+	}
+	err := s.server.RegisterSession(ctx, registered)
+	if err == nil {
+		return true
+	}
+	if errors.Is(err, ErrSessionExists) {
+		// A concurrent GET registered the ID first. That session is live and
+		// belongs to the same caller, so its owner record must be kept. The
+		// object the GET registered, not the one this POST created, is the
+		// active session.
+		if existing, ok := s.server.sessions.Load(sessionID); ok {
+			if existingSession, ok := existing.(*streamableHttpSession); ok {
+				s.activeSessions.Store(sessionID, existingSession)
 			}
 		}
+		return true
 	}
+	s.logger.Error("Failed to register POST session", "err", err)
+	if claimed {
+		s.activeSessions.Delete(sessionID)
+	}
+	return false
 }
 
 func (s *StreamableHTTPServer) handleGet(w HTTPResponseWriter, r *HTTPRequest) {
@@ -1423,7 +1461,12 @@ func (s *StreamableHTTPServer) handleGet(w HTTPResponseWriter, r *HTTPRequest) {
 	// GET-created session.
 	var owner string
 	ownerBound := false
+	// sessionOwnerBound is decided by the ownership check rather than by the
+	// owner record, so a session torn down between the check and the session's
+	// creation cannot make the session look unbound.
+	sessionOwnerBound := false
 	if sessionID != "" && s.sessionOwner != nil && s.ownershipApplies(sessionID, resolveManager()) {
+		sessionOwnerBound = true
 		owner = s.sessionOwnerFor(r)
 		if sessionIDSupplied {
 			recorded, ok := s.sessionOwners.load(sessionID)
@@ -1453,6 +1496,7 @@ func (s *StreamableHTTPServer) handleGet(w HTTPResponseWriter, r *HTTPRequest) {
 	// where concurrent GETs could both create and register duplicate sessions
 	var session *streamableHttpSession
 	newSession := s.newSession(sessionKey)
+	newSession.ownerBound = sessionOwnerBound
 	actual, loaded := s.activeSessions.LoadOrStore(sessionKey, newSession)
 	session = actual.(*streamableHttpSession)
 
@@ -1461,7 +1505,10 @@ func (s *StreamableHTTPServer) handleGet(w HTTPResponseWriter, r *HTTPRequest) {
 		if err := s.server.RegisterSession(r.ctx(), session); err != nil {
 			s.activeSessions.Delete(sessionKey)
 			// Roll back the ownership record created for a session that never
-			// came to exist.
+			// came to exist. Unlike the POST path, ownerBound is only set for
+			// an ID this request generated, so a collision here means the ID
+			// already named a session this caller never bound; the record this
+			// request created must not be left claiming it.
 			if ownerBound {
 				s.sessionOwners.deleteIf(sessionID, owner)
 			}
@@ -1767,8 +1814,15 @@ func (s *StreamableHTTPServer) deliverSamplingResponse(w HTTPResponseWriter, ses
 	// routable for as long as the request is pending: concurrent POSTs on one
 	// session ID each serve it with a session object of their own unless the
 	// session is registered, and any of them may finish first.
-	pendingInterface, exists := s.pendingRequests.Load(pendingRequestKey{sessionID: sessionID, requestID: response.requestID})
+	//
+	// The lookup and the hand-off run under the table lock, so a cleanup that
+	// runs concurrently either ends the request first, in which case the
+	// response is rejected below, or ends it after the waiter has already
+	// received the response.
+	s.pendingRequests.mu.Lock()
+	pendingInterface, exists := s.pendingRequests.requests.Load(pendingRequestKey{sessionID: sessionID, requestID: response.requestID})
 	if !exists {
+		s.pendingRequests.mu.Unlock()
 		if _, active := s.activeSessions.Load(sessionID); !active {
 			writeHTTPError(w, "No active session found for the given session ID", http.StatusNotFound)
 			return fmt.Errorf("no active session found for session %s", sessionID)
@@ -1779,6 +1833,7 @@ func (s *StreamableHTTPServer) deliverSamplingResponse(w HTTPResponseWriter, ses
 
 	pending, ok := pendingInterface.(pendingClientRequest)
 	if !ok {
+		s.pendingRequests.mu.Unlock()
 		writeHTTPError(w, "Failed to deliver response", http.StatusInternalServerError)
 		return fmt.Errorf("invalid pending request type for session %s, request %d", sessionID, response.requestID)
 	}
@@ -1799,9 +1854,11 @@ func (s *StreamableHTTPServer) deliverSamplingResponse(w HTTPResponseWriter, ses
 	// Attempt to deliver the response with timeout to prevent indefinite blocking
 	select {
 	case responseChan <- response:
+		s.pendingRequests.mu.Unlock()
 		s.logger.Info("Delivered sampling response", "session", sessionID, "request", response.requestID)
 		return nil
 	default:
+		s.pendingRequests.mu.Unlock()
 		writeHTTPError(w, "Failed to deliver response", http.StatusInternalServerError)
 		return fmt.Errorf("failed to deliver sampling response for session %s, request %d: channel full or blocked", sessionID, response.requestID)
 	}
@@ -1943,26 +2000,15 @@ func (s *StreamableHTTPServer) cleanupSessionState(ctx context.Context, sessionI
 	if s.eventStore != nil {
 		s.cleanupResumableState(ctx, sessionID)
 	}
-	// Cancel pending server-initiated requests for this session so their
-	// waiting goroutines exit with an error instead of lingering on a
-	// deleted session. A response that arrives afterwards is rejected by
-	// deliverSamplingResponse's active-session check.
-	s.pendingRequests.Range(func(key, value any) bool {
-		pendingKey, ok := key.(pendingRequestKey)
-		if !ok || pendingKey.sessionID != sessionID {
-			return true
-		}
-		if pending, ok := value.(pendingClientRequest); ok {
-			select {
-			case pending.response <- samplingResponseItem{
-				err: fmt.Errorf("session %s was terminated", sessionID),
-			}:
-			default:
-			}
-		}
-		s.pendingRequests.Delete(key)
-		return true
-	})
+	// End the session's pending server-initiated requests and drop its
+	// ownership record in one critical section. Registration takes the same
+	// lock, so a request cannot be added once this sweep has run, and a
+	// response cannot be handed to a waiter of a session that is no longer
+	// owned.
+	s.pendingRequests.mu.Lock()
+	s.pendingRequests.cancelSession(sessionID)
+	s.sessionOwners.delete(sessionID)
+	s.pendingRequests.mu.Unlock()
 	// Unregister first to stop notification routing before deleting data.
 	s.server.UnregisterSession(ctx, sessionID)
 	s.activeSessions.Delete(sessionID)
@@ -1971,7 +2017,6 @@ func (s *StreamableHTTPServer) cleanupSessionState(ctx context.Context, sessionI
 	s.sessionResourceTemplates.delete(sessionID)
 	s.sessionLogLevels.delete(sessionID)
 	s.sessionLastActive.Delete(sessionID)
-	s.sessionOwners.delete(sessionID)
 }
 
 // startSessionSweeper launches a background goroutine that periodically removes
@@ -2235,6 +2280,65 @@ type pendingRequestKey struct {
 	requestID int64
 }
 
+// pendingRequestTable holds the server-initiated requests that await a client
+// response. Every session shares the server's table, so a response is routed by
+// session ID and request ID whichever session object issued the request.
+//
+// The lock serializes registration and delivery against session cleanup.
+// Cleanup ends every request of a session and drops the session's ownership
+// record in one critical section; registration refuses to add a request for a
+// session whose ownership record is already gone. Without that, a request
+// registered after cleanup's sweep would wait on a session that no longer
+// exists, and a response arriving for it could still be delivered.
+type pendingRequestTable struct {
+	owners   *sessionOwnerStore
+	mu       sync.Mutex
+	requests sync.Map // pendingRequestKey -> pendingClientRequest
+}
+
+func newPendingRequestTable(owners *sessionOwnerStore) *pendingRequestTable {
+	return &pendingRequestTable{owners: owners}
+}
+
+// add records req for key. When the session is owner-bound, the request is
+// only registered while the session's ownership record still exists, which
+// cleanupSessionState deletes under the same lock, so a request cannot be
+// added to a session that is being torn down.
+func (t *pendingRequestTable) add(key pendingRequestKey, req pendingClientRequest, ownerBound bool) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	// A table created outside a server, as newStreamableHttpSession does for a
+	// standalone session, has no ownership records to consult.
+	if ownerBound && t.owners != nil {
+		if _, ok := t.owners.load(key.sessionID); !ok {
+			return fmt.Errorf("session %s was terminated", key.sessionID)
+		}
+	}
+	t.requests.Store(key, req)
+	return nil
+}
+
+// cancelSession releases the waiters of every pending request of the session
+// with an error and removes the entries. The caller must hold the lock.
+func (t *pendingRequestTable) cancelSession(sessionID string) {
+	t.requests.Range(func(key, value any) bool {
+		pendingKey, ok := key.(pendingRequestKey)
+		if !ok || pendingKey.sessionID != sessionID {
+			return true
+		}
+		if pending, ok := value.(pendingClientRequest); ok {
+			select {
+			case pending.response <- samplingResponseItem{
+				err: fmt.Errorf("session %s was terminated", sessionID),
+			}:
+			default:
+			}
+		}
+		t.requests.Delete(key)
+		return true
+	})
+}
+
 // Elicitation support types for HTTP transport
 type elicitationRequestItem struct {
 	requestID int64
@@ -2371,11 +2475,16 @@ type streamableHttpSession struct {
 	elicitationRequestChan chan elicitationRequestItem // server -> client elicitation requests
 	rootsRequestChan       chan rootsRequestItem       // server -> client list roots requests
 
-	// samplingRequests holds the server requests awaiting a client response.
+	// pendingRequests holds the server requests awaiting a client response.
 	// Every session a StreamableHTTPServer creates shares the server's table,
 	// so a response is routed by session ID and request ID whichever session
 	// object issued the request, and however long that object is registered.
-	samplingRequests *sync.Map     // pendingRequestKey -> pendingClientRequest
+	pendingRequests *pendingRequestTable
+	// ownerBound reports whether the server had recorded an owner for this
+	// session's ID when the session was created. cleanupSessionState deletes
+	// that record, which is what makes a pending request registered afterwards
+	// detectable.
+	ownerBound       bool
 	requestIDCounter *atomic.Int64 // shared per server so IDs stay unique across sessions with the same session ID
 
 	// Whether the session serves a subscriptions/listen stream, and the
@@ -2397,7 +2506,7 @@ func newStreamableHttpSession(sessionID string, toolStore *sessionToolsStore, re
 		samplingRequestChan:    make(chan samplingRequestItem, 10),
 		elicitationRequestChan: make(chan elicitationRequestItem, 10),
 		rootsRequestChan:       make(chan rootsRequestItem, 10),
-		samplingRequests:       new(sync.Map),
+		pendingRequests:        newPendingRequestTable(nil),
 		requestIDCounter:       requestIDCounter,
 	}
 	return s
@@ -2407,7 +2516,11 @@ func newStreamableHttpSession(sessionID string, toolStore *sessionToolsStore, re
 // request ID counter and table of pending server requests.
 func (s *StreamableHTTPServer) newSession(sessionID string) *streamableHttpSession {
 	session := newStreamableHttpSession(sessionID, s.sessionTools, s.sessionResources, s.sessionResourceTemplates, s.sessionLogLevels, &s.requestIDCounter)
-	session.samplingRequests = &s.pendingRequests
+	session.pendingRequests = s.pendingRequests
+	// Default to whether the server has an owner record for the ID. The request
+	// handlers override this with the result of their ownership check, which
+	// also covers a session torn down between that check and this call.
+	_, session.ownerBound = s.sessionOwners.load(sessionID)
 	return session
 }
 
@@ -2533,13 +2646,17 @@ func (s *streamableHttpSession) RequestSampling(ctx context.Context, request mcp
 		response:  responseChan,
 	}
 
-	// Store the pending request
+	// Store the pending request. Registration is refused once the session has
+	// been cleaned up, so the caller does not wait for a response that can no
+	// longer be delivered.
 	pendingKey := pendingRequestKey{sessionID: s.sessionID, requestID: requestID}
-	s.samplingRequests.Store(pendingKey, pendingClientRequest{
+	if err := s.pendingRequests.add(pendingKey, pendingClientRequest{
 		method:   mcp.MethodSamplingCreateMessage,
 		response: responseChan,
-	})
-	defer s.samplingRequests.Delete(pendingKey)
+	}, s.ownerBound); err != nil {
+		return nil, err
+	}
+	defer s.pendingRequests.requests.Delete(pendingKey)
 
 	// Prefer the originating POST's SSE stream, as RequestElicitation does,
 	// so a client without a standalone GET stream still receives the request.
@@ -2606,13 +2723,17 @@ func (s *streamableHttpSession) ListRoots(ctx context.Context, request mcp.ListR
 		response:  responseChan,
 	}
 
-	// Store the pending request
+	// Store the pending request. Registration is refused once the session has
+	// been cleaned up, so the caller does not wait for a response that can no
+	// longer be delivered.
 	pendingKey := pendingRequestKey{sessionID: s.sessionID, requestID: requestID}
-	s.samplingRequests.Store(pendingKey, pendingClientRequest{
+	if err := s.pendingRequests.add(pendingKey, pendingClientRequest{
 		method:   mcp.MethodListRoots,
 		response: responseChan,
-	})
-	defer s.samplingRequests.Delete(pendingKey)
+	}, s.ownerBound); err != nil {
+		return nil, err
+	}
+	defer s.pendingRequests.requests.Delete(pendingKey)
 
 	// Prefer the originating POST's SSE stream, as RequestElicitation does,
 	// so a client without a standalone GET stream still receives the request.
@@ -2668,13 +2789,17 @@ func (s *streamableHttpSession) RequestElicitation(ctx context.Context, request 
 		response:  responseChan,
 	}
 
-	// Store the pending request
+	// Store the pending request. Registration is refused once the session has
+	// been cleaned up, so the caller does not wait for a response that can no
+	// longer be delivered.
 	pendingKey := pendingRequestKey{sessionID: s.sessionID, requestID: requestID}
-	s.samplingRequests.Store(pendingKey, pendingClientRequest{
+	if err := s.pendingRequests.add(pendingKey, pendingClientRequest{
 		method:   mcp.MethodElicitationCreate,
 		response: responseChan,
-	})
-	defer s.samplingRequests.Delete(pendingKey)
+	}, s.ownerBound); err != nil {
+		return nil, err
+	}
+	defer s.pendingRequests.requests.Delete(pendingKey)
 
 	// Prefer the originating POST's SSE stream when this call comes from an
 	// active POST handler with a streaming response, so a client that only
