@@ -880,6 +880,11 @@ func (c *StreamableHTTP) SendRequest(
 		body := readErrorBody(resp.Body)
 		if isJSONRPCErrorBody(body) {
 			if err := json.Unmarshal(body, &errResponse); err == nil && errResponse.Error != nil {
+				// JSON-RPC 2.0 allows id: null on error responses when the request ID
+				// could not be determined (e.g. parse errors or body-limit rejections).
+				if !errResponse.ID.IsNil() && errResponse.ID.String() != request.ID.String() {
+					return nil, fmt.Errorf("response ID mismatch: got %s, want %s", errResponse.ID, request.ID)
+				}
 				return &errResponse, nil
 			}
 		}
@@ -914,6 +919,9 @@ func (c *StreamableHTTP) SendRequest(
 		if response.ID.IsNil() {
 			return nil, fmt.Errorf("response should contain RPC id: %v", response)
 		}
+		if response.ID.String() != request.ID.String() {
+			return nil, fmt.Errorf("response ID mismatch: got %s, want %s", response.ID, request.ID)
+		}
 
 		c.markInitializedOnDiscover(request, &response)
 		c.markSessionStarted(request, &response, session)
@@ -922,7 +930,7 @@ func (c *StreamableHTTP) SendRequest(
 
 	case "text/event-stream":
 		// Server is using SSE for streaming responses
-		sseResponse, err := c.handleSSEResponse(ctx, resp.Body, false)
+		sseResponse, err := c.handleSSEResponse(ctx, resp.Body, &request.ID)
 		if err != nil {
 			return nil, err
 		}
@@ -1066,8 +1074,8 @@ func (c *StreamableHTTP) sendHTTP(
 
 // handleSSEResponse processes an SSE stream for a specific request.
 // It returns the final result for the request once received, or an error.
-// If ignoreResponse is true, it won't return when a response messge is received. This is for continuous listening.
-func (c *StreamableHTTP) handleSSEResponse(ctx context.Context, reader io.ReadCloser, ignoreResponse bool) (*JSONRPCResponse, error) {
+// A nil expectedID ignores responses for continuous listening.
+func (c *StreamableHTTP) handleSSEResponse(ctx context.Context, reader io.ReadCloser, expectedID *mcp.RequestId) (*JSONRPCResponse, error) {
 	// Create a channel for this specific request
 	responseChan := make(chan *JSONRPCResponse, 1)
 	// readErrChan reports how the SSE stream ended: nil means a clean EOF.
@@ -1124,7 +1132,7 @@ func (c *StreamableHTTP) handleSSEResponse(ctx context.Context, reader io.ReadCl
 				}
 			}
 
-			if !ignoreResponse {
+			if expectedID != nil && message.ID.String() == expectedID.String() {
 				delivered = true
 				responseChan <- &message
 			}
@@ -1135,7 +1143,7 @@ func (c *StreamableHTTP) handleSSEResponse(ctx context.Context, reader io.ReadCl
 		// before the response, once it has sent an event ID, and the client
 		// polls it by reconnecting (SEP-1699). A stream that breaks off
 		// fails the request, as before.
-		for readErr == nil && !ignoreResponse && !delivered && ctx.Err() == nil && cursor.lastEventID != "" && !c.isModern() {
+		for readErr == nil && expectedID != nil && !delivered && ctx.Err() == nil && cursor.lastEventID != "" && !c.isModern() {
 			_, readErr = c.resumeSSE(ctx, &cursor, handle)
 			if readErr != nil {
 				readErr = fmt.Errorf("failed to resume the SSE stream for the response: %w", readErr)
@@ -1158,7 +1166,7 @@ func (c *StreamableHTTP) handleSSEResponse(ctx context.Context, reader io.ReadCl
 			return nil, readErr
 		}
 		// The stream ended cleanly without delivering a response.
-		if ignoreResponse {
+		if expectedID == nil {
 			// For continuous listening, a clean EOF means the server closed the
 			// stream normally — this is a successful (ended) session, not a failure.
 			return nil, nil
@@ -1583,14 +1591,14 @@ func (c *StreamableHTTP) createGETConnectionToServer(ctx context.Context) (opene
 		return false, fmt.Errorf("unexpected content type: %s", resp.Header.Get("Content-Type"))
 	}
 
-	// With ignoreResponse set, this returns nil error when the stream ends
+	// With no expected ID, this returns nil error when the stream ends
 	// cleanly (server closed the connection), and a non-nil error on context
 	// cancellation or an actual read/protocol failure.
 	// NOTICE: Due to the ambiguity of the specification, other SDKs may use the GET connection to transfer the response
 	// messages. To be more compatible, we should handle this response, however, as the transport layer is message-based,
 	// currently, there is no convenient way to handle this response.
 	// So we ignore the response here. It's not a bug, but may be not compatible with other SDKs.
-	_, err = c.handleSSEResponse(ctx, resp.Body, true)
+	_, err = c.handleSSEResponse(ctx, resp.Body, nil)
 	if err != nil {
 		return true, fmt.Errorf("failed to handle SSE response: %w", err)
 	}
