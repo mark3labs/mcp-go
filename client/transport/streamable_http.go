@@ -1115,8 +1115,8 @@ func (c *StreamableHTTP) handleSSEResponse(ctx context.Context, reader io.ReadCl
 			var rawMessage map[string]json.RawMessage
 			if err := json.Unmarshal([]byte(data), &rawMessage); err == nil {
 				if _, hasMethod := rawMessage["method"]; hasMethod && !message.ID.IsNil() {
-					var request JSONRPCRequest
-					if err := json.Unmarshal([]byte(data), &request); err == nil {
+					request, err := unmarshalIncomingRequest([]byte(data), rawMessage["params"])
+					if err == nil {
 						// This is a request from the server
 						c.handleIncomingRequest(ctx, request)
 						return
