@@ -1,0 +1,18 @@
+# Source-linked documentation proposal; see request-path.md.
+canvas: {background: "#ffffff"}
+theme:
+  text: {size: 28, color: "#17251F"}
+  palette: {top: "#9ACFBC", left: "#4A887A", right: "#7EAD9F"}
+nodes:
+  scene:
+    shape: composite
+    layout: {mode: auto, gap: 1.2}
+    parts:
+      - {"id": "client", "shape": "rectangle", "label": "MCP client", "style": {"text": {"size": 28, "family": "Source Sans Pro"}}, "geom": {"w": 160, "d": 90, "h": 20}}
+      - {"id": "stdio", "shape": "rectangle", "label": "StdioServer", "style": {"text": {"size": 28, "family": "Source Sans Pro"}}, "geom": {"w": 176, "d": 90, "h": 20}}
+      - {"id": "dispatch", "shape": "rectangle", "label": "MCPServer dispatch", "style": {"text": {"size": 28, "family": "Source Sans Pro"}}, "geom": {"w": 288, "d": 90, "h": 20}}
+      - {"id": "hello", "shape": "rectangle", "label": "helloHandler", "style": {"text": {"size": 28, "family": "Source Sans Pro"}}, "geom": {"w": 192, "d": 90, "h": 20}}
+    connectors:
+      - {"from": "client", "to": "stdio", "routing": "orthogonal", "arrow": "triangle"}
+      - {"from": "stdio", "to": "dispatch", "routing": "orthogonal", "arrow": "triangle"}
+      - {"from": "dispatch", "to": "hello", "routing": "orthogonal", "arrow": "triangle"}
