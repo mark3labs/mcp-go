@@ -812,6 +812,12 @@ func (s *StreamableHTTPServer) handlePost(w HTTPResponseWriter, r *HTTPRequest) 
 			sessionID = r.header().Get(HeaderKeySessionID)
 			isTerminated, err := sessionIdManager.Validate(sessionID)
 			if err != nil {
+				// 404 tells the client to start a new session; a request that
+				// sent no session ID gets 400, as the spec says.
+				if sessionID == "" {
+					writeHTTPError(w, "Missing session ID", http.StatusBadRequest)
+					return
+				}
 				writeHTTPError(w, "Invalid session ID", http.StatusNotFound)
 				return
 			}
