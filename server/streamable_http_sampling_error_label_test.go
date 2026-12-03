@@ -39,7 +39,7 @@ func TestStreamableHTTPServer_ClientErrorLabeledByMethod(t *testing.T) {
 
 			const requestID int64 = 1
 			respChan := make(chan samplingResponseItem, 1)
-			session.samplingRequests.Store(pendingRequestKey{sessionID: sessionID, requestID: requestID}, pendingClientRequest{
+			session.pendingRequests.requests.Store(pendingRequestKey{sessionID: sessionID, requestID: requestID}, pendingClientRequest{
 				method:   tc.method,
 				response: respChan,
 			})
