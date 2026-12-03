@@ -3197,6 +3197,7 @@ func (s *MCPServer) completeTask(entry *taskEntry, result any, err error) {
 	completedAt := time.Now()
 	duration := completedAt.Sub(entry.createdAt)
 
+	failed := err != nil
 	if err != nil {
 		entry.task.Status = mcp.TaskStatusFailed
 		entry.task.StatusMessage = err.Error()
@@ -3204,6 +3205,13 @@ func (s *MCPServer) completeTask(entry *taskEntry, result any, err error) {
 	} else {
 		entry.task.Status = mcp.TaskStatusCompleted
 		entry.result = result
+		// A tool result with isError set fails the task; tasks/result
+		// still returns that result.
+		if toolResultIsError(result) {
+			failed = true
+			entry.task.Status = mcp.TaskStatusFailed
+			entry.task.StatusMessage = "tool returned an error result"
+		}
 	}
 
 	// Update the lastUpdatedAt timestamp
@@ -3235,13 +3243,25 @@ func (s *MCPServer) completeTask(entry *taskEntry, result any, err error) {
 	// Fire task hooks, after the created hook if it is still running
 	if s.taskHooks != nil {
 		s.fireTaskHook(context.Background(), entry, func(ctx context.Context) {
-			if err != nil {
+			if failed {
 				s.taskHooks.taskFailed(ctx, metrics)
 			} else {
 				s.taskHooks.taskCompleted(ctx, metrics)
 			}
 		})
 	}
+}
+
+// toolResultIsError reports whether a stored task result is a tool result
+// with isError set.
+func toolResultIsError(result any) bool {
+	switch r := result.(type) {
+	case *mcp.CallToolResult:
+		return r != nil && r.IsError
+	case *mcp.CreateTaskResult:
+		return r != nil && r.IsError
+	}
+	return false
 }
 
 // cancelTask cancels a running task.
