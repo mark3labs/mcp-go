@@ -204,7 +204,9 @@ func (c *InProcessTransport) SendNotification(ctx context.Context, notification 
 // SetNotificationHandler sets the handler for server notifications. A
 // notification sent while the server handles a client message is passed to
 // the handler on that message's goroutine, so the handler can run on several
-// goroutines at once and must guard any state it shares.
+// goroutines at once and must guard any state it shares. The handler must not
+// block waiting for server work that sends notifications for the same request,
+// because those sends wait for the handler call in progress.
 func (c *InProcessTransport) SetNotificationHandler(handler func(notification mcp.JSONRPCNotification)) {
 	c.notifyMu.Lock()
 	defer c.notifyMu.Unlock()

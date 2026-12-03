@@ -234,7 +234,9 @@ func (c *Client) Close() error {
 // Multiple handlers can be registered and will be called in the order they were added.
 // Handlers registered during dispatch receive subsequent notifications.
 // Notifications from concurrent requests can reach the handlers on several
-// goroutines at once, so handlers must guard any state they share.
+// goroutines at once, so handlers must guard any state they share. A handler
+// must not block waiting for server work that sends notifications for the
+// same request, because those sends wait for the handler call in progress.
 func (c *Client) OnNotification(
 	handler func(notification mcp.JSONRPCNotification),
 ) {
