@@ -4517,6 +4517,46 @@ func TestMCPServer_Complete(t *testing.T) {
 				},
 			}, response)
 		})
+
+		t.Run("More than 100 values", func(t *testing.T) {
+			values := make([]string, 150)
+			for i := range values {
+				values[i] = fmt.Sprintf("value-%d", i)
+			}
+			server := NewMCPServer("test-server", "1.0.0",
+				WithCompletions(),
+				WithPromptCompletionProvider(
+					promptCompletionProviderFunc(func(
+						ctx context.Context,
+						promptName string,
+						argument mcp.CompleteArgument,
+						context mcp.CompleteContext,
+					) (*mcp.Completion, error) {
+						return &mcp.Completion{Values: values}, nil
+					}),
+				),
+			)
+			response := server.HandleMessage(t.Context(), []byte(`{
+				"jsonrpc": "2.0",
+				"id": 1,
+				"method": "completion/complete",
+				"params": {
+					"ref": {"type": "ref/prompt", "name": "code_review"},
+					"argument": {"name": "language", "value": ""}
+				}
+			}`))
+			assert.Equal(t, mcp.JSONRPCResponse{
+				JSONRPC: mcp.JSONRPC_VERSION,
+				ID:      mcp.NewRequestId(float64(1)),
+				Result: mcp.CompleteResult{
+					Completion: mcp.Completion{
+						Values:  values[:100],
+						Total:   150,
+						HasMore: true,
+					},
+				},
+			}, response)
+		})
 	})
 }
 
