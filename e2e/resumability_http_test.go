@@ -220,7 +220,7 @@ func toolResponse(t *testing.T, raw json.RawMessage) (int, string) {
 // startServer builds an MCP server with two tools: "emitter", which sends a
 // notifications/message per command received on the returned channel until
 // told to return, and "quiet", which returns immediately without streaming.
-func startServer(t *testing.T, store server.EventStore) (*server.MCPServer, *httptest.Server, chan string) {
+func startServer(t *testing.T, store server.EventStore, opts ...server.StreamableHTTPOption) (*server.MCPServer, *httptest.Server, chan string) {
 	t.Helper()
 	mcpServer := server.NewMCPServer("resumability-test-server", "1.0.0")
 
@@ -242,7 +242,6 @@ func startServer(t *testing.T, store server.EventStore) (*server.MCPServer, *htt
 		return mcp.NewToolResultText("quiet-done"), nil
 	})
 
-	var opts []server.StreamableHTTPOption
 	if store != nil {
 		opts = append(opts, server.WithEventStore(store))
 	}
@@ -605,7 +604,7 @@ func TestResumability_UnknownLastEventID(t *testing.T) {
 // Terminating a session purges its recorded events: an event id that resumed
 // fine while the session lived is rejected after DELETE.
 func TestResumability_TerminatedSessionCannotResume(t *testing.T) {
-	mcpServer, ts, _ := startServer(t, server.NewInMemoryEventStore())
+	mcpServer, ts, _ := startServer(t, server.NewInMemoryEventStore(), server.WithStateful(true))
 	sid := initSession(t, ts)
 
 	resp, cancelGET := openGET(t, ts, sid, "")
