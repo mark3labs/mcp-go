@@ -1,7 +1,6 @@
 package server
 
 import (
-	"context"
 	"encoding/json"
 	"testing"
 
@@ -71,7 +70,7 @@ func TestHandleMessage_MalformedParamsErrorCode(t *testing.T) {
 				WithPromptCapabilities(true),
 				WithCompletions(),
 			)
-			resp := s.HandleMessage(context.Background(), json.RawMessage(tt.message))
+			resp := s.HandleMessage(t.Context(), json.RawMessage(tt.message))
 			errResp, ok := resp.(mcp.JSONRPCError)
 			require.True(t, ok, "expected a JSONRPCError response, got %T", resp)
 			assert.Equal(t, tt.wantCode, errResp.Error.Code)
@@ -84,7 +83,7 @@ func TestHandleMessage_MalformedParamsErrorCode(t *testing.T) {
 // keeps -32600 Invalid Request.
 func TestHandleMessage_InvalidRequestObjectKeepsInvalidRequest(t *testing.T) {
 	s := NewMCPServer("test", "1.0.0", WithToolCapabilities(true))
-	resp := s.HandleMessage(context.Background(), json.RawMessage(
+	resp := s.HandleMessage(t.Context(), json.RawMessage(
 		`{"jsonrpc":"2.0","id":true,"method":"tools/list"}`))
 	errResp, ok := resp.(mcp.JSONRPCError)
 	require.True(t, ok, "expected a JSONRPCError response, got %T", resp)
