@@ -538,6 +538,26 @@ func NewListToolsResult(tools []Tool, nextCursor Cursor) *ListToolsResult {
 	}
 }
 
+// NewListSkillsResult creates a skills/list result. A nil skills slice is
+// stored as an empty slice so the result marshals as "skills":[] and can be
+// decoded again. ListSkillsResult rejects a JSON null skills member.
+func NewListSkillsResult(skills []Skill, nextCursor Cursor) *ListSkillsResult {
+	if skills == nil {
+		skills = []Skill{}
+	}
+	return &ListSkillsResult{
+		PaginatedResult: PaginatedResult{
+			NextCursor: nextCursor,
+		},
+		Skills: skills,
+	}
+}
+
+// NewGetSkillResult creates a skills/get result.
+func NewGetSkillResult(skill Skill) *GetSkillResult {
+	return &GetSkillResult{Skill: skill}
+}
+
 // NewInitializeResult creates a new InitializeResult
 func NewInitializeResult(
 	protocolVersion string,
