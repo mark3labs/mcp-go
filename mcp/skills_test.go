@@ -258,6 +258,27 @@ func TestNewSkillResults(t *testing.T) {
 	assert.Equal(t, skill.URI, got.Skill.URI)
 	assert.ErrorIs(t, Skill{}.Validate(), ErrInvalidSkill)
 	assert.True(t, errors.Is(Skill{}.Validate(), ErrInvalidSkill))
+
+	empty := NewListSkillsResult(nil, "")
+	encoded, err := json.Marshal(empty)
+	require.NoError(t, err)
+	assert.Contains(t, string(encoded), `"skills":[]`)
+	var roundTrip ListSkillsResult
+	require.NoError(t, json.Unmarshal(encoded, &roundTrip))
+	assert.Empty(t, roundTrip.Skills)
+
+	hostOnly := Skill{
+		URI:         "skill://refunds/SKILL.md",
+		Frontmatter: map[string]any{"name": "refunds", "description": "Process refunds"},
+		Resources:   SkillResources{Dynamic: true},
+	}
+	require.NoError(t, hostOnly.Validate())
+	queryEscape := Skill{
+		URI:         "skill://acme/refunds?x=/SKILL.md",
+		Frontmatter: map[string]any{"name": "refunds", "description": "Process refunds"},
+		Resources:   SkillResources{Dynamic: true},
+	}
+	assert.ErrorIs(t, queryEscape.Validate(), ErrInvalidSkill)
 }
 
 func skillEntryJSON(uri, name, description, resources string) string {

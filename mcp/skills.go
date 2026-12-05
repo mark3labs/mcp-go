@@ -171,6 +171,9 @@ func (s Skill) Validate() error {
 	if name != nameFromURI {
 		return fmt.Errorf("%w: frontmatter name %q does not match uri %q", ErrInvalidSkill, name, s.URI)
 	}
+	if _, err := skillDirectory(s.URI); err != nil {
+		return err
+	}
 	if s.Resources.Dynamic {
 		return nil
 	}
