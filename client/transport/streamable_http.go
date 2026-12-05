@@ -267,6 +267,14 @@ func (c *StreamableHTTP) Start(ctx context.Context) error {
 	default:
 	}
 
+	// A session adopted with WithSession is not initialized again, so no
+	// initialize request opens the gate the listener waits on.
+	if sessionID, _ := c.sessionID.Load().(string); sessionID != "" {
+		c.initializedOnce.Do(func() {
+			close(c.initialized)
+		})
+	}
+
 	// For Streamable HTTP, we don't need to establish a persistent connection by default
 	if c.getListeningEnabled {
 		go func() {
@@ -335,6 +343,8 @@ func (c *StreamableHTTP) isClosed() bool {
 // sending it a DELETE request. It is a no-op for an empty session ID and
 // for the modern protocol, which has no protocol-level sessions to
 // terminate. DELETE failures are logged, not returned.
+const closeAuthLookupTimeout = 2 * time.Second
+
 func (c *StreamableHTTP) deleteSession(sessionID string) {
 	// Protocol version 2026-07-28 removed protocol-level sessions, so
 	// there is nothing to terminate and DELETE is not part of the
@@ -357,10 +367,29 @@ func (c *StreamableHTTP) deleteSession(sessionID string) {
 			req.Header.Set(HeaderKeyProtocolVersion, version)
 		}
 	}
+	for k, v := range c.headers {
+		req.Header.Set(k, v)
+	}
 
 	// Set custom Host header if provided
 	if c.host != "" {
 		req.Host = c.host
+	}
+
+	if c.oauthHandler != nil {
+		lookupCtx, cancelLookup := context.WithTimeout(ctx, closeAuthLookupTimeout)
+		authHeader, err := c.oauthHandler.GetAuthorizationHeader(lookupCtx)
+		cancelLookup()
+		if err != nil {
+			c.logger.Error("failed to get authorization header for close request", "err", err)
+		} else {
+			req.Header.Set("Authorization", authHeader)
+		}
+	}
+	if c.headerFunc != nil {
+		for k, v := range c.headerFunc(ctx) {
+			req.Header.Set(k, v)
+		}
 	}
 	res, err := c.httpClient.Do(req)
 	if err != nil {
@@ -1086,8 +1115,8 @@ func (c *StreamableHTTP) handleSSEResponse(ctx context.Context, reader io.ReadCl
 			var rawMessage map[string]json.RawMessage
 			if err := json.Unmarshal([]byte(data), &rawMessage); err == nil {
 				if _, hasMethod := rawMessage["method"]; hasMethod && !message.ID.IsNil() {
-					var request JSONRPCRequest
-					if err := json.Unmarshal([]byte(data), &request); err == nil {
+					request, err := unmarshalIncomingRequest([]byte(data), rawMessage["params"])
+					if err == nil {
 						// This is a request from the server
 						c.handleIncomingRequest(ctx, request)
 						return
@@ -1643,9 +1672,12 @@ func (c *StreamableHTTP) handleIncomingRequest(ctx context.Context, request JSON
 				}
 			}
 
-			// Send error response
+			// Send error response. requestCtx is already done when the handler
+			// was cancelled or timed out, so it cannot carry the response.
 			errorResponse := NewJSONRPCErrorResponse(request.ID, errorCode, errorMessage, nil)
-			c.sendResponseToServer(requestCtx, errorResponse)
+			sendCtx, cancelSend := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			defer cancelSend()
+			c.sendResponseToServer(sendCtx, errorResponse)
 			return
 		}
 

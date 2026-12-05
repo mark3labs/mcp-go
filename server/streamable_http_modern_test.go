@@ -446,6 +446,45 @@ func TestModernProtocol_UnsupportedVersionNegotiation(t *testing.T) {
 	assert.NotContains(t, supported, mcp.ProtocolVersion20260728)
 }
 
+// A request that declares its version in _meta uses the 2026-07-28
+// transport, so a version this SDK does not know, dated or not, is answered
+// with UnsupportedProtocolVersionError rather than the legacy plain-text 400.
+func TestModernProtocol_UnknownDeclaredVersion(t *testing.T) {
+	srv := newModernTestServer(t)
+
+	for _, version := range []string{"v999.0.0", "invalid", "2026-99-99"} {
+		t.Run(version, func(t *testing.T) {
+			meta := modernMeta()
+			meta[mcp.MetaKeyProtocolVersion] = version
+			body, err := json.Marshal(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      1,
+				"method":  mcp.MethodServerDiscover,
+				"params":  map[string]any{"_meta": meta},
+			})
+			require.NoError(t, err)
+
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL, bytes.NewReader(body))
+			require.NoError(t, err)
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Accept", "application/json, text/event-stream")
+			req.Header.Set(mcp.HeaderProtocolVersion, version)
+			req.Header.Set(mcp.HeaderMethod, string(mcp.MethodServerDiscover))
+
+			resp, err := http.DefaultClient.Do(req)
+			require.NoError(t, err)
+			defer resp.Body.Close()
+
+			require.Equal(t, http.StatusBadRequest, resp.StatusCode)
+			errDetails := decodeJSONRPC(t, resp)["error"].(map[string]any)
+			assert.Equal(t, float64(mcp.UNSUPPORTED_PROTOCOL_VERSION), errDetails["code"])
+			data := errDetails["data"].(map[string]any)
+			assert.Equal(t, version, data["requested"])
+			assert.Contains(t, data["supported"], mcp.ProtocolVersion20260728)
+		})
+	}
+}
+
 func TestModernProtocol_LegacyClientsUnaffected(t *testing.T) {
 	srv := newModernTestServer(t)
 
