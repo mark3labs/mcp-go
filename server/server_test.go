@@ -4518,25 +4518,12 @@ func TestMCPServer_Complete(t *testing.T) {
 			}, response)
 		})
 
-		t.Run("More than 100 values", func(t *testing.T) {
+		t.Run("Completion value limit", func(t *testing.T) {
 			values := make([]string, 150)
 			for i := range values {
 				values[i] = fmt.Sprintf("value-%d", i)
 			}
-			server := NewMCPServer("test-server", "1.0.0",
-				WithCompletions(),
-				WithPromptCompletionProvider(
-					promptCompletionProviderFunc(func(
-						ctx context.Context,
-						promptName string,
-						argument mcp.CompleteArgument,
-						context mcp.CompleteContext,
-					) (*mcp.Completion, error) {
-						return &mcp.Completion{Values: values}, nil
-					}),
-				),
-			)
-			response := server.HandleMessage(t.Context(), []byte(`{
+			message := `{
 				"jsonrpc": "2.0",
 				"id": 1,
 				"method": "completion/complete",
@@ -4544,18 +4531,45 @@ func TestMCPServer_Complete(t *testing.T) {
 					"ref": {"type": "ref/prompt", "name": "code_review"},
 					"argument": {"name": "language", "value": ""}
 				}
-			}`))
-			assert.Equal(t, mcp.JSONRPCResponse{
-				JSONRPC: mcp.JSONRPC_VERSION,
-				ID:      mcp.NewRequestId(float64(1)),
-				Result: mcp.CompleteResult{
-					Completion: mcp.Completion{
-						Values:  values[:100],
-						Total:   150,
-						HasMore: true,
-					},
-				},
-			}, response)
+			}`
+			tests := []struct {
+				name        string
+				valueCount  int
+				total       int
+				wantTotal   int
+				wantHasMore bool
+			}{
+				{name: "exactly 100 values", valueCount: 100},
+				{name: "101 values without total", valueCount: 101, wantTotal: 101, wantHasMore: true},
+				{name: "150 values without total", valueCount: 150, wantTotal: 150, wantHasMore: true},
+				{name: "preserves larger reported total", valueCount: 150, total: 500, wantTotal: 500, wantHasMore: true},
+			}
+			for _, tt := range tests {
+				t.Run(tt.name, func(t *testing.T) {
+					server := NewMCPServer("test-server", "1.0.0",
+						WithCompletions(),
+						WithPromptCompletionProvider(
+							promptCompletionProviderFunc(func(
+								context.Context, string, mcp.CompleteArgument, mcp.CompleteContext,
+							) (*mcp.Completion, error) {
+								return &mcp.Completion{Values: values[:tt.valueCount], Total: tt.total}, nil
+							}),
+						),
+					)
+					response := server.HandleMessage(t.Context(), []byte(message))
+					assert.Equal(t, mcp.JSONRPCResponse{
+						JSONRPC: mcp.JSONRPC_VERSION,
+						ID:      mcp.NewRequestId(float64(1)),
+						Result: mcp.CompleteResult{
+							Completion: mcp.Completion{
+								Values:  values[:100],
+								Total:   tt.wantTotal,
+								HasMore: tt.wantHasMore,
+							},
+						},
+					}, response)
+				})
+			}
 		})
 	})
 }
