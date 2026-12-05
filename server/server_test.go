@@ -1507,7 +1507,7 @@ func TestMCPServer_HandleInvalidMessages(t *testing.T) {
 		{
 			name:        "Invalid parameters",
 			message:     `{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": "invalid"}`,
-			expectedErr: mcp.INVALID_PARAMS,
+			expectedErr: mcp.INVALID_REQUEST,
 			validateErr: func(t *testing.T, err error) {
 				unparsableErr := &UnparsableMessageError{}
 				ok := errors.As(err, &unparsableErr)
