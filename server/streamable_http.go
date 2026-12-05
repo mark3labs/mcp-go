@@ -2015,6 +2015,14 @@ func (s *StreamableHTTPServer) cleanupSessionState(ctx context.Context, sessionI
 	s.pendingRequests.cancelSession(sessionID)
 	s.sessionOwners.delete(sessionID)
 	s.pendingRequests.mu.Unlock()
+	// End a GET stream still attached to the session: once the session is
+	// unregistered it gets no notifications, and closing it lets a DELETE
+	// release a client that is still reading.
+	if v, ok := s.activeSessions.Load(sessionID); ok {
+		if session, ok := v.(*streamableHttpSession); ok {
+			session.closeDone()
+		}
+	}
 	// Unregister first to stop notification routing before deleting data.
 	s.server.UnregisterSession(ctx, sessionID)
 	s.activeSessions.Delete(sessionID)
