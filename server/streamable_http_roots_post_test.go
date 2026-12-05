@@ -350,3 +350,24 @@ func TestStreamableHTTPServer_RequestQueuedAsPOSTEndsFallsBackToGET(t *testing.T
 	default:
 	}
 }
+
+func TestStreamableHTTPServer_RootsQueueFullWithoutReader(t *testing.T) {
+	session := newStreamableHttpSession("roots-full", nil, nil, nil, nil, new(atomic.Int64))
+	for i := 0; i < cap(session.rootsRequestChan); i++ {
+		session.rootsRequestChan <- rootsRequestItem{
+			requestID: int64(i),
+			response:  make(chan samplingResponseItem, 1),
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	started := time.Now()
+	_, err := session.ListRoots(ctx, mcp.ListRootsRequest{})
+	if time.Since(started) > 200*time.Millisecond {
+		t.Fatal("ListRoots blocked on a full queue with no reader")
+	}
+	if err == nil || !strings.Contains(err.Error(), "queue is full") {
+		t.Fatalf("expected overload error, got %v", err)
+	}
+}

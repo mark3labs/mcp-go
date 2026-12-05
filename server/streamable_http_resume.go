@@ -297,6 +297,8 @@ func (s *StreamableHTTPServer) ensureListeningStream(sessionID string, session *
 // recorded and can be replayed.
 func (s *StreamableHTTPServer) startListeningPump(session *streamableHttpSession, st *resumableStream, stop <-chan struct{}) {
 	go func() {
+		session.queueReaders.Add(1)
+		defer session.queueReaders.Add(-1)
 		defer func() {
 			if r := recover(); r != nil {
 				s.logger.Error("panic in listening stream pump", "panic", r)
