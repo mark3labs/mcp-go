@@ -2753,14 +2753,13 @@ func (s *streamableHttpSession) ListRoots(ctx context.Context, request mcp.ListR
 	}
 	scoped, hasScoped := ctx.Value(requestScopedSSEKey{}).(*requestScopedSSE)
 	if !hasScoped || !scoped.trySend(ctx, jsonrpcRequest) {
-		// Send the list roots request via the channel (non-blocking)
+		// The GET stream is the fallback reader. Wait for a free slot
+		// until the call is cancelled, instead of dropping the request
+		// when a burst fills the buffer.
 		select {
 		case s.rootsRequestChan <- rootsRequest:
-			// Request queued successfully
 		case <-ctx.Done():
 			return nil, ctx.Err()
-		default:
-			return nil, fmt.Errorf("list roots request queue is full - server overloaded")
 		}
 	}
 
