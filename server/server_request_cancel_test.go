@@ -186,7 +186,7 @@ func TestStreamableHTTPServer_CancelsAbandonedRequestOnPOSTStream(t *testing.T) 
 			assert.Equal(t, context.Canceled.Error(), readToolResultText(t, reader))
 
 			require.NoError(t, postServerResponse(testServer.URL, sessionID, json.RawMessage(fmt.Sprint(request.ID)), map[string]any{}))
-			httpServer.pendingRequests.Range(func(key, _ any) bool {
+			httpServer.pendingRequests.requests.Range(func(key, _ any) bool {
 				t.Errorf("request %v still pending", key)
 				return true
 			})
@@ -253,7 +253,7 @@ func TestStreamableHttpSession_CancelsDeliveredRequestOnGETStream(t *testing.T) 
 			require.ErrorIs(t, <-errc, context.Canceled)
 			require.Len(t, session.notificationChannel, 1)
 			requireCancels(t, <-session.notificationChannel, id)
-			session.samplingRequests.Range(func(key, _ any) bool {
+			session.pendingRequests.requests.Range(func(key, _ any) bool {
 				t.Errorf("request %v still pending", key)
 				return true
 			})
@@ -440,7 +440,7 @@ func TestStreamableHttpSession_AnsweredInFlightRequestIsNotWithdrawn(t *testing.
 	// The peer's answer is buffered before the caller's context ends.
 	answered := errors.New("peer answered")
 	var delivered bool
-	session.samplingRequests.Range(func(_, value any) bool {
+	session.pendingRequests.requests.Range(func(_, value any) bool {
 		pending := value.(pendingClientRequest)
 		pending.response <- samplingResponseItem{err: answered}
 		delivered = true

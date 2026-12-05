@@ -407,7 +407,7 @@ func TestStreamableHTTPServer_CancelWhileLateSettlementRecordIsBlocked(t *testin
 	require.NoError(t, err)
 	requireRequestThenOneCancellation(t, replayed)
 
-	httpServer.pendingRequests.Range(func(key, _ any) bool {
+	httpServer.pendingRequests.requests.Range(func(key, _ any) bool {
 		t.Errorf("request %v still pending", key)
 		return true
 	})
