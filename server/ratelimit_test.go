@@ -285,6 +285,75 @@ func TestRateLimit_ConcurrentAdmitAndSweep(t *testing.T) {
 	wg.Wait()
 }
 
+func TestRateLimit_OptionDoesNotShareStore(t *testing.T) {
+	t.Parallel()
+
+	opt := WithRateLimit(RateLimitOpts{
+		PerSessionRPS:   rate.Limit(1e-6),
+		PerSessionBurst: 1,
+	})
+	first := NewMCPServer("limited", "1.0.0", opt)
+	second := NewMCPServer("limited", "1.0.0", opt)
+	for _, srv := range []*MCPServer{first, second} {
+		srv.AddTool(mcp.NewTool("ping"), func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			return mcp.NewToolResultText("ok"), nil
+		})
+	}
+	ctx := t.Context()
+
+	_, err := callLimitedTool(first, ctx, "a")
+	require.Nil(t, err)
+	_, err = callLimitedTool(second, ctx, "a")
+	require.Nil(t, err)
+	assert.NotSame(t, first.rateLimit, second.rateLimit)
+}
+
+func TestRateLimit_PerKeyDenyDoesNotSpendGlobal(t *testing.T) {
+	t.Parallel()
+
+	srv := newRateLimitServer(t, RateLimitOpts{
+		PerSessionRPS:   rate.Limit(1e-6),
+		PerSessionBurst: 1,
+		GlobalRPS:       rate.Limit(1e-9),
+		GlobalBurst:     2,
+	})
+	ctx := t.Context()
+
+	_, err := callLimitedTool(srv, ctx, "a")
+	require.Nil(t, err)
+	denied := mustDeny(t, srv, ctx, "a")
+	assert.Equal(t, RateLimitExceededCode, denied.code)
+
+	_, err = callLimitedTool(srv, ctx, "b")
+	require.Nil(t, err)
+	assert.Equal(t, 2, srv.rateLimit.entryCount())
+}
+
+func TestRateLimit_DoesNotEvictBeforeRefill(t *testing.T) {
+	t.Parallel()
+
+	srv := newRateLimitServer(t, RateLimitOpts{
+		PerSessionRPS:   rate.Every(time.Hour),
+		PerSessionBurst: 1,
+		ReapTTL:         time.Minute,
+		ReapInterval:    time.Hour,
+	})
+	now := time.Now()
+	srv.rateLimit.now = func() time.Time { return now }
+	ctx := t.Context()
+
+	_, err := callLimitedTool(srv, ctx, "slow")
+	require.Nil(t, err)
+
+	now = now.Add(15 * time.Minute)
+	assert.False(t, srv.rateLimit.sweep())
+	assert.Equal(t, 1, srv.rateLimit.entryCount())
+
+	now = now.Add(2 * time.Hour)
+	assert.True(t, srv.rateLimit.sweep())
+	assert.Equal(t, 0, srv.rateLimit.entryCount())
+}
+
 func newRateLimitServer(t *testing.T, opts RateLimitOpts) *MCPServer {
 	t.Helper()
 	srv := NewMCPServer("limited", "1.0.0", WithRateLimit(opts))

@@ -60,8 +60,10 @@ type RateLimitOpts struct {
 	// PerSessionBurst is the per-key bucket size. It must be at least 1.
 	PerSessionBurst int
 
-	// GlobalRPS caps the aggregate rate across keys. Zero disables the
-	// global bucket. A negative value is rejected.
+	// GlobalRPS caps the aggregate rate of calls that have already passed
+	// their per-key limiter. A call rejected by its own key does not spend
+	// global capacity. Zero disables the global bucket. A negative value
+	// is rejected.
 	GlobalRPS rate.Limit
 
 	// GlobalBurst is the global bucket size. It must be at least 1 when
@@ -74,7 +76,9 @@ type RateLimitOpts struct {
 
 	// ReapTTL is how long a key may stay idle before the reaper may evict
 	// it. Zero selects 10 minutes. A negative value is rejected: it would
-	// place the idle cutoff in the future and delete every key.
+	// place the idle cutoff in the future and delete every key. An idle
+	// key is kept until its bucket has refilled, so eviction cannot turn
+	// a spent bucket into a fresh burst.
 	ReapTTL time.Duration
 
 	// KeyFunc derives the limiter key. Nil uses the client session ID from
@@ -110,9 +114,10 @@ func WithRateLimit(opts RateLimitOpts) ServerOption {
 	if err := validateRateLimitOpts(opts); err != nil {
 		panic(err.Error())
 	}
-	store := newRateLimitStore(opts)
 	return func(s *MCPServer) {
-		s.rateLimit = store
+		// One store per server. Reusing the same option value must not
+		// make two servers share a bucket.
+		s.rateLimit = newRateLimitStore(opts)
 	}
 }
 
@@ -209,22 +214,32 @@ func (s *MCPServer) admitToolCall(ctx context.Context, request mcp.CallToolReque
 	return s.rateLimit.admit(ctx, request, s.requestLogger)
 }
 
-// admit reports whether the call may run. A global denial does not create a
-// per-key limiter. Admitted calls hold the key until release returns, so the
-// reaper cannot evict it mid-request.
+// admit reports whether the call may run. The per-key limiter is checked
+// before the global bucket, and a per-key denial does not spend a global
+// token. When the global bucket is already empty, no new per-key limiter is
+// created. Admitted calls hold the key until release returns, so the reaper
+// cannot evict it mid-request.
 func (st *rateLimitStore) admit(
 	ctx context.Context,
 	request mcp.CallToolRequest,
 	logger *slog.Logger,
 ) (func(), error) {
+	now := st.now()
 	bucket, logKey := st.resolveKey(ctx, request)
-	if st.global != nil && !st.global.Allow() {
+	if st.global != nil && st.global.TokensAt(now) < 1 {
 		st.markExisting(bucket)
 		return nil, st.denial(ctx, request, logKey, logger)
 	}
 
 	release, limiter := st.begin(bucket)
-	if !limiter.Allow() {
+	reservation := limiter.ReserveN(now, 1)
+	if !reservation.OK() || reservation.DelayFrom(now) > 0 {
+		reservation.CancelAt(now)
+		release()
+		return nil, st.denial(ctx, request, logKey, logger)
+	}
+	if st.global != nil && !st.global.AllowN(now, 1) {
+		reservation.CancelAt(now)
 		release()
 		return nil, st.denial(ctx, request, logKey, logger)
 	}
@@ -335,26 +350,42 @@ func (st *rateLimitStore) reap(ctx context.Context) {
 	}
 }
 
-// sweep drops keys that are idle past ReapTTL and not in a call. It reports
-// whether the map is now empty.
+// sweep drops keys that are idle past ReapTTL, not in a call, and whose
+// bucket has refilled. A depleted bucket stays, because a new limiter would
+// start with a full burst. It reports whether the map is now empty.
 func (st *rateLimitStore) sweep() (drained bool) {
 	st.mu.Lock()
 	defer st.mu.Unlock()
 
-	cutoff := st.now().Add(-st.reapTTL)
+	now := st.now()
+	cutoff := now.Add(-st.reapTTL)
 	for key, entry := range st.entries {
-		if entry.inFlight > 0 {
+		if entry.inFlight > 0 || !entry.lastSeen.Before(cutoff) {
 			continue
 		}
-		if entry.lastSeen.Before(cutoff) {
-			delete(st.entries, key)
+		if !rateLimitBucketFull(entry.limiter, now) {
+			continue
 		}
+		delete(st.entries, key)
 	}
 	if len(st.entries) == 0 {
 		st.reaperOn = false
 		return true
 	}
 	return false
+}
+
+// rateLimitBucketFull reports whether lim could be replaced by a new
+// limiter without granting an extra burst. rate.Inf is always full.
+func rateLimitBucketFull(lim *rate.Limiter, at time.Time) bool {
+	if lim.Limit() == rate.Inf {
+		return true
+	}
+	burst := lim.Burst()
+	if burst <= 0 {
+		return true
+	}
+	return lim.TokensAt(at)+1e-6 >= float64(burst)
 }
 
 func (st *rateLimitStore) entryCount() int {
