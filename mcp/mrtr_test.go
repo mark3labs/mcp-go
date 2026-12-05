@@ -120,6 +120,94 @@ func TestInputResponseRoundTrip(t *testing.T) {
 	assert.Equal(t, ElicitationResponseActionAccept, decoded.Elicitation.Action)
 }
 
+func TestInputResponseDecodeForRejectsNull(t *testing.T) {
+	tests := []struct {
+		name   string
+		method MCPMethod
+	}{
+		{name: "elicitation", method: MethodElicitationCreate},
+		{name: "sampling", method: MethodSamplingCreateMessage},
+		{name: "roots", method: MethodListRoots},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, raw := range []string{"null", " \t null \r\n"} {
+				var response InputResponse
+				require.NoError(t, response.UnmarshalJSON([]byte(raw)))
+				err := response.DecodeFor(tt.method)
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), "must be an object, not null")
+				assert.Nil(t, response.Elicitation)
+				assert.Nil(t, response.Sampling)
+				assert.Nil(t, response.Roots)
+			}
+		})
+	}
+}
+
+func TestInputResponseDecodeForSamplingRequiredFields(t *testing.T) {
+	tests := []struct {
+		name      string
+		wire      string
+		wantError bool
+	}{
+		{name: "empty object", wire: "{}", wantError: true},
+		{name: "missing role", wire: "{\"model\":\"m\",\"content\":{\"type\":\"text\",\"text\":\"ok\"}}", wantError: true},
+		{name: "missing model", wire: "{\"role\":\"assistant\",\"content\":{\"type\":\"text\",\"text\":\"ok\"}}", wantError: true},
+		{name: "missing content", wire: "{\"role\":\"assistant\",\"model\":\"m\"}", wantError: true},
+		{name: "null model", wire: "{\"role\":\"assistant\",\"model\":null,\"content\":{}}", wantError: true},
+		{name: "null content", wire: "{\"role\":\"assistant\",\"model\":\"m\",\"content\":null}", wantError: true},
+		{name: "invalid role", wire: "{\"role\":\"system\",\"model\":\"m\",\"content\":{}}", wantError: true},
+		{name: "wrong model type", wire: "{\"role\":\"assistant\",\"model\":42,\"content\":{}}", wantError: true},
+		{name: "empty model", wire: "{\"role\":\"assistant\",\"model\":\"\",\"content\":{\"type\":\"text\",\"text\":\"ok\"}}"},
+		{name: "content array", wire: "{\"role\":\"user\",\"model\":\"m\",\"content\":[{\"type\":\"text\",\"text\":\"ok\"}]}"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var response InputResponse
+			require.NoError(t, json.Unmarshal([]byte(tt.wire), &response))
+			err := response.DecodeFor(MethodSamplingCreateMessage)
+			if tt.wantError {
+				require.Error(t, err)
+				assert.Nil(t, response.Sampling)
+			} else {
+				require.NoError(t, err)
+				require.NotNil(t, response.Sampling)
+				encoded, err := json.Marshal(response)
+				require.NoError(t, err)
+				assert.JSONEq(t, tt.wire, string(encoded))
+			}
+		})
+	}
+}
+
+func TestInputResponseDecodeForTypedSamplingRequiredFields(t *testing.T) {
+	tests := []struct {
+		name      string
+		response  InputResponse
+		wantError bool
+	}{
+		{name: "missing result", wantError: true},
+		{name: "empty result", response: NewSamplingInputResponse(CreateMessageResult{}), wantError: true},
+		{name: "missing content", response: NewSamplingInputResponse(CreateMessageResult{
+			SamplingMessage: SamplingMessage{Role: RoleAssistant},
+		}), wantError: true},
+		{name: "valid empty model", response: NewSamplingInputResponse(CreateMessageResult{
+			SamplingMessage: SamplingMessage{Role: RoleAssistant, Content: NewTextContent("ok")},
+		})},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := tt.response.DecodeFor(MethodSamplingCreateMessage)
+			if tt.wantError {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
 func TestInputResponsesDecodeForIgnoresUnpairedKeys(t *testing.T) {
 	requests := InputRequests{"known": NewRootsInputRequest()}
 

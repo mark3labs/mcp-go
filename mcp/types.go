@@ -1483,6 +1483,9 @@ func (t ToolResultContent) MarshalJSON() ([]byte, error) {
 		alias
 		StructuredContent any `json:"structuredContent,omitempty"`
 	}{alias: alias(t), StructuredContent: t.StructuredContent}
+	if out.Content == nil {
+		out.Content = []Content{}
+	}
 	if len(t.RawStructuredContent) > 0 {
 		out.StructuredContent = t.RawStructuredContent
 	}

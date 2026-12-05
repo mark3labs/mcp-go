@@ -2,7 +2,9 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"math"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -761,6 +763,71 @@ func TestTaskToolOnly_ModernRequiresExtension(t *testing.T) {
 	assert.Equal(t, 0, n, "no task should have been created")
 }
 
+// TestTaskToolOnly_RoutingBeforeValidation checks routing errors take precedence
+// while routable task-only calls still validate arguments before dispatch.
+func TestTaskToolOnly_RoutingBeforeValidation(t *testing.T) {
+	tests := []struct {
+		name     string
+		modern   bool
+		routable bool
+		wantCode int
+	}{
+		{name: "legacy without task", wantCode: mcp.METHOD_NOT_FOUND},
+		{name: "modern without extension", modern: true, wantCode: mcp.MISSING_REQUIRED_CLIENT_CAPABILITY},
+		{name: "legacy with task", routable: true},
+		{name: "modern with extension", modern: true, routable: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := NewMCPServer("test", "1.0.0",
+				WithTaskCapabilities(true, true, true), WithTasksExtension(), WithInputSchemaValidation(),
+			)
+			var handlerRan atomic.Bool
+			srv.AddTaskTool(mcp.NewTool("needs_arg", mcp.WithString("text", mcp.Required())),
+				func(context.Context, mcp.CallToolRequest) (*mcp.CreateTaskResult, error) {
+					handlerRan.Store(true)
+					result := mcp.NewCreateTaskResult(mcp.Task{})
+					return &result, nil
+				})
+
+			ctx := t.Context()
+			request := mcp.CallToolRequest{Params: mcp.CallToolParams{Name: "needs_arg"}}
+			if tt.modern {
+				if tt.routable {
+					ctx = buildModernContext(ctx, srv)
+				} else {
+					ctx = WithRequestProtocolInfo(ctx, &RequestProtocolInfo{
+						Modern: true, ProtocolVersion: "2026-07-28",
+						ClientCapabilities: &mcp.ClientCapabilities{},
+					})
+				}
+			} else if tt.routable {
+				request.Params.Task = &mcp.TaskParams{}
+			}
+
+			result, reqErr := srv.handleToolCall(ctx, 1, request)
+			if tt.wantCode != 0 {
+				require.NotNil(t, reqErr)
+				assert.Equal(t, tt.wantCode, reqErr.code)
+				assert.Nil(t, result)
+				if tt.modern {
+					assert.Equal(t, missingExtensionData(mcp.ExtensionTasks), reqErr.data)
+				}
+			} else {
+				require.Nil(t, reqErr)
+				callResult, ok := result.(*mcp.CallToolResult)
+				require.True(t, ok, "expected validation result, got %T", result)
+				assert.True(t, callResult.IsError)
+			}
+			assert.False(t, handlerRan.Load())
+			srv.tasksMu.RLock()
+			taskCount := len(srv.tasks)
+			srv.tasksMu.RUnlock()
+			assert.Zero(t, taskCount)
+		})
+	}
+}
+
 // TestTaskToolOnly_ModernWithExtensionRoutes verifies the positive case: the
 // same task-only tool IS routed to task creation when the modern client has
 // declared the Tasks extension.
@@ -790,48 +857,78 @@ func TestTaskToolOnly_ModernWithExtensionRoutes(t *testing.T) {
 	assert.True(t, ok, "expected *CreateTaskResult, got %T", created)
 }
 
-// TestTaskGetModern_NonEncodableResultReportsError verifies that when a
-// completed task's stored result cannot be JSON-encoded (e.g. a tool placed a
-// non-serializable value in StructuredContent), the modern tasks/get branch
-// returns an error instead of a successful task with empty output. Silently
-// dropping the output would make the tool result disappear with no signal.
-func TestTaskGetModern_NonEncodableResultReportsError(t *testing.T) {
-	srv := NewMCPServer("test", "1.0.0", WithTaskCapabilities(true, true, true), WithTasksExtension())
-
-	srv.AddTool(
-		mcp.NewTool("bad", mcp.WithTaskSupport(mcp.TaskSupportOptional)),
-		func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-			// A channel cannot be marshaled to JSON; json.Marshal will error.
-			return &mcp.CallToolResult{StructuredContent: make(chan int)}, nil
-		})
-
-	ctx := WithRequestProtocolInfo(t.Context(), &RequestProtocolInfo{
-		Modern:          true,
-		ProtocolVersion: "2026-07-28",
-		ClientCapabilities: &mcp.ClientCapabilities{
-			Extensions: map[string]any{mcp.ExtensionTasks: map[string]any{}},
-		},
-	})
-
-	created, reqErr := srv.handleToolCall(ctx, 1, mcp.CallToolRequest{
-		Params: mcp.CallToolParams{Name: "bad"},
-	})
-	require.Nil(t, reqErr)
-	taskID := created.(*mcp.CreateTaskResult).Task.TaskId
-
-	// Wait until the task reaches a terminal (completed) state.
-	require.Eventually(t, func() bool {
-		srv.tasksMu.RLock()
-		defer srv.tasksMu.RUnlock()
-		e, ok := srv.tasks[taskID]
-		return ok && e.task.Status.IsTerminal()
-	}, 5*time.Second, 10*time.Millisecond)
-
-	// Modern tasks/get must surface the encoding failure as an error, not a
-	// silent empty success.
-	_, e := srv.handleGetTask(ctx, 2, mcp.GetTaskRequest{Params: mcp.GetTaskParams{TaskId: taskID}})
-	require.NotNil(t, e, "non-encodable completed result must produce an error")
-	assert.Equal(t, mcp.INTERNAL_ERROR, e.code)
+// TestTaskToolResultEncoding checks both task execution paths report encoding
+// failures as failed tasks and preserve encodable output.
+func TestTaskToolResultEncoding(t *testing.T) {
+	tests := []struct {
+		name        string
+		output      any
+		wantFailure bool
+	}{
+		{name: "NaN", output: math.NaN(), wantFailure: true},
+		{name: "infinity", output: math.Inf(1), wantFailure: true},
+		{name: "channel", output: make(chan int), wantFailure: true},
+		{name: "valid", output: map[string]any{"ok": true}},
+	}
+	for _, taskOnly := range []bool{false, true} {
+		for _, sizeLimit := range []int{0, 1024} {
+			for _, tt := range tests {
+				t.Run(fmt.Sprintf("taskOnly=%t/limit=%d/%s", taskOnly, sizeLimit, tt.name), func(t *testing.T) {
+					terminalHook := make(chan TaskMetrics, 1)
+					hooks := &TaskHooks{}
+					hooks.AddOnTaskCompleted(func(_ context.Context, metrics TaskMetrics) { terminalHook <- metrics })
+					hooks.AddOnTaskFailed(func(_ context.Context, metrics TaskMetrics) { terminalHook <- metrics })
+					srv := NewMCPServer("test", "1.0.0", WithTaskCapabilities(true, true, true),
+						WithTasksExtension(), WithTaskHooks(hooks), WithToolResultSizeLimit(sizeLimit))
+					tool := mcp.NewTool("output", mcp.WithTaskSupport(mcp.TaskSupportOptional))
+					if taskOnly {
+						srv.AddTaskTool(tool, func(context.Context, mcp.CallToolRequest) (*mcp.CreateTaskResult, error) {
+							return &mcp.CreateTaskResult{StructuredContent: tt.output}, nil
+						})
+					} else {
+						srv.AddTool(tool, func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+							return &mcp.CallToolResult{StructuredContent: tt.output}, nil
+						})
+					}
+					ctx := buildModernContext(t.Context(), srv)
+					created, reqErr := srv.handleToolCall(ctx, 1, mcp.CallToolRequest{
+						Params: mcp.CallToolParams{Name: "output"},
+					})
+					require.Nil(t, reqErr)
+					taskID := created.(*mcp.CreateTaskResult).Task.TaskId
+					var metrics TaskMetrics
+					select {
+					case metrics = <-terminalHook:
+					case <-time.After(5 * time.Second):
+						t.Fatal("timeout waiting for terminal task hook")
+					}
+					result, reqErr := srv.handleGetTask(ctx, 2, mcp.GetTaskRequest{
+						Params: mcp.GetTaskParams{TaskId: taskID},
+					})
+					require.Nil(t, reqErr)
+					assert.Equal(t, taskID, metrics.TaskID)
+					if tt.wantFailure {
+						assert.Equal(t, mcp.TaskStatusFailed, result.Status)
+						assert.Equal(t, mcp.TaskStatusFailed, metrics.Status)
+						require.Error(t, metrics.Error)
+						assert.Contains(t, metrics.Error.Error(), "tool result is not JSON-encodable")
+						require.NotNil(t, result.TaskError)
+						assert.Equal(t, mcp.INTERNAL_ERROR, result.TaskError.Code)
+						assert.Contains(t, result.TaskError.Message, "tool result is not JSON-encodable")
+						assert.Empty(t, result.TaskResult)
+					} else {
+						assert.Equal(t, mcp.TaskStatusCompleted, result.Status)
+						assert.Equal(t, mcp.TaskStatusCompleted, metrics.Status)
+						assert.NoError(t, metrics.Error)
+						assert.Nil(t, result.TaskError)
+						var output mcp.CallToolResult
+						require.NoError(t, json.Unmarshal(result.TaskResult, &output))
+						assert.Equal(t, tt.output, output.StructuredContent)
+					}
+				})
+			}
+		}
+	}
 }
 
 // addTaskWorkTool registers a tool named "work" that runs as a task, either

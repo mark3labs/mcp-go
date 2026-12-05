@@ -2415,15 +2415,6 @@ func (s *MCPServer) handleToolCall(
 		}
 	}
 
-	// Validate arguments against the tool's input schema (when enabled via
-	// WithInputSchemaValidation), before task routing so both sync and task
-	// paths are covered.
-	if s.inputValidator != nil {
-		if _, err := s.inputValidator.validate(tool.Tool, request.GetRawArguments()); err != nil {
-			return validationToolResult(err), nil
-		}
-	}
-
 	// Check if this should be executed as a task (hybrid mode support)
 	// Tools with TaskSupportOptional or TaskSupportRequired can be executed as tasks
 	var shouldExecuteAsTask bool
@@ -2450,12 +2441,8 @@ func (s *MCPServer) handleToolCall(
 		}
 	}
 
-	if shouldExecuteAsTask {
-		// Route to task-augmented execution handler
-		return s.handleTaskAugmentedToolCall(ctx, id, request)
-	}
-
-	if taskToolOnly {
+	// Reject unroutable task-only calls before argument validation.
+	if taskToolOnly && !shouldExecuteAsTask {
 		// A task-only tool cannot run synchronously. For a modern client that
 		// has not declared the tasks extension, the request cannot be served
 		// without returning a CreateTaskResult, so SEP-2663 requires
@@ -2473,6 +2460,18 @@ func (s *MCPServer) handleToolCall(
 			code: mcp.METHOD_NOT_FOUND,
 			err:  fmt.Errorf("tool '%s' does not support synchronous execution", request.Params.Name),
 		}
+	}
+
+	// Validate arguments before dispatch so both sync and task paths are covered.
+	if s.inputValidator != nil {
+		if _, err := s.inputValidator.validate(tool.Tool, request.GetRawArguments()); err != nil {
+			return validationToolResult(err), nil
+		}
+	}
+
+	if shouldExecuteAsTask {
+		// Route to task-augmented execution handler
+		return s.handleTaskAugmentedToolCall(ctx, id, request)
 	}
 
 	finalHandler := tool.Handler
@@ -2736,7 +2735,7 @@ func (s *MCPServer) executeTaskTool(
 	if limited.StructuredContent != nil {
 		callResult.StructuredContent = limited.StructuredContent
 	}
-	s.completeTask(entry, callResult, nil)
+	s.completeTaskToolResult(entry, callResult)
 }
 
 // limitCreateTaskResult measures the payload tasks/result will copy out,
@@ -2891,7 +2890,7 @@ func (s *MCPServer) executeRegularToolAsTask(
 				return
 			}
 		}
-		s.completeTask(entry, s.limitToolResult(result), nil)
+		s.completeTaskToolResult(entry, s.limitToolResult(result))
 		return
 	}
 }
@@ -3114,6 +3113,14 @@ func (s *MCPServer) handleUpdateTask(
 
 	// Accumulate answers while retaining outstanding inputs.
 	s.tasksMu.Lock()
+	if s.tasks[request.Params.TaskId] != entry {
+		s.tasksMu.Unlock()
+		return nil, &requestError{
+			id:   id,
+			code: mcp.INVALID_PARAMS,
+			err:  fmt.Errorf("task not found"),
+		}
+	}
 	if status := entry.task.Status; status != mcp.TaskStatusInputRequired {
 		s.tasksMu.Unlock()
 		// No inputs are outstanding, acknowledge retries without applying them again.
@@ -3591,6 +3598,15 @@ func (s *MCPServer) listTasks(ctx context.Context) []mcp.Task {
 	}
 
 	return tasks
+}
+
+// completeTaskToolResult checks the tool output before completing the task.
+func (s *MCPServer) completeTaskToolResult(entry *taskEntry, result *mcp.CallToolResult) {
+	if _, err := json.Marshal(result); err != nil {
+		s.completeTask(entry, nil, fmt.Errorf("tool result is not JSON-encodable: %w", err))
+		return
+	}
+	s.completeTask(entry, result, nil)
 }
 
 // completeTask marks a task as completed with the given result.

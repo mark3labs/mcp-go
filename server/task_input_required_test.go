@@ -248,6 +248,194 @@ func TestGetTaskHookCannotChangePendingInputs(t *testing.T) {
 	}
 }
 
+// TestUpdateTask_InvalidSamplingAnswerKeepsInputsPending verifies invalid
+// sampling answers reject the whole update and can be corrected.
+func TestUpdateTask_InvalidSamplingAnswerKeepsInputsPending(t *testing.T) {
+	tests := []struct {
+		name string
+		wire string
+	}{
+		{name: "null", wire: `null`},
+		{name: "empty object", wire: `{}`},
+		{name: "numeric content", wire: `{"role":"assistant","model":"m","content":42}`},
+		{name: "empty content object", wire: `{"role":"assistant","model":"m","content":{}}`},
+		{name: "null content block", wire: `{"role":"assistant","model":"m","content":[null]}`},
+		{name: "missing text", wire: `{"role":"assistant","model":"m","content":{"type":"text"}}`},
+		{name: "embedded resource alias", wire: `{"role":"assistant","model":"m","content":{"type":"tool_result","toolUseId":"i","content":[{"type":"resource","Type":"text","text":"valid"}]}}`},
+		{name: "missing model", wire: `{"role":"assistant","content":{"type":"text","text":"ok"}}`},
+		{name: "missing role", wire: `{"model":"m","content":{"type":"text","text":"ok"}}`},
+		{name: "missing content", wire: `{"role":"assistant","model":"m"}`},
+		{name: "null content", wire: `{"role":"assistant","model":"m","content":null}`},
+		{name: "invalid role", wire: `{"role":"system","model":"m","content":{}}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := NewMCPServer("test", "1.0.0", WithTasksExtension())
+			ctx := buildModernContext(t.Context(), srv)
+			entry, err := srv.createTask(ctx, "null-sampling", "work", nil, nil)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = srv.cancelTaskEntry(ctx, entry, "test cleanup", false) })
+			srv.tasksMu.Lock()
+			entry.task.Status = mcp.TaskStatusInputRequired
+			entry.inputReady = make(chan struct{}, 1)
+			entry.inputRequests = mcp.InputRequests{
+				"confirm": mcp.NewElicitationInputRequest(mcp.ElicitationParams{Message: "Continue?"}),
+				"sample":  mcp.NewSamplingInputRequest(mcp.CreateMessageParams{MaxTokens: 10}),
+			}
+			srv.tasksMu.Unlock()
+
+			responses := answerFor("confirm")
+			var sample mcp.InputResponse
+			require.NoError(t, json.Unmarshal([]byte(tt.wire), &sample))
+			responses["sample"] = sample
+			result, reqErr := srv.handleUpdateTask(ctx, 1, mcp.UpdateTaskRequest{
+				Params: mcp.UpdateTaskParams{TaskId: entry.task.TaskId, InputResponses: responses},
+			})
+			require.NotNil(t, reqErr)
+			assert.Equal(t, mcp.INVALID_PARAMS, reqErr.code)
+
+			assert.Nil(t, result)
+			srv.tasksMu.RLock()
+			assert.Equal(t, mcp.TaskStatusInputRequired, entry.task.Status)
+			assert.Len(t, entry.inputRequests, 2)
+			assert.Empty(t, entry.inputResponses)
+			assert.Empty(t, entry.inputReady)
+			srv.tasksMu.RUnlock()
+
+			responses["sample"] = mcp.NewSamplingInputResponse(mcp.CreateMessageResult{
+				Model:           "test-model",
+				SamplingMessage: mcp.SamplingMessage{Role: mcp.RoleAssistant, Content: mcp.NewTextContent("answer")},
+			})
+			result, reqErr = srv.handleUpdateTask(ctx, 2, mcp.UpdateTaskRequest{
+				Params: mcp.UpdateTaskParams{TaskId: entry.task.TaskId, InputResponses: responses},
+			})
+			require.Nil(t, reqErr)
+			require.NotNil(t, result)
+			srv.tasksMu.RLock()
+			defer srv.tasksMu.RUnlock()
+			assert.Equal(t, mcp.TaskStatusWorking, entry.task.Status)
+			assert.Empty(t, entry.inputRequests)
+			assert.Len(t, entry.inputResponses, 2)
+			require.NotNil(t, entry.inputResponses["sample"].Sampling)
+			assert.Equal(t, "test-model", entry.inputResponses["sample"].Sampling.Model)
+			assert.Len(t, entry.inputReady, 1)
+
+		})
+	}
+}
+
+// TestUpdateTask_SamplingContentIgnoresCaseAlias checks stored answers use the
+// canonical content that was validated, rather than a differently cased field.
+func TestUpdateTask_SamplingContentIgnoresCaseAlias(t *testing.T) {
+	srv := NewMCPServer("test", "1.0.0", WithTasksExtension())
+	ctx := buildModernContext(t.Context(), srv)
+	entry, err := srv.createTask(ctx, "sampling-content-alias", "work", nil, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = srv.cancelTaskEntry(ctx, entry, "test cleanup", false) })
+	srv.tasksMu.Lock()
+	entry.task.Status = mcp.TaskStatusInputRequired
+	entry.inputReady = make(chan struct{}, 1)
+	entry.inputRequests = mcp.InputRequests{
+		"sample": mcp.NewSamplingInputRequest(mcp.CreateMessageParams{MaxTokens: 10}),
+	}
+	srv.tasksMu.Unlock()
+	var responses mcp.InputResponses
+	require.NoError(t, json.Unmarshal([]byte(
+		`{"sample":{"role":"assistant","model":"m","content":{"type":"text","text":"valid"},"Content":42}}`), &responses))
+	result, reqErr := srv.handleUpdateTask(ctx, 1, mcp.UpdateTaskRequest{
+		Params: mcp.UpdateTaskParams{TaskId: entry.task.TaskId, InputResponses: responses},
+	})
+	require.Nil(t, reqErr)
+	require.NotNil(t, result)
+	srv.tasksMu.RLock()
+	defer srv.tasksMu.RUnlock()
+	require.NotNil(t, entry.inputResponses["sample"].Sampling)
+	assert.Equal(t, map[string]any{"type": "text", "text": "valid"}, entry.inputResponses["sample"].Sampling.Content)
+	assert.Equal(t, mcp.TaskStatusWorking, entry.task.Status)
+	assert.Empty(t, entry.inputRequests)
+	assert.Len(t, entry.inputReady, 1)
+}
+
+// taskUpdateLookupContext runs cleanup during the session check, after task
+// lookup releases its read lock and before the update acquires its write lock.
+type taskUpdateLookupContext struct {
+	context.Context
+	once    sync.Once
+	cleanup func()
+}
+
+func (ctx *taskUpdateLookupContext) Value(key any) any {
+	if _, ok := key.(clientSessionKey); ok {
+		ctx.once.Do(ctx.cleanup)
+	}
+	return ctx.Context.Value(key)
+}
+
+// TestUpdateTask_RechecksRegistration verifies cleanup cannot leave an update
+// acknowledging an answer or retry for a removed task.
+func TestUpdateTask_RechecksRegistration(t *testing.T) {
+	tests := []struct {
+		name   string
+		status mcp.TaskStatus
+		expire bool
+	}{
+		{name: "registered input", status: mcp.TaskStatusInputRequired},
+		{name: "expired input", status: mcp.TaskStatusInputRequired, expire: true},
+		{name: "registered retry", status: mcp.TaskStatusWorking},
+		{name: "expired retry", status: mcp.TaskStatusWorking, expire: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := NewMCPServer("test", "1.0.0", WithTasksExtension())
+			ctx := buildModernContext(t.Context(), srv)
+			entry, err := srv.createTask(ctx, "update-registration", "work", nil, nil)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = srv.cancelTaskEntry(ctx, entry, "test cleanup", false) })
+			srv.tasksMu.Lock()
+			entry.task.Status = tt.status
+			entry.inputReady = make(chan struct{}, 1)
+			if tt.status == mcp.TaskStatusInputRequired {
+				entry.inputRequests = mcp.InputRequests{
+					"confirm": mcp.NewElicitationInputRequest(mcp.ElicitationParams{Message: "Continue?"}),
+				}
+			}
+			srv.tasksMu.Unlock()
+
+			lookupCtx := &taskUpdateLookupContext{Context: ctx, cleanup: func() {
+				if tt.expire {
+					srv.scheduleTaskCleanup(entry.task.TaskId, entry, 0)
+				}
+			}}
+			result, reqErr := srv.handleUpdateTask(lookupCtx, 1, mcp.UpdateTaskRequest{
+				Params: mcp.UpdateTaskParams{TaskId: entry.task.TaskId, InputResponses: answerFor("confirm")},
+			})
+			if tt.expire {
+				require.NotNil(t, reqErr)
+				assert.Equal(t, mcp.INVALID_PARAMS, reqErr.code)
+				assert.Nil(t, result)
+			} else {
+				require.Nil(t, reqErr)
+				require.NotNil(t, result)
+			}
+			srv.tasksMu.RLock()
+			defer srv.tasksMu.RUnlock()
+			if !tt.expire && tt.status == mcp.TaskStatusInputRequired {
+				assert.Equal(t, mcp.TaskStatusWorking, entry.task.Status)
+				assert.Contains(t, entry.inputResponses, "confirm")
+				assert.Empty(t, entry.inputRequests)
+				assert.Len(t, entry.inputReady, 1)
+			} else {
+				assert.Equal(t, tt.status, entry.task.Status)
+				assert.Empty(t, entry.inputResponses)
+				assert.Empty(t, entry.inputReady)
+				if tt.status == mcp.TaskStatusInputRequired {
+					assert.Contains(t, entry.inputRequests, "confirm")
+				}
+			}
+		})
+	}
+}
+
 // taskInputSelectContext pauses select evaluation until the test has queued an
 // answer and, optionally, expired the task.
 type taskInputSelectContext struct {
