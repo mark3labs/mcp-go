@@ -538,6 +538,21 @@ func NewListToolsResult(tools []Tool, nextCursor Cursor) *ListToolsResult {
 	}
 }
 
+// NewListSkillsResult creates a skills/list result.
+func NewListSkillsResult(skills []Skill, nextCursor Cursor) *ListSkillsResult {
+	return &ListSkillsResult{
+		PaginatedResult: PaginatedResult{
+			NextCursor: nextCursor,
+		},
+		Skills: skills,
+	}
+}
+
+// NewGetSkillResult creates a skills/get result.
+func NewGetSkillResult(skill Skill) *GetSkillResult {
+	return &GetSkillResult{Skill: skill}
+}
+
 // NewInitializeResult creates a new InitializeResult
 func NewInitializeResult(
 	protocolVersion string,

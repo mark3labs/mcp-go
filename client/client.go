@@ -761,6 +761,97 @@ func (c *Client) ListTools(
 	return result, nil
 }
 
+// ListSkillsByPage lists one page of skills from a server that implements
+// the SEP-2640 skills extension (skills/list).
+//
+// An individual skill entry that fails [mcp.Skill.Validate] is omitted.
+// The page fails when skills is missing, null, or not an array, and when
+// the response is a JSON-RPC error (for example method-not-found from a
+// server that does not declare the extension).
+func (c *Client) ListSkillsByPage(
+	ctx context.Context,
+	request mcp.ListSkillsRequest,
+) (*mcp.ListSkillsResult, error) {
+	result, err := listByPage[mcp.ListSkillsResult](ctx, c, request.PaginatedRequest, request.Header, string(mcp.MethodSkillsList))
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// ListSkills lists every skill by following paginated skills/list responses.
+// A repeated cursor returns [ErrRepeatedListCursor]. A cancelled context
+// stops the walk before the next page is requested.
+func (c *Client) ListSkills(
+	ctx context.Context,
+	request mcp.ListSkillsRequest,
+) (*mcp.ListSkillsResult, error) {
+	seen := map[mcp.Cursor]struct{}{request.Params.Cursor: {}}
+	result, err := c.ListSkillsByPage(ctx, request)
+	if err != nil {
+		return nil, err
+	}
+	for result.NextCursor != "" {
+		if err := noteListCursor(seen, result.NextCursor); err != nil {
+			return nil, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		default:
+			request.Params.Cursor = result.NextCursor
+			newPageRes, err := c.ListSkillsByPage(ctx, request)
+			if err != nil {
+				return nil, err
+			}
+			result.Skills = append(result.Skills, newPageRes.Skills...)
+			result.NextCursor = newPageRes.NextCursor
+		}
+	}
+	return result, nil
+}
+
+// GetSkill returns the skill entry for a SKILL.md resource URI (skills/get),
+// including a skill that skills/list did not enumerate.
+//
+// The returned entry is validated with [mcp.Skill.Validate]. A server that
+// does not serve the URI as a skill responds with a JSON-RPC error, which
+// this method returns. The result URI must match the requested URI.
+func (c *Client) GetSkill(
+	ctx context.Context,
+	request mcp.GetSkillRequest,
+) (*mcp.GetSkillResult, error) {
+	response, err := c.sendRequest(ctx, string(mcp.MethodSkillsGet), request.Params, outboundHeader(request.Header, request.Method))
+	if err != nil {
+		return nil, err
+	}
+	var result mcp.GetSkillResult
+	if err := json.Unmarshal(*response, &result); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal response: %w", err)
+	}
+	if request.Params.URI != "" && result.Skill.URI != request.Params.URI {
+		return nil, fmt.Errorf("skills/get result uri %q does not match requested uri %q", result.Skill.URI, request.Params.URI)
+	}
+	return &result, nil
+}
+
+// ReadSkillResource reads one skill file through resources/read.
+// uri is the SKILL.md URI or a supporting-file URI from a skill entry.
+//
+// The call returns resource bytes only. It does not verify digests, compare
+// frontmatter, or activate the skill.
+func (c *Client) ReadSkillResource(
+	ctx context.Context,
+	uri string,
+) (*mcp.ReadResourceResult, error) {
+	if uri == "" {
+		return nil, fmt.Errorf("skill resource uri is empty")
+	}
+	return c.ReadResource(ctx, mcp.ReadResourceRequest{
+		Params: mcp.ReadResourceParams{URI: uri},
+	})
+}
+
 // CallTool invokes a tool on the server.
 func (c *Client) CallTool(
 	ctx context.Context,

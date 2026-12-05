@@ -75,6 +75,15 @@ const (
 	// https://modelcontextprotocol.io/specification/2024-11-05/server/tools/
 	MethodToolsCall MCPMethod = "tools/call"
 
+	// MethodSkillsList lists skills published by a server that declares the
+	// SEP-2640 skills extension (io.modelcontextprotocol/skills).
+	// https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/seps/2640-skills-extension.md
+	MethodSkillsList MCPMethod = "skills/list"
+
+	// MethodSkillsGet returns one skill entry by its SKILL.md resource URI.
+	// https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/seps/2640-skills-extension.md
+	MethodSkillsGet MCPMethod = "skills/get"
+
 	// MethodSetLogLevel configures the minimum log level for client
 	// https://modelcontextprotocol.io/specification/2025-03-26/server/utilities/logging
 	//
