@@ -1550,8 +1550,6 @@ func (s *StreamableHTTPServer) handleGet(w HTTPResponseWriter, r *HTTPRequest) {
 	writeChan := make(chan any, 16)
 
 	go func() {
-		session.queueReaders.Add(1)
-		defer session.queueReaders.Add(-1)
 		defer func() {
 			if r := recover(); r != nil {
 				s.logger.Error("panic in SSE notification writer", "panic", r)
@@ -2500,10 +2498,6 @@ type streamableHttpSession struct {
 	subscriptionMu     sync.RWMutex
 	listening          bool
 	subscriptionFilter mcp.SubscriptionFilter
-
-	// queueReaders counts goroutines selecting on the server-request
-	// channels. A full roots queue waits only while one of them is running.
-	queueReaders atomic.Int32
 }
 
 func newStreamableHttpSession(sessionID string, toolStore *sessionToolsStore, resourcesStore *sessionResourcesStore, templatesStore *sessionResourceTemplatesStore, levels *sessionLogLevelsStore, requestIDCounter *atomic.Int64) *streamableHttpSession {
@@ -2759,8 +2753,14 @@ func (s *streamableHttpSession) ListRoots(ctx context.Context, request mcp.ListR
 	}
 	scoped, hasScoped := ctx.Value(requestScopedSSEKey{}).(*requestScopedSSE)
 	if !hasScoped || !scoped.trySend(ctx, jsonrpcRequest) {
-		if err := s.enqueueRoots(ctx, rootsRequest, responseChan); err != nil {
-			return nil, err
+		// Send the list roots request via the channel (non-blocking)
+		select {
+		case s.rootsRequestChan <- rootsRequest:
+			// Request queued successfully
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		default:
+			return nil, fmt.Errorf("list roots request queue is full - server overloaded")
 		}
 	}
 
@@ -2777,37 +2777,6 @@ func (s *streamableHttpSession) ListRoots(ctx context.Context, request mcp.ListR
 		return &result, nil
 	case <-ctx.Done():
 		return nil, ctx.Err()
-	}
-}
-
-// enqueueRoots sends item to the GET fallback queue. A free slot is taken
-// immediately. When the queue is full, a call waits only while a reader is
-// attached, and that wait also ends if the session is terminated or the
-// context is cancelled. With no reader, a full queue is an overload error,
-// so callers cannot pile up on a session nobody is draining.
-func (s *streamableHttpSession) enqueueRoots(ctx context.Context, item rootsRequestItem, response chan samplingResponseItem) error {
-	select {
-	case s.rootsRequestChan <- item:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	default:
-	}
-	if s.queueReaders.Load() == 0 {
-		return fmt.Errorf("list roots request queue is full - server overloaded")
-	}
-	select {
-	case s.rootsRequestChan <- item:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-s.done:
-		return fmt.Errorf("session %s was terminated", s.sessionID)
-	case resp := <-response:
-		if resp.err != nil {
-			return resp.err
-		}
-		return fmt.Errorf("session %s was terminated", s.sessionID)
 	}
 }
 
