@@ -1,0 +1,364 @@
+package server
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"math"
+	"sync"
+	"time"
+
+	"golang.org/x/time/rate"
+
+	"github.com/mark3labs/mcp-go/mcp"
+)
+
+const (
+	defaultReapInterval = 5 * time.Minute
+	defaultReapTTL      = 10 * time.Minute
+
+	// rateLimitSharedKey buckets every call that has no session and every
+	// KeyFunc result that is empty, so a missing key cannot bypass the limit.
+	rateLimitSharedKey = "\x00nosession"
+	rateLimitSharedLog = "nosession"
+
+	rateLimitDeniedMessage = "mcp.rate_limit.denied"
+	logKeyRateLimit        = "mcp.rate_limit.key"
+)
+
+// RateLimitExceededCode is the JSON-RPC code returned when WithRateLimit
+// denies a tools/call. -32029 is the community "rate limit exceeded" code.
+const RateLimitExceededCode = -32029
+
+// RateLimitExceededError is the default denial from WithRateLimit.
+type RateLimitExceededError struct{}
+
+// Error returns the denial text sent as the JSON-RPC error message.
+func (RateLimitExceededError) Error() string {
+	return "rate limit exceeded"
+}
+
+// JSONRPCError renders the denial as a JSON-RPC error with
+// [RateLimitExceededCode].
+func (RateLimitExceededError) JSONRPCError() mcp.JSONRPCError {
+	return mcp.JSONRPCError{
+		JSONRPC: mcp.JSONRPC_VERSION,
+		Error: mcp.JSONRPCErrorDetails{
+			Code:    RateLimitExceededCode,
+			Message: "rate limit exceeded",
+		},
+	}
+}
+
+// RateLimitOpts configures the per-session tool-call limiter installed by
+// [WithRateLimit].
+type RateLimitOpts struct {
+	// PerSessionRPS is the sustained rate for one key, in tokens per second.
+	// It must be greater than zero. [rate.Inf] admits every per-key call.
+	PerSessionRPS rate.Limit
+
+	// PerSessionBurst is the per-key bucket size. It must be at least 1.
+	PerSessionBurst int
+
+	// GlobalRPS caps the aggregate rate across keys. Zero disables the
+	// global bucket. A negative value is rejected.
+	GlobalRPS rate.Limit
+
+	// GlobalBurst is the global bucket size. It must be at least 1 when
+	// GlobalRPS is greater than zero.
+	GlobalBurst int
+
+	// ReapInterval is how often idle keys are considered for eviction. Zero
+	// selects 5 minutes. A negative value is rejected.
+	ReapInterval time.Duration
+
+	// ReapTTL is how long a key may stay idle before the reaper may evict
+	// it. Zero selects 10 minutes. A negative value is rejected: it would
+	// place the idle cutoff in the future and delete every key.
+	ReapTTL time.Duration
+
+	// KeyFunc derives the limiter key. Nil uses the client session ID from
+	// [ClientSessionFromContext]. An empty result, and a call with no
+	// session, share one bucket.
+	KeyFunc func(ctx context.Context, request mcp.CallToolRequest) string
+
+	// OnDeny builds the error for a denied tools/call. Nil, and a nil
+	// return, use [RateLimitExceededError]. Return [NewHandlerError] to
+	// choose a JSON-RPC code; a plain error is reported as -32603.
+	OnDeny func(ctx context.Context, request mcp.CallToolRequest, key string) error
+}
+
+// WithRateLimit limits tools/call, including synchronous tools and
+// task-augmented tool calls. A denied call returns JSON-RPC
+// [RateLimitExceededCode] ("rate limit exceeded") and does not run the tool
+// or create a task.
+//
+// The check lives in the tools/call dispatch path rather than a tool-handler
+// middleware. Middleware on a task-augmented call runs only after the task
+// has been created, inside the async handler, so it cannot reject the
+// tools/call itself with a JSON-RPC error. Other methods are not limited.
+//
+// When [WithLogger] is installed, each denial emits one Warn line,
+// "mcp.rate_limit.denied", with mcp.tool.name, mcp.rate_limit.key (the
+// session id, the KeyFunc result, or "nosession"), and mcp.session.id when
+// the call has a session whose id is non-empty.
+//
+// WithRateLimit panics if PerSessionRPS is not positive, PerSessionBurst is
+// less than 1, GlobalRPS is negative, GlobalBurst is less than 1 while
+// GlobalRPS is positive, or ReapInterval or ReapTTL is negative.
+func WithRateLimit(opts RateLimitOpts) ServerOption {
+	if err := validateRateLimitOpts(opts); err != nil {
+		panic(err.Error())
+	}
+	store := newRateLimitStore(opts)
+	return func(s *MCPServer) {
+		s.rateLimit = store
+	}
+}
+
+func validateRateLimitOpts(opts RateLimitOpts) error {
+	if opts.PerSessionRPS <= 0 || math.IsNaN(float64(opts.PerSessionRPS)) {
+		return fmt.Errorf("server.WithRateLimit: PerSessionRPS must be > 0, got %v", opts.PerSessionRPS)
+	}
+	if opts.PerSessionBurst < 1 {
+		return fmt.Errorf("server.WithRateLimit: PerSessionBurst must be >= 1, got %d", opts.PerSessionBurst)
+	}
+	if opts.GlobalRPS < 0 || math.IsNaN(float64(opts.GlobalRPS)) {
+		return fmt.Errorf("server.WithRateLimit: GlobalRPS must be >= 0, got %v", opts.GlobalRPS)
+	}
+	if opts.GlobalRPS > 0 && opts.GlobalBurst < 1 {
+		return fmt.Errorf("server.WithRateLimit: GlobalBurst must be >= 1 when GlobalRPS > 0, got %d", opts.GlobalBurst)
+	}
+	if opts.ReapInterval < 0 {
+		return fmt.Errorf("server.WithRateLimit: ReapInterval must be >= 0, got %s", opts.ReapInterval)
+	}
+	if opts.ReapTTL < 0 {
+		return fmt.Errorf("server.WithRateLimit: ReapTTL must be >= 0, got %s", opts.ReapTTL)
+	}
+	return nil
+}
+
+// rateLimitEntry is one key's token bucket. inFlight keeps the reaper from
+// deleting a key that an admitted call is still using.
+type rateLimitEntry struct {
+	limiter  *rate.Limiter
+	lastSeen time.Time
+	inFlight int
+}
+
+// rateLimitStore holds per-key limiters, the optional global limiter, and
+// the idle-key reaper. It is safe for concurrent use.
+type rateLimitStore struct {
+	rps   rate.Limit
+	burst int
+
+	keyFunc func(ctx context.Context, request mcp.CallToolRequest) string
+	onDeny  func(ctx context.Context, request mcp.CallToolRequest, key string) error
+
+	reapInterval time.Duration
+	reapTTL      time.Duration
+
+	global *rate.Limiter
+
+	mu       sync.Mutex
+	entries  map[string]*rateLimitEntry
+	reaperOn bool
+	now      func() time.Time
+}
+
+func newRateLimitStore(opts RateLimitOpts) *rateLimitStore {
+	st := &rateLimitStore{
+		rps:          opts.PerSessionRPS,
+		burst:        opts.PerSessionBurst,
+		keyFunc:      opts.KeyFunc,
+		onDeny:       opts.OnDeny,
+		reapInterval: opts.ReapInterval,
+		reapTTL:      opts.ReapTTL,
+		entries:      make(map[string]*rateLimitEntry),
+		now:          time.Now,
+	}
+	if st.keyFunc == nil {
+		st.keyFunc = defaultRateLimitKey
+	}
+	if st.reapInterval == 0 {
+		st.reapInterval = defaultReapInterval
+	}
+	if st.reapTTL == 0 {
+		st.reapTTL = defaultReapTTL
+	}
+	if opts.GlobalRPS > 0 {
+		st.global = rate.NewLimiter(opts.GlobalRPS, opts.GlobalBurst)
+	}
+	return st
+}
+
+func defaultRateLimitKey(ctx context.Context, _ mcp.CallToolRequest) string {
+	if session := ClientSessionFromContext(ctx); session != nil {
+		return session.SessionID()
+	}
+	return ""
+}
+
+// admitToolCall consumes one token for the call when a limiter is installed.
+// The release function drops the key's in-flight count and must be called
+// after an admitted call finishes. A nil limiter admits every call.
+func (s *MCPServer) admitToolCall(ctx context.Context, request mcp.CallToolRequest) (func(), error) {
+	if s.rateLimit == nil {
+		return nil, nil
+	}
+	return s.rateLimit.admit(ctx, request, s.requestLogger)
+}
+
+// admit reports whether the call may run. A global denial does not create a
+// per-key limiter. Admitted calls hold the key until release returns, so the
+// reaper cannot evict it mid-request.
+func (st *rateLimitStore) admit(
+	ctx context.Context,
+	request mcp.CallToolRequest,
+	logger *slog.Logger,
+) (func(), error) {
+	bucket, logKey := st.resolveKey(ctx, request)
+	if st.global != nil && !st.global.Allow() {
+		st.markExisting(bucket)
+		return nil, st.denial(ctx, request, logKey, logger)
+	}
+
+	release, limiter := st.begin(bucket)
+	if !limiter.Allow() {
+		release()
+		return nil, st.denial(ctx, request, logKey, logger)
+	}
+	return release, nil
+}
+
+func (st *rateLimitStore) resolveKey(ctx context.Context, request mcp.CallToolRequest) (bucket, logKey string) {
+	raw := st.keyFunc(ctx, request)
+	if raw == "" {
+		return rateLimitSharedKey, rateLimitSharedLog
+	}
+	return raw, raw
+}
+
+func (st *rateLimitStore) denial(
+	ctx context.Context,
+	request mcp.CallToolRequest,
+	logKey string,
+	logger *slog.Logger,
+) error {
+	st.logDenial(ctx, request, logKey, logger)
+	if st.onDeny != nil {
+		if err := st.onDeny(ctx, request, logKey); err != nil {
+			return err
+		}
+	}
+	return NewHandlerError(RateLimitExceededError{})
+}
+
+func (st *rateLimitStore) logDenial(
+	ctx context.Context,
+	request mcp.CallToolRequest,
+	logKey string,
+	logger *slog.Logger,
+) {
+	if logger == nil {
+		return
+	}
+	attrs := []slog.Attr{
+		slog.String(logKeyToolName, request.Params.Name),
+		slog.String(logKeyRateLimit, logKey),
+	}
+	if session := ClientSessionFromContext(ctx); session != nil {
+		if id := session.SessionID(); id != "" {
+			attrs = append(attrs, slog.String(logKeySessionID, id))
+		}
+	}
+	logger.LogAttrs(ctx, slog.LevelWarn, rateLimitDeniedMessage, attrs...)
+}
+
+// markExisting refreshes a key that already exists. It does not allocate.
+func (st *rateLimitStore) markExisting(bucket string) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	entry, ok := st.entries[bucket]
+	if !ok {
+		return
+	}
+	entry.lastSeen = st.now()
+}
+
+// begin returns the key's limiter and a release func that ends the
+// in-flight hold. The limiter is created on first use.
+func (st *rateLimitStore) begin(bucket string) (func(), *rate.Limiter) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+
+	entry, ok := st.entries[bucket]
+	if !ok {
+		entry = &rateLimitEntry{limiter: rate.NewLimiter(st.rps, st.burst)}
+		st.entries[bucket] = entry
+		st.maybeStartReaperLocked()
+	}
+	entry.inFlight++
+	entry.lastSeen = st.now()
+	limiter := entry.limiter
+	release := func() {
+		st.mu.Lock()
+		defer st.mu.Unlock()
+		entry.inFlight--
+		entry.lastSeen = st.now()
+	}
+	return release, limiter
+}
+
+func (st *rateLimitStore) maybeStartReaperLocked() {
+	if st.reaperOn {
+		return
+	}
+	st.reaperOn = true
+	go st.reap(context.Background())
+}
+
+// reap evicts idle keys until the map drains, then returns. The next begin
+// starts another reaper. Active keys (inFlight > 0) are left in place.
+func (st *rateLimitStore) reap(ctx context.Context) {
+	ticker := time.NewTicker(st.reapInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if st.sweep() {
+				return
+			}
+		}
+	}
+}
+
+// sweep drops keys that are idle past ReapTTL and not in a call. It reports
+// whether the map is now empty.
+func (st *rateLimitStore) sweep() (drained bool) {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+
+	cutoff := st.now().Add(-st.reapTTL)
+	for key, entry := range st.entries {
+		if entry.inFlight > 0 {
+			continue
+		}
+		if entry.lastSeen.Before(cutoff) {
+			delete(st.entries, key)
+		}
+	}
+	if len(st.entries) == 0 {
+		st.reaperOn = false
+		return true
+	}
+	return false
+}
+
+func (st *rateLimitStore) entryCount() int {
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	return len(st.entries)
+}

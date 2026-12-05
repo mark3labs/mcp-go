@@ -274,6 +274,8 @@ type MCPServer struct {
 	propagator                   tracing.Propagator
 	metaPropagator               tracing.MetaPropagator
 	requestLogger                *slog.Logger
+	// rateLimit, when set by WithRateLimit, admits tools/call requests.
+	rateLimit *rateLimitStore
 }
 
 // WithCacheHints sets the default SEP-2549 caching hints advertised on
@@ -2258,6 +2260,17 @@ func (s *MCPServer) handleToolCall(
 		tracing.String(attrGenAIToolName, request.Params.Name),
 		tracing.String(attrToolName, request.Params.Name),
 	)
+
+	// Admit before lookup and before task-augmented execution so a denial is
+	// a JSON-RPC error on tools/call and does not create a task. Tool handler
+	// middleware runs too late for that on the task path.
+	release, err := s.admitToolCall(ctx, request)
+	if err != nil {
+		return nil, handlerError(ctx, id, err)
+	}
+	if release != nil {
+		defer release()
+	}
 
 	// First check session-specific tools
 	var tool ServerTool
