@@ -4349,7 +4349,7 @@ func TestMCPServer_Complete(t *testing.T) {
 		assert.Equal(t, mcp.JSONRPCError{
 			JSONRPC: mcp.JSONRPC_VERSION,
 			ID:      mcp.NewRequestId(float64(1)),
-			Error:   mcp.NewJSONRPCErrorDetails(mcp.INVALID_REQUEST, "unparsable completion/complete request: unknown reference type: ref/invalid", nil),
+			Error:   mcp.NewJSONRPCErrorDetails(mcp.INVALID_PARAMS, "unparsable completion/complete request: unknown reference type: ref/invalid", nil),
 		}, response)
 	})
 
