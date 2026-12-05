@@ -354,6 +354,61 @@ func TestRateLimit_DoesNotEvictBeforeRefill(t *testing.T) {
 	assert.Equal(t, 0, srv.rateLimit.entryCount())
 }
 
+// A call must not reserve with a timestamp older than one already applied to
+// its bucket. Moving a limiter's clock backwards credits the same refill
+// interval twice, so more calls are admitted at one instant than the burst
+// allows. Key resolution is caller code and runs before the lock, which is
+// where a call can be delayed; the timestamp must be sampled after it.
+func TestRateLimit_SamplesTimeAfterKeyResolution(t *testing.T) {
+	t.Parallel()
+
+	srv := newRateLimitServer(t, RateLimitOpts{
+		PerSessionRPS:   rate.Limit(1),
+		PerSessionBurst: 2,
+	})
+	st := srv.rateLimit
+	now := time.Unix(0, 0)
+	st.now = func() time.Time { return now }
+
+	var keyCalls atomic.Int32
+	keyEntered := make(chan struct{})
+	releaseKey := make(chan struct{})
+	st.keyFunc = func(context.Context, mcp.CallToolRequest) string {
+		if keyCalls.Add(1) == 1 {
+			close(keyEntered)
+			<-releaseKey
+		}
+		return "session"
+	}
+
+	request := mcp.CallToolRequest{Params: mcp.CallToolParams{Name: "ping"}}
+	ctx := t.Context()
+
+	// The first call is held while resolving its key.
+	first := make(chan error, 1)
+	go func() {
+		_, err := st.admit(ctx, request, nil)
+		first <- err
+	}()
+	<-keyEntered
+
+	// A second call runs to completion at time 10 and takes one token.
+	now = now.Add(10 * time.Second)
+	_, err := st.admit(ctx, request, nil)
+	require.NoError(t, err)
+
+	// The first call resumes at time 10, not at the time it started.
+	close(releaseKey)
+	require.NoError(t, <-first)
+
+	// Both tokens of the burst are spent at time 10, so neither of the next
+	// two calls may be admitted.
+	for i := range 2 {
+		_, err := st.admit(ctx, request, nil)
+		require.Error(t, err, "call %d was admitted beyond the burst", i)
+	}
+}
+
 func newRateLimitServer(t *testing.T, opts RateLimitOpts) *MCPServer {
 	t.Helper()
 	srv := NewMCPServer("limited", "1.0.0", WithRateLimit(opts))

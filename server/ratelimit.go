@@ -219,29 +219,61 @@ func (s *MCPServer) admitToolCall(ctx context.Context, request mcp.CallToolReque
 // token. When the global bucket is already empty, no new per-key limiter is
 // created. Admitted calls hold the key until release returns, so the reaper
 // cannot evict it mid-request.
+//
+// The key is resolved before the lock because KeyFunc is caller code. Time is
+// then sampled, and the per-key reservation, the global check and any
+// cancellation run, under one store lock: a timestamp older than one already
+// applied to a limiter would move that limiter's clock backwards, and the
+// next call would credit the same refill interval again.
 func (st *rateLimitStore) admit(
 	ctx context.Context,
 	request mcp.CallToolRequest,
 	logger *slog.Logger,
 ) (func(), error) {
-	now := st.now()
 	bucket, logKey := st.resolveKey(ctx, request)
+
+	st.mu.Lock()
+	now := st.now()
 	if st.global != nil && st.global.TokensAt(now) < 1 {
-		st.markExisting(bucket)
+		// The global cap is already exhausted. Refresh an existing key but do
+		// not allocate one for a call that cannot run.
+		if entry, ok := st.entries[bucket]; ok {
+			entry.lastSeen = now
+		}
+		st.mu.Unlock()
 		return nil, st.denial(ctx, request, logKey, logger)
 	}
 
-	release, limiter := st.begin(bucket)
-	reservation := limiter.ReserveN(now, 1)
+	entry, ok := st.entries[bucket]
+	if !ok {
+		entry = &rateLimitEntry{limiter: rate.NewLimiter(st.rps, st.burst)}
+		st.entries[bucket] = entry
+		st.maybeStartReaperLocked()
+	}
+	entry.inFlight++
+	entry.lastSeen = now
+
+	reservation := entry.limiter.ReserveN(now, 1)
 	if !reservation.OK() || reservation.DelayFrom(now) > 0 {
 		reservation.CancelAt(now)
-		release()
+		entry.inFlight--
+		st.mu.Unlock()
 		return nil, st.denial(ctx, request, logKey, logger)
 	}
 	if st.global != nil && !st.global.AllowN(now, 1) {
 		reservation.CancelAt(now)
-		release()
+		entry.inFlight--
+		st.mu.Unlock()
 		return nil, st.denial(ctx, request, logKey, logger)
+	}
+	st.mu.Unlock()
+
+	// The handler runs outside the lock; only the hold on the key is kept.
+	release := func() {
+		st.mu.Lock()
+		defer st.mu.Unlock()
+		entry.inFlight--
+		entry.lastSeen = st.now()
 	}
 	return release, nil
 }
@@ -288,41 +320,6 @@ func (st *rateLimitStore) logDenial(
 		}
 	}
 	logger.LogAttrs(ctx, slog.LevelWarn, rateLimitDeniedMessage, attrs...)
-}
-
-// markExisting refreshes a key that already exists. It does not allocate.
-func (st *rateLimitStore) markExisting(bucket string) {
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	entry, ok := st.entries[bucket]
-	if !ok {
-		return
-	}
-	entry.lastSeen = st.now()
-}
-
-// begin returns the key's limiter and a release func that ends the
-// in-flight hold. The limiter is created on first use.
-func (st *rateLimitStore) begin(bucket string) (func(), *rate.Limiter) {
-	st.mu.Lock()
-	defer st.mu.Unlock()
-
-	entry, ok := st.entries[bucket]
-	if !ok {
-		entry = &rateLimitEntry{limiter: rate.NewLimiter(st.rps, st.burst)}
-		st.entries[bucket] = entry
-		st.maybeStartReaperLocked()
-	}
-	entry.inFlight++
-	entry.lastSeen = st.now()
-	limiter := entry.limiter
-	release := func() {
-		st.mu.Lock()
-		defer st.mu.Unlock()
-		entry.inFlight--
-		entry.lastSeen = st.now()
-	}
-	return release, limiter
 }
 
 func (st *rateLimitStore) maybeStartReaperLocked() {
