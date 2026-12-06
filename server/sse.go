@@ -586,8 +586,15 @@ func (s *SSEServer) handleSSE(w http.ResponseWriter, r *http.Request) {
 	// queue a response for it.
 	defer session.closeDone()
 
-	s.sessions.Store(sessionID, session)
-	defer s.sessions.Delete(sessionID)
+	if _, loaded := s.sessions.LoadOrStore(sessionID, session); loaded {
+		http.Error(
+			w,
+			fmt.Sprintf("Session registration failed: %v", ErrSessionExists),
+			http.StatusInternalServerError,
+		)
+		return
+	}
+	defer s.sessions.CompareAndDelete(sessionID, session)
 
 	if err := s.server.RegisterSession(r.Context(), session); err != nil {
 		http.Error(
