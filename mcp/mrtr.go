@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 )
@@ -172,9 +173,25 @@ func (r *InputResponse) UnmarshalJSON(data []byte) error {
 
 // DecodeFor resolves the response against the method of the request it
 // answers, populating the matching variant.
+// Typed sampling answers are validated through JSON and may invoke custom marshalers.
 func (r *InputResponse) DecodeFor(method MCPMethod) error {
 	if len(r.raw) == 0 {
+		if method == MethodSamplingCreateMessage {
+			if err := validateSamplingInputResponse(r.Sampling); err != nil {
+				return err
+			}
+			raw, err := json.Marshal(r.Sampling)
+			if err != nil {
+				return fmt.Errorf("input response %s: %w", method, err)
+			}
+			// Validate the wire representation while retaining the caller's typed values.
+			wire := InputResponse{raw: raw}
+			return wire.DecodeFor(method)
+		}
 		return nil
+	}
+	if bytes.Equal(bytes.TrimSpace(r.raw), []byte("null")) {
+		return fmt.Errorf("input response %s: must be an object, not null", method)
 	}
 	switch method {
 	case MethodElicitationCreate:
@@ -184,9 +201,42 @@ func (r *InputResponse) DecodeFor(method MCPMethod) error {
 		}
 		r.Elicitation = &result
 	case MethodSamplingCreateMessage:
-		var result CreateMessageResult
-		if err := json.Unmarshal(r.raw, &result); err != nil {
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(r.raw, &fields); err != nil {
 			return fmt.Errorf("input response %s: %w", method, err)
+		}
+		for _, name := range []string{"role", "model", "content"} {
+			value := bytes.TrimSpace(fields[name])
+			if len(value) == 0 || bytes.Equal(value, []byte("null")) {
+				return fmt.Errorf("input response %s: missing required %s", method, name)
+			}
+		}
+		if err := validateSamplingInputContent(fields["content"], false); err != nil {
+			return fmt.Errorf("input response %s: content: %w", method, err)
+		}
+		type samplingResult CreateMessageResult
+		var decoded struct {
+			samplingResult
+			Role    json.RawMessage `json:"role"`
+			Model   json.RawMessage `json:"model"`
+			Content json.RawMessage `json:"content"`
+		}
+		if err := json.Unmarshal(r.raw, &decoded); err != nil {
+			return fmt.Errorf("input response %s: %w", method, err)
+		}
+		result := CreateMessageResult(decoded.samplingResult)
+		// Decode exact required fields so case aliases cannot replace them.
+		if err := json.Unmarshal(fields["role"], &result.Role); err != nil {
+			return fmt.Errorf("input response %s: %w", method, err)
+		}
+		if err := json.Unmarshal(fields["model"], &result.Model); err != nil {
+			return fmt.Errorf("input response %s: %w", method, err)
+		}
+		if err := json.Unmarshal(fields["content"], &result.Content); err != nil {
+			return fmt.Errorf("input response %s: %w", method, err)
+		}
+		if err := validateSamplingInputResponse(&result); err != nil {
+			return err
 		}
 		r.Sampling = &result
 	case MethodListRoots:
@@ -197,6 +247,20 @@ func (r *InputResponse) DecodeFor(method MCPMethod) error {
 		r.Roots = &result
 	default:
 		return fmt.Errorf("unsupported input response method %q", method)
+	}
+	return nil
+}
+
+// validateSamplingInputResponse checks required fields without changing content.
+func validateSamplingInputResponse(result *CreateMessageResult) error {
+	if result == nil {
+		return fmt.Errorf("input response %s: missing sampling result", MethodSamplingCreateMessage)
+	}
+	if result.Role != RoleUser && result.Role != RoleAssistant {
+		return fmt.Errorf("input response %s: role must be user or assistant", MethodSamplingCreateMessage)
+	}
+	if result.Content == nil {
+		return fmt.Errorf("input response %s: missing required content", MethodSamplingCreateMessage)
 	}
 	return nil
 }
