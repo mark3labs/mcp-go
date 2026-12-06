@@ -173,10 +173,20 @@ func (r *InputResponse) UnmarshalJSON(data []byte) error {
 
 // DecodeFor resolves the response against the method of the request it
 // answers, populating the matching variant.
+// Typed sampling answers are validated through JSON and may invoke custom marshalers.
 func (r *InputResponse) DecodeFor(method MCPMethod) error {
 	if len(r.raw) == 0 {
 		if method == MethodSamplingCreateMessage {
-			return validateSamplingInputResponse(r.Sampling)
+			if err := validateSamplingInputResponse(r.Sampling); err != nil {
+				return err
+			}
+			raw, err := json.Marshal(r.Sampling)
+			if err != nil {
+				return fmt.Errorf("input response %s: %w", method, err)
+			}
+			// Validate the wire representation while retaining the caller's typed values.
+			wire := InputResponse{raw: raw}
+			return wire.DecodeFor(method)
 		}
 		return nil
 	}

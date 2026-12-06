@@ -3128,9 +3128,15 @@ func (s *MCPServer) handleUpdateTask(
 		result.SetResultType(mcp.ResultTypeComplete)
 		return result, nil
 	}
-	// Poll results may still reference the old map, publish a new snapshot.
 	pending := maps.Clone(entry.inputRequests)
-	accepted := make(mcp.InputResponses, len(request.Params.InputResponses))
+	s.tasksMu.Unlock()
+
+	// Typed answers may invoke custom marshalers; validate outside tasksMu.
+	type validatedAnswer struct {
+		response mcp.InputResponse
+		err      error
+	}
+	validated := make(map[string]validatedAnswer, len(request.Params.InputResponses))
 	for key, response := range request.Params.InputResponses {
 		req, outstanding := pending[key]
 		if !outstanding {
@@ -3144,15 +3150,35 @@ func (s *MCPServer) handleUpdateTask(
 					response.Elicitation.Action != mcp.ElicitationResponseActionCancel)) {
 			err = fmt.Errorf("input response %s: action must be accept, decline, or cancel", req.Method)
 		}
-		if err != nil {
+		validated[key] = validatedAnswer{response: response, err: err}
+	}
+
+	s.tasksMu.Lock()
+	if s.tasks[request.Params.TaskId] != entry {
+		s.tasksMu.Unlock()
+		return nil, &requestError{id: id, code: mcp.INVALID_PARAMS, err: fmt.Errorf("task not found")}
+	}
+	if entry.task.Status != mcp.TaskStatusInputRequired {
+		s.tasksMu.Unlock()
+		result := &mcp.UpdateTaskResult{}
+		result.SetResultType(mcp.ResultTypeComplete)
+		return result, nil
+	}
+	// Recheck outstanding keys after concurrent updates, cancellation, or expiry.
+	pending = maps.Clone(entry.inputRequests)
+	accepted := make(mcp.InputResponses, len(validated))
+	for key, answer := range validated {
+		if _, outstanding := pending[key]; !outstanding {
+			continue
+		}
+		if answer.err != nil {
 			s.tasksMu.Unlock()
 			return nil, &requestError{
-				id:   id,
-				code: mcp.INVALID_PARAMS,
-				err:  fmt.Errorf("input response %q: %w", key, err),
+				id: id, code: mcp.INVALID_PARAMS,
+				err: fmt.Errorf("input response %q: %w", key, answer.err),
 			}
 		}
-		accepted[key] = response
+		accepted[key] = answer.response
 	}
 	if entry.inputResponses == nil {
 		entry.inputResponses = make(mcp.InputResponses)

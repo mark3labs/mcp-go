@@ -208,6 +208,49 @@ func TestInputResponseDecodeForTypedSamplingRequiredFields(t *testing.T) {
 	}
 }
 
+func TestTypedSamplingValidationMatchesWire(t *testing.T) {
+	tests := []struct {
+		name              string
+		content           any
+		wantError         bool
+		wantEncodingError bool
+	}{
+		{name: "nil slice", content: []Content(nil), wantError: true},
+		{name: "nil pointer", content: (*TextContent)(nil), wantError: true},
+		{name: "nil map", content: map[string]any(nil), wantError: true},
+		{name: "null raw JSON", content: json.RawMessage(`null`), wantError: true},
+		{name: "number", content: 42, wantError: true},
+		{name: "missing text", content: map[string]any{"type": "text"}, wantError: true},
+		{name: "null array element", content: []Content{nil}, wantError: true},
+		{name: "unencodable content", content: make(chan int), wantError: true, wantEncodingError: true},
+		{name: "empty slice", content: []Content{}},
+		{name: "text", content: NewTextContent("ok")},
+		{name: "exact typed integer", content: NewToolUseContent("call", "tool", map[string]any{"value": int64(9007199254740993)})},
+		{name: "empty tool result", content: NewToolResultContent("call", nil, false)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			response := NewSamplingInputResponse(CreateMessageResult{
+				Model: "m", SamplingMessage: SamplingMessage{Role: RoleAssistant, Content: tt.content},
+			})
+			typedErr := response.DecodeFor(MethodSamplingCreateMessage)
+			wire, err := json.Marshal(response)
+			if tt.wantEncodingError {
+				require.Error(t, typedErr)
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			var decoded InputResponse
+			require.NoError(t, json.Unmarshal(wire, &decoded))
+			wireErr := decoded.DecodeFor(MethodSamplingCreateMessage)
+			assert.Equal(t, tt.wantError, typedErr != nil)
+			assert.Equal(t, tt.wantError, wireErr != nil)
+			assert.Equal(t, tt.content, response.Sampling.Content, "validation must preserve typed content")
+		})
+	}
+}
+
 func TestInputResponsesDecodeForIgnoresUnpairedKeys(t *testing.T) {
 	requests := InputRequests{"known": NewRootsInputRequest()}
 
