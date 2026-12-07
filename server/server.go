@@ -2578,16 +2578,22 @@ func withTaskLifetime(ctx, lifetime context.Context) context.Context {
 
 // cancelTaskOnShutdown cancels entry, as tasks/cancel does, once the lifetime
 // set on ctx by withTaskLifetime ends. A worker calls the returned stop func
-// when its handler returns.
+// when its handler returns. A nil stop means shutdown already cancelled the
+// entry and the worker must skip its handler.
 func (s *MCPServer) cancelTaskOnShutdown(ctx context.Context, entry *taskEntry) (stop func() bool) {
 	lifetime, ok := ctx.Value(taskLifetimeKey{}).(context.Context)
 	if !ok {
 		return func() bool { return false }
 	}
 	hookCtx := context.WithoutCancel(ctx)
-	return context.AfterFunc(lifetime, func() {
+	cancel := func() {
 		_ = s.cancelTaskEntry(hookCtx, entry, "Task cancelled by server shutdown")
-	})
+	}
+	if lifetime.Err() != nil {
+		cancel()
+		return nil
+	}
+	return context.AfterFunc(lifetime, cancel)
 }
 
 // executeTaskTool executes a task tool handler asynchronously.
@@ -2622,6 +2628,9 @@ func (s *MCPServer) executeTaskTool(
 		return
 	}
 	stop := s.cancelTaskOnShutdown(ctx, entry)
+	if stop == nil {
+		return
+	}
 	defer stop()
 
 	// Execute the task tool handler
@@ -2722,6 +2731,9 @@ func (s *MCPServer) executeRegularToolAsTask(
 		return
 	}
 	stop := s.cancelTaskOnShutdown(ctx, entry)
+	if stop == nil {
+		return
+	}
 	defer stop()
 
 	// Execute the regular tool handler with middleware applied

@@ -72,9 +72,7 @@ func (p *taskShutdownProbe) waitStarted(t *testing.T) {
 	}
 }
 
-// requireCancelledByShutdown checks that the task's context was cancelled,
-// that the task ended cancelled, and that the cancel hook ran once with a
-// context that was still live.
+// requireCancelledByShutdown checks the handler's context, terminal state and hook.
 func (p *taskShutdownProbe) requireCancelledByShutdown(t *testing.T, s *MCPServer) {
 	t.Helper()
 	select {
@@ -83,6 +81,11 @@ func (p *taskShutdownProbe) requireCancelledByShutdown(t *testing.T, s *MCPServe
 	case <-time.After(2 * time.Second):
 		t.Fatal("shutdown did not cancel the task's context")
 	}
+	p.requireCancelledStatus(t, s)
+}
+
+func (p *taskShutdownProbe) requireCancelledStatus(t *testing.T, s *MCPServer) {
+	t.Helper()
 	select {
 	case call := <-p.cancelled:
 		assert.NoError(t, call.ctxErr, "cancel hook must not get a cancelled context")
@@ -147,17 +150,27 @@ func TestStreamableHTTPShutdownCancelsTasks(t *testing.T) {
 // TestStreamableHTTPTaskStartedAfterShutdownIsCancelled covers a request that
 // starts its task only after Shutdown has run, as one still in flight can.
 func TestStreamableHTTPTaskStartedAfterShutdownIsCancelled(t *testing.T) {
-	s, probe := newTaskShutdownServer(true)
-	httpServer := NewStreamableHTTPServer(s)
-	ts := httptest.NewServer(httpServer)
-	t.Cleanup(ts.Close)
-	require.NoError(t, httpServer.Shutdown(t.Context()))
+	for _, tt := range []struct {
+		name     string
+		taskTool bool
+	}{
+		{"task tool", true},
+		{"regular tool", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s, probe := newTaskShutdownServer(tt.taskTool)
+			httpServer := NewStreamableHTTPServer(s)
+			ts := httptest.NewServer(httpServer)
+			t.Cleanup(ts.Close)
+			require.NoError(t, httpServer.Shutdown(t.Context()))
 
-	resp := postModernWorkTask(t, ts.URL)
-	_ = resp.Body.Close()
-	require.Equal(t, http.StatusOK, resp.StatusCode)
-	probe.waitStarted(t)
-	probe.requireCancelledByShutdown(t, s)
+			resp := postModernWorkTask(t, ts.URL)
+			_ = resp.Body.Close()
+			require.Equal(t, http.StatusOK, resp.StatusCode)
+			probe.requireCancelledStatus(t, s)
+			require.Empty(t, probe.started, "handler ran after transport shutdown")
+		})
+	}
 }
 
 func TestSSEShutdownCancelsTasks(t *testing.T) {
