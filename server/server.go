@@ -2987,6 +2987,8 @@ func (s *MCPServer) handleCancelTask(
 	return &result, nil
 }
 
+const maxCompletionValues = 100
+
 func (s *MCPServer) handleComplete(
 	ctx context.Context,
 	id any,
@@ -3037,6 +3039,11 @@ func (s *MCPServer) handleComplete(
 	// rather than null.
 	if result.Completion.Values == nil {
 		result.Completion.Values = []string{}
+	}
+	if n := len(result.Completion.Values); n > maxCompletionValues {
+		result.Completion.Values = result.Completion.Values[:maxCompletionValues]
+		result.Completion.Total = max(result.Completion.Total, n)
+		result.Completion.HasMore = true
 	}
 	return result, nil
 }
