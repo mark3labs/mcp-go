@@ -216,13 +216,25 @@ func TestAppendSSEData(t *testing.T) {
 			lines: []string{`{"a":1}`},
 			want:  `{"a":1}`,
 		},
+		{
+			name:  "leading empty data line preserves leading newline",
+			lines: []string{"", ` second`},
+			want:  "\nsecond",
+		},
+		{
+			name:  "multiple empty data lines preserve newlines",
+			lines: []string{"", ""},
+			want:  "\n",
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			data := ""
+			hasData := false
 			for _, line := range tt.lines {
-				data = appendSSEData(data, line)
+				data = appendSSEData(data, line, hasData)
+				hasData = true
 			}
 			require.Equal(t, tt.want, data)
 		})
@@ -230,8 +242,10 @@ func TestAppendSSEData(t *testing.T) {
 
 	// The reassembled multi-line JSON-RPC payload must still be valid JSON.
 	data := ""
+	hasData := false
 	for _, line := range []string{` {"jsonrpc":"2.0",`, ` "id":1,`, ` "result":{"ok":true}}`} {
-		data = appendSSEData(data, line)
+		data = appendSSEData(data, line, hasData)
+		hasData = true
 	}
 	var msg map[string]any
 	require.NoError(t, json.Unmarshal([]byte(data), &msg))
