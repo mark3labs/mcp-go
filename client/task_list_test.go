@@ -159,3 +159,47 @@ func (t *listTasksPageTransport) callCount() int {
 	defer t.mu.Unlock()
 	return t.calls
 }
+
+func TestIterTasksReadsAllPages(t *testing.T) {
+	pages := []mcp.ListTasksResult{
+		{PaginatedResult: mcp.PaginatedResult{NextCursor: "middle"}},
+		{Tasks: []mcp.Task{{TaskId: "one"}, {TaskId: "two"}}, PaginatedResult: mcp.PaginatedResult{NextCursor: "last"}},
+		{Tasks: []mcp.Task{{TaskId: "three"}}},
+	}
+	tr := newListTasksPageTransport(pages)
+	c := NewClient(tr, WithSession())
+	var ids []string
+	for task, err := range c.IterTasks(t.Context(), mcp.ListTasksRequest{}) {
+		require.NoError(t, err)
+		ids = append(ids, task.TaskId)
+	}
+	assert.Equal(t, []string{"one", "two", "three"}, ids)
+	assert.Equal(t, 3, tr.callCount())
+}
+
+func TestIterTasksStopsBeforeFetchingNextPage(t *testing.T) {
+	pages := []mcp.ListTasksResult{
+		{Tasks: []mcp.Task{{TaskId: "first"}}, PaginatedResult: mcp.PaginatedResult{NextCursor: "next"}},
+		{Tasks: []mcp.Task{{TaskId: "second"}}},
+	}
+	tr := newListTasksPageTransport(pages)
+	c := NewClient(tr, WithSession())
+	for task, err := range c.IterTasks(t.Context(), mcp.ListTasksRequest{}) {
+		require.NoError(t, err)
+		assert.Equal(t, "first", task.TaskId)
+		break
+	}
+	assert.Equal(t, 1, tr.callCount())
+}
+
+func TestIterTasksReportsRepeatedCursor(t *testing.T) {
+	page := mcp.ListTasksResult{PaginatedResult: mcp.PaginatedResult{NextCursor: "again"}}
+	tr := newListTasksPageTransport([]mcp.ListTasksResult{page, page})
+	c := NewClient(tr, WithSession())
+	var got error
+	for _, err := range c.IterTasks(t.Context(), mcp.ListTasksRequest{}) {
+		got = err
+	}
+	assert.ErrorIs(t, got, ErrRepeatedTaskListCursor)
+	assert.Equal(t, 2, tr.callCount())
+}
