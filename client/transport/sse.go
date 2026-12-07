@@ -397,8 +397,9 @@ func (c *SSE) readSSE(reader io.ReadCloser, endpointChan chan struct{}, endpoint
 			return
 		}
 		if err == io.EOF {
-			// Process any pending event before exit
-			if hasData {
+			// Process any non-empty pending event before exit (preserving
+			// existing EOF behavior without dispatching unterminated empty data:).
+			if data != "" {
 				// If no event type is specified, use "message" (default event type)
 				if event == "" {
 					event = "message"
@@ -483,6 +484,10 @@ func appendSSEData(existing, line string, hasData bool) string {
 func (c *SSE) handleSSEEvent(event, data string, endpointChan chan struct{}, endpointOnce *sync.Once) {
 	switch event {
 	case "endpoint":
+		if data == "" {
+			c.logger.Error("Endpoint event has no URI")
+			return
+		}
 		endpoint, err := c.baseURL.Parse(data)
 		if err != nil {
 			c.logger.Error("Error parsing endpoint URL", "err", err)

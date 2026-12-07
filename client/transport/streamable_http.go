@@ -1282,10 +1282,11 @@ func (c *StreamableHTTP) readSSEWithCursor(ctx context.Context, reader io.ReadCl
 				return ctx.Err()
 			}
 			if err == io.EOF {
-				// Process any pending event before exit. Its id isn't
-				// recorded, as the event was never finished: resuming from
-				// the one before at worst repeats it.
-				if hasData {
+				// Process any non-empty pending event before exit (preserving
+				// existing EOF behavior without dispatching unterminated empty
+				// data:). Its id isn't recorded, as the event was never finished:
+				// resuming from the one before at worst repeats it.
+				if data != "" {
 					if event == "" {
 						event = "message"
 					}

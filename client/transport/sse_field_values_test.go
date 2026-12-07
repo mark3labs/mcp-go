@@ -1,9 +1,11 @@
 package transport
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -212,5 +214,48 @@ func TestSSEDataLeadingEmptyLines(t *testing.T) {
 		sse.SetConnectionLostHandler(func(err error) { lostErr = err })
 		sse.readSSE(io.NopCloser(strings.NewReader(payload)), make(chan struct{}), &sync.Once{})
 		require.ErrorIs(t, lostErr, ErrMessageTooLarge)
+	})
+
+	t.Run("unterminated empty data line at EOF does not dispatch", func(t *testing.T) {
+		for _, body := range []string{"data:", "data:\n", "data: \n"} {
+			c := &StreamableHTTP{}
+			calls := 0
+			err := c.readSSE(t.Context(), io.NopCloser(strings.NewReader(body)), func(string, string) {
+				calls++
+			})
+			require.NoError(t, err)
+			require.Zero(t, calls, "body=%q", body)
+
+			var logBuf bytes.Buffer
+			sse := newBareSSE()
+			sse.logger = slog.New(slog.NewTextHandler(&logBuf, nil))
+			sse.readSSE(io.NopCloser(strings.NewReader(body)), make(chan struct{}), &sync.Once{})
+			require.NotContains(t, logBuf.String(), "Error unmarshaling message", "body=%q", body)
+		}
+	})
+
+	t.Run("empty endpoint event is rejected without closing endpointChan", func(t *testing.T) {
+		sse := newBareSSE()
+		endpointChan := make(chan struct{})
+		sse.readSSE(io.NopCloser(strings.NewReader("event: endpoint\ndata:\n\n")), endpointChan, &sync.Once{})
+		require.Nil(t, sse.GetEndpoint())
+		select {
+		case <-endpointChan:
+			t.Fatal("empty endpoint event must not close endpointChan")
+		default:
+		}
+
+		// A subsequent valid endpoint event still completes handshake cleanly.
+		sse2 := newBareSSE()
+		endpointChan2 := make(chan struct{})
+		body := "event: endpoint\ndata:\n\nevent: endpoint\ndata: /messages\n\n"
+		sse2.readSSE(io.NopCloser(strings.NewReader(body)), endpointChan2, &sync.Once{})
+		select {
+		case <-endpointChan2:
+		default:
+			t.Fatal("valid endpoint event after empty endpoint event was not processed")
+		}
+		require.NotNil(t, sse2.GetEndpoint())
+		require.Equal(t, "http://127.0.0.1:1/messages", sse2.GetEndpoint().String())
 	})
 }
