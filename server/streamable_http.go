@@ -1071,6 +1071,7 @@ func (s *StreamableHTTPServer) handlePost(w HTTPResponseWriter, r *HTTPRequest) 
 	// GET stream after the response it belongs to.
 	var scopedRequests chan scopedRequest
 	var scopedNotifications chan mcp.JSONRPCNotification
+	forwarderCancelled := ctx.Done()
 	closeDone := func() { close(done) }
 	if canStream && !era.modern {
 		scopedRequests = make(chan scopedRequest, 8)
@@ -1084,6 +1085,12 @@ func (s *StreamableHTTPServer) handlePost(w HTTPResponseWriter, r *HTTPRequest) 
 			requests:      scopedRequests,
 			notifications: scopedNotifications,
 			done:          done,
+		}
+		if resumable {
+			// A disconnected POST can still produce events for replay until
+			// HandleMessage returns. Keep consuming its queue until closeDone.
+			scoped.disconnected = r.ctx().Done()
+			forwarderCancelled = nil
 		}
 		closeDone = scoped.close
 		ctx = context.WithValue(ctx, requestScopedSSEKey{}, scoped)
@@ -1179,7 +1186,7 @@ func (s *StreamableHTTPServer) handlePost(w HTTPResponseWriter, r *HTTPRequest) 
 				}()
 			case <-done:
 				return
-			case <-ctx.Done():
+			case <-forwarderCancelled:
 				return
 			}
 		}
@@ -2392,6 +2399,10 @@ type requestScopedSSE struct {
 	notifications chan<- mcp.JSONRPCNotification
 	done          chan struct{}
 
+	// disconnected signals loss of a resumable POST connection. Its event
+	// store can still receive notifications until done closes.
+	disconnected <-chan struct{}
+
 	// sendMu orders sends against close: once close returns, every send that
 	// reported success is queued, and every later send sees done closed, so
 	// nothing is queued once the POST has drained its channels.
@@ -2457,7 +2468,17 @@ func (r *requestScopedSSE) trySend(ctx context.Context, request mcp.JSONRPCReque
 func (r *requestScopedSSE) trySendNotification(ctx context.Context, notification mcp.JSONRPCNotification) bool {
 	r.sendMu.Lock()
 	defer r.sendMu.Unlock()
-	return sendWhileOpen(ctx, r.done, r.notifications, notification)
+	if sendWhileOpen(ctx, r.done, r.notifications, notification) {
+		return true
+	}
+	select {
+	case <-r.disconnected:
+		// Keep successive notifications on one queue so replay preserves
+		// their order even when the original connection is gone.
+		return sendWhileOpen(context.WithoutCancel(ctx), r.done, r.notifications, notification)
+	default:
+		return false
+	}
 }
 
 // sendWhileOpen sends v on ch unless done is closed or ctx ends first, and
