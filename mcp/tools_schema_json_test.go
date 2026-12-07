@@ -105,3 +105,27 @@ func TestTool_SchemaJSONReturnsACopy(t *testing.T) {
 	in[0] = 'x'
 	assert.JSONEq(t, `{"type":"object"}`, string(tool.RawInputSchema))
 }
+
+func TestTool_SchemaJSONRejectsMalformedRawSchema(t *testing.T) {
+	raw := json.RawMessage(`{"type":"object","properties":`)
+
+	t.Run("input", func(t *testing.T) {
+		tool := NewToolWithRawSchema("search", "", raw)
+		_, err := json.Marshal(tool)
+		require.Error(t, err, "a malformed schema cannot be sent by tools/list")
+
+		schema, err := tool.InputSchemaJSON()
+		require.Error(t, err, "a model tool definition cannot use malformed JSON")
+		assert.Nil(t, schema)
+	})
+
+	t.Run("output", func(t *testing.T) {
+		tool := NewTool("search", WithRawOutputSchema(raw))
+		_, err := json.Marshal(tool)
+		require.Error(t, err, "a malformed schema cannot be sent by tools/list")
+
+		schema, err := tool.OutputSchemaJSON()
+		require.Error(t, err, "a model tool definition cannot use malformed JSON")
+		assert.Nil(t, schema)
+	})
+}

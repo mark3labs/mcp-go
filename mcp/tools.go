@@ -897,6 +897,9 @@ func (t Tool) InputSchemaJSON() (json.RawMessage, error) {
 		if ToolArgumentsSchema(t.InputSchema).hasStructuredKeywords() {
 			return nil, fmt.Errorf("tool %s has both InputSchema and RawInputSchema set: %w", t.Name, errToolSchemaConflict)
 		}
+		if !json.Valid(t.RawInputSchema) {
+			return nil, fmt.Errorf("tool %s has invalid JSON in RawInputSchema", t.Name)
+		}
 		return slices.Clone(t.RawInputSchema), nil
 	}
 	return json.Marshal(t.InputSchema)
@@ -909,6 +912,9 @@ func (t Tool) OutputSchemaJSON() (json.RawMessage, error) {
 	if t.RawOutputSchema != nil {
 		if ToolArgumentsSchema(t.OutputSchema).hasStructuredKeywords() {
 			return nil, fmt.Errorf("tool %s has both OutputSchema and RawOutputSchema set: %w", t.Name, errToolSchemaConflict)
+		}
+		if !json.Valid(t.RawOutputSchema) {
+			return nil, fmt.Errorf("tool %s has invalid JSON in RawOutputSchema", t.Name)
 		}
 		return slices.Clone(t.RawOutputSchema), nil
 	}
