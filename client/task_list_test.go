@@ -113,9 +113,10 @@ func TestClient_ListTasksRejectsRepeatedCursor(t *testing.T) {
 }
 
 type listTasksPageTransport struct {
-	mu    sync.Mutex
-	pages []mcp.ListTasksResult
-	calls int
+	mu      sync.Mutex
+	pages   []mcp.ListTasksResult
+	calls   int
+	cursors []mcp.Cursor
 }
 
 func newListTasksPageTransport(pages []mcp.ListTasksResult) *listTasksPageTransport {
@@ -137,6 +138,11 @@ func (t *listTasksPageTransport) SendRequest(
 	if t.calls >= len(t.pages) {
 		return nil, errors.New("no scripted tasks/list page")
 	}
+	params, ok := request.Params.(mcp.PaginatedParams)
+	if !ok {
+		return nil, errors.New("unexpected tasks/list params")
+	}
+	t.cursors = append(t.cursors, params.Cursor)
 	page := t.pages[t.calls]
 	t.calls++
 	raw, err := json.Marshal(page)
@@ -166,15 +172,28 @@ func TestIterTasksReadsAllPages(t *testing.T) {
 		{Tasks: []mcp.Task{{TaskId: "one"}, {TaskId: "two"}}, PaginatedResult: mcp.PaginatedResult{NextCursor: "last"}},
 		{Tasks: []mcp.Task{{TaskId: "three"}}},
 	}
-	tr := newListTasksPageTransport(pages)
-	c := NewClient(tr, WithSession())
-	var ids []string
-	for task, err := range c.IterTasks(t.Context(), mcp.ListTasksRequest{}) {
-		require.NoError(t, err)
-		ids = append(ids, task.TaskId)
+	tests := []struct {
+		name  string
+		start mcp.Cursor
+	}{
+		{name: "from beginning"},
+		{name: "from supplied cursor", start: "resume"},
 	}
-	assert.Equal(t, []string{"one", "two", "three"}, ids)
-	assert.Equal(t, 3, tr.callCount())
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tr := newListTasksPageTransport(pages)
+			c := NewClient(tr, WithSession())
+			request := mcp.ListTasksRequest{}
+			request.Params.Cursor = tt.start
+			var ids []string
+			for task, err := range c.IterTasks(t.Context(), request) {
+				require.NoError(t, err)
+				ids = append(ids, task.TaskId)
+			}
+			assert.Equal(t, []string{"one", "two", "three"}, ids)
+			assert.Equal(t, []mcp.Cursor{tt.start, "middle", "last"}, tr.cursors)
+		})
+	}
 }
 
 func TestIterTasksStopsBeforeFetchingNextPage(t *testing.T) {
