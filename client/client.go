@@ -23,7 +23,7 @@ type Client struct {
 	initialized        atomic.Bool
 	notifications      []func(mcp.JSONRPCNotification)
 	notifyMu           sync.RWMutex
-	requestID          atomic.Int64
+	requestIDGenerator RequestIDGenerator
 	clientCapabilities mcp.ClientCapabilities
 	serverCapabilities mcp.ServerCapabilities
 	protocolVersion    string
@@ -173,6 +173,44 @@ func WithDiscoverTimeout(timeout time.Duration) ClientOption {
 	}
 }
 
+// RequestIDGenerator produces the JSON-RPC ID for an outgoing request.
+//
+// It must return a value that is unique among the requests a server may see
+// at the same time, and it must be safe to call concurrently when the client
+// is used concurrently. Returning a string is the usual choice when IDs must
+// stay unique across clients or process restarts.
+type RequestIDGenerator func() string
+
+// WithRequestIDGenerator sets the generator used for outgoing JSON-RPC
+// request IDs. By default, clients share a monotonically increasing integer
+// sequence, which keeps IDs distinct across client instances in one process.
+// A custom generator lets callers make IDs unique across process restarts
+// too, for example with random strings. A nil generator is ignored.
+//
+// Protocol version 2026-07-28 requires a multi round-trip retry to use a
+// different ID from the request it retries, even when a different client
+// resumes the request from its requestState (SEP-2322).
+func WithRequestIDGenerator(generator RequestIDGenerator) ClientOption {
+	return func(c *Client) {
+		if generator != nil {
+			c.requestIDGenerator = generator
+		}
+	}
+}
+
+// defaultRequestIDCounter keeps default request IDs distinct across client
+// instances, so a retry made by a new client does not reuse the ID of the
+// request it retries.
+var defaultRequestIDCounter atomic.Int64
+
+// nextRequestID returns the ID for an outgoing request.
+func (c *Client) nextRequestID() any {
+	if c.requestIDGenerator != nil {
+		return c.requestIDGenerator()
+	}
+	return defaultRequestIDCounter.Add(1)
+}
+
 // NewClient creates a new MCP client with the given transport.
 // Usage:
 //
@@ -276,7 +314,7 @@ func (c *Client) sendRequest(
 	params = c.applyRequestMeta(ctx, params)
 	header = c.applyStandardHeaders(header, method, params)
 
-	id := c.requestID.Add(1)
+	id := c.nextRequestID()
 
 	ctx, header, span := c.startSendSpan(ctx, method, header, toolName)
 
