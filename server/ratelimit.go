@@ -6,6 +6,7 @@ import (
 	"log/slog"
 	"math"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/time/rate"
@@ -107,6 +108,10 @@ type RateLimitOpts struct {
 // session id, the KeyFunc result, or "nosession"), and mcp.session.id when
 // the call has a session whose id is non-empty.
 //
+// The idle-key reaper runs until every key has been evicted. Call
+// [MCPServer.Close] when the server is no longer used to stop it without
+// waiting for refill.
+//
 // WithRateLimit panics if PerSessionRPS is not positive, PerSessionBurst is
 // less than 1, GlobalRPS is negative, GlobalBurst is less than 1 while
 // GlobalRPS is positive, or ReapInterval or ReapTTL is negative.
@@ -168,7 +173,16 @@ type rateLimitStore struct {
 	mu       sync.Mutex
 	entries  map[string]*rateLimitEntry
 	reaperOn bool
+	closed   bool
 	now      func() time.Time
+
+	// stop ends the reaper when the owning server is closed, independently of
+	// whether any bucket has refilled. reapers lets close wait for the
+	// goroutine to exit; liveReapers is the number of running reapers, which
+	// tests use to observe that a closed store left none behind.
+	stop        chan struct{}
+	reapers     sync.WaitGroup
+	liveReapers atomic.Int32
 }
 
 func newRateLimitStore(opts RateLimitOpts) *rateLimitStore {
@@ -181,6 +195,7 @@ func newRateLimitStore(opts RateLimitOpts) *rateLimitStore {
 		reapTTL:      opts.ReapTTL,
 		entries:      make(map[string]*rateLimitEntry),
 		now:          time.Now,
+		stop:         make(chan struct{}),
 	}
 	if st.keyFunc == nil {
 		st.keyFunc = defaultRateLimitKey
@@ -322,22 +337,30 @@ func (st *rateLimitStore) logDenial(
 	logger.LogAttrs(ctx, slog.LevelWarn, rateLimitDeniedMessage, attrs...)
 }
 
+// maybeStartReaperLocked starts the idle-key reaper if it is not already
+// running and the store has not been closed.
 func (st *rateLimitStore) maybeStartReaperLocked() {
-	if st.reaperOn {
+	if st.reaperOn || st.closed {
 		return
 	}
 	st.reaperOn = true
-	go st.reap(context.Background())
+	st.reapers.Add(1)
+	go func() {
+		st.liveReapers.Add(1)
+		defer st.reapers.Done()
+		defer st.liveReapers.Add(-1)
+		st.reap()
+	}()
 }
 
-// reap evicts idle keys until the map drains, then returns. The next begin
-// starts another reaper. Active keys (inFlight > 0) are left in place.
-func (st *rateLimitStore) reap(ctx context.Context) {
+// reap evicts idle keys until the map drains or the store is closed. The next
+// admission that creates a key starts another reaper after a drain.
+func (st *rateLimitStore) reap() {
 	ticker := time.NewTicker(st.reapInterval)
 	defer ticker.Stop()
 	for {
 		select {
-		case <-ctx.Done():
+		case <-st.stop:
 			return
 		case <-ticker.C:
 			if st.sweep() {
@@ -345,6 +368,20 @@ func (st *rateLimitStore) reap(ctx context.Context) {
 			}
 		}
 	}
+}
+
+// close stops the reaper and waits for it to exit. It is idempotent, does not
+// evict any bucket, and does not wait for in-flight calls. Closing is
+// independent of refill: a depleted bucket that would take days to refill no
+// longer keeps a goroutine alive.
+func (st *rateLimitStore) close() {
+	st.mu.Lock()
+	if !st.closed {
+		st.closed = true
+		close(st.stop)
+	}
+	st.mu.Unlock()
+	st.reapers.Wait()
 }
 
 // sweep drops keys that are idle past ReapTTL, not in a call, and whose

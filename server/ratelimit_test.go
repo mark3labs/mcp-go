@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"sync"
 	"sync/atomic"
@@ -407,6 +408,172 @@ func TestRateLimit_SamplesTimeAfterKeyResolution(t *testing.T) {
 		_, err := st.admit(ctx, request, nil)
 		require.Error(t, err, "call %d was admitted beyond the burst", i)
 	}
+}
+
+// Close must stop the reaper even when a bucket is depleted and would take
+// days to refill. Waiting for the map to drain is not a shutdown path.
+func TestRateLimit_CloseStopsReaperWithDepletedBucket(t *testing.T) {
+	t.Parallel()
+
+	srv := newRateLimitServer(t, RateLimitOpts{
+		PerSessionRPS:   rate.Every(24 * time.Hour),
+		PerSessionBurst: 1,
+		ReapTTL:         time.Minute,
+		ReapInterval:    time.Hour,
+	})
+	now := time.Now()
+	srv.rateLimit.now = func() time.Time { return now }
+	ctx := t.Context()
+
+	_, err := callLimitedTool(srv, ctx, "spent")
+	require.Nil(t, err)
+	require.Eventually(t, func() bool {
+		return srv.rateLimit.liveReapers.Load() == 1
+	}, time.Second, time.Millisecond, "the reaper did not start")
+
+	closed := make(chan error, 1)
+	go func() { closed <- srv.Close() }()
+	select {
+	case err := <-closed:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close did not stop the reaper while a bucket was depleted")
+	}
+	assert.Equal(t, int32(0), srv.rateLimit.liveReapers.Load())
+	assert.Equal(t, 1, srv.rateLimit.entryCount(), "Close must not evict entries")
+
+	// Closing left refill-aware eviction untouched: the depleted bucket is
+	// still kept, and only a sweep after it has refilled may drop it.
+	assert.False(t, srv.rateLimit.sweep(), "a depleted bucket was evicted")
+	assert.Equal(t, 1, srv.rateLimit.entryCount())
+	now = now.Add(48 * time.Hour)
+	assert.True(t, srv.rateLimit.sweep())
+	assert.Equal(t, 0, srv.rateLimit.entryCount())
+}
+
+// Creating and disposing servers repeatedly must not accumulate reapers.
+func TestRateLimit_RepeatedCreateDispose(t *testing.T) {
+	t.Parallel()
+
+	now := time.Unix(0, 0)
+	for i := range 20 {
+		srv := newRateLimitServer(t, RateLimitOpts{
+			PerSessionRPS:   rate.Limit(1e-6),
+			PerSessionBurst: 1,
+			ReapTTL:         time.Minute,
+			ReapInterval:    time.Hour,
+		})
+		srv.rateLimit.now = func() time.Time { return now }
+		_, err := callLimitedTool(srv, t.Context(), "s")
+		require.Nil(t, err)
+		require.Eventually(t, func() bool {
+			return srv.rateLimit.liveReapers.Load() == 1
+		}, time.Second, time.Millisecond, "cycle %d: the reaper did not start", i)
+
+		// The bucket needs about 11.6 days to refill at this rate, so only
+		// Close can end the reaper within the test.
+		require.NoError(t, srv.Close(), "cycle %d", i)
+		assert.Equal(t, int32(0), srv.rateLimit.liveReapers.Load(), "cycle %d left a reaper running", i)
+	}
+}
+
+// Close is idempotent and also safe on a server without a limiter.
+func TestRateLimit_CloseIsIdempotent(t *testing.T) {
+	t.Parallel()
+
+	plain := NewMCPServer("plain", "1.0.0")
+	require.NoError(t, plain.Close())
+
+	srv := newRateLimitServer(t, RateLimitOpts{PerSessionRPS: 1, PerSessionBurst: 1})
+	require.NoError(t, srv.Close())
+	require.NoError(t, srv.Close())
+	assert.Equal(t, int32(0), srv.rateLimit.liveReapers.Load())
+}
+
+// A closed store must not start another reaper if a call still reaches it.
+// The case that needs the guard is a reaper that already stopped on its own
+// because the map drained: without the guard, a later call would restart it.
+func TestRateLimit_ClosedStoreDoesNotRestartReaper(t *testing.T) {
+	t.Parallel()
+
+	srv := newRateLimitServer(t, RateLimitOpts{
+		PerSessionRPS:   rate.Every(time.Hour),
+		PerSessionBurst: 1,
+		ReapTTL:         time.Minute,
+		ReapInterval:    time.Hour,
+	})
+	now := time.Unix(0, 0)
+	srv.rateLimit.now = func() time.Time { return now }
+	_, err := callLimitedTool(srv, t.Context(), "first")
+	require.Nil(t, err)
+
+	// The bucket refills, so a sweep drains the map and the reaper is due to
+	// stop at its next tick.
+	now = now.Add(48 * time.Hour)
+	require.True(t, srv.rateLimit.sweep())
+	require.NoError(t, srv.Close())
+	require.Equal(t, int32(0), srv.rateLimit.liveReapers.Load())
+
+	// A new key would start a reaper on a store that is still open.
+	_, err = callLimitedTool(srv, t.Context(), "second")
+	require.Nil(t, err)
+	srv.rateLimit.mu.Lock()
+	reaperOn := srv.rateLimit.reaperOn
+	srv.rateLimit.mu.Unlock()
+	assert.False(t, reaperOn, "a closed store started another reaper")
+	assert.Equal(t, int32(0), srv.rateLimit.liveReapers.Load())
+}
+
+// Close must be safe while calls are being admitted and sweeps are running:
+// it must return, leave no reaper behind, and no later call may start one.
+func TestRateLimit_CloseConcurrentWithAdmissions(t *testing.T) {
+	t.Parallel()
+
+	srv := newRateLimitServer(t, RateLimitOpts{PerSessionRPS: rate.Inf, PerSessionBurst: 1})
+	st := srv.rateLimit
+	request := mcp.CallToolRequest{Params: mcp.CallToolParams{Name: "ping"}}
+	_, err := st.admit(t.Context(), request, nil)
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		return st.liveReapers.Load() == 1
+	}, time.Second, time.Millisecond, "the reaper did not start")
+
+	var admitted atomic.Int64
+	stop := make(chan struct{})
+	var workers sync.WaitGroup
+	for range 8 {
+		workers.Go(func() {
+			for i := 0; ; i++ {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				ctx := srv.WithContext(t.Context(), fakeSession{sessionID: fmt.Sprintf("k%d", i%50), initialized: true})
+				if release, err := st.admit(ctx, request, nil); err == nil {
+					release()
+				}
+				st.sweep()
+				admitted.Add(1)
+			}
+		})
+	}
+	// Let the workers run against the live reaper before closing.
+	require.Eventually(t, func() bool { return admitted.Load() >= 200 }, 5*time.Second, time.Millisecond)
+
+	closed := make(chan error, 1)
+	go func() { closed <- srv.Close() }()
+	select {
+	case err := <-closed:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close did not return while calls were being admitted")
+	}
+	close(stop)
+	workers.Wait()
+
+	assert.Equal(t, int32(0), st.liveReapers.Load(), "a reaper survived Close or was started after it")
+	assert.GreaterOrEqual(t, admitted.Load(), int64(200))
 }
 
 func newRateLimitServer(t *testing.T, opts RateLimitOpts) *MCPServer {

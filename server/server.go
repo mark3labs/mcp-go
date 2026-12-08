@@ -811,6 +811,21 @@ func NewMCPServer(
 	return s
 }
 
+// Close releases background resources owned by the server. It currently stops
+// the rate-limit reaper installed by [WithRateLimit], so a server that is no
+// longer used does not keep a goroutine alive waiting for buckets to refill.
+//
+// Close is idempotent and does not wait for in-flight calls. It evicts no
+// bucket: refill-aware eviction is left as it is, so closing cannot restore
+// spent quota early. Calls that still arrive are still limited, but their
+// keys are no longer reaped, so a server should not be used after Close.
+func (s *MCPServer) Close() error {
+	if s.rateLimit != nil {
+		s.rateLimit.close()
+	}
+	return nil
+}
+
 // GenerateInProcessSessionID generates a unique session ID for inprocess clients
 func (s *MCPServer) GenerateInProcessSessionID() string {
 	return GenerateInProcessSessionID()
