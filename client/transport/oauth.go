@@ -28,6 +28,12 @@ var ErrNoToken = errors.New("no token available")
 // ErrAuthorizationServerChanged indicates that credentials or tokens belong to another issuer.
 var ErrAuthorizationServerChanged = errors.New("authorization server changed")
 
+// errRefreshedTokenNotSaved marks a refresh that the authorization server
+// accepted but whose new token could not be saved. With refresh token
+// rotation the stored refresh token is spent by then, so the stored access
+// token must not be used in place of the new one.
+var errRefreshedTokenNotSaved = errors.New("failed to save token")
+
 // OAuthConfig holds the OAuth configuration for the client
 type OAuthConfig struct {
 	// ClientID is the OAuth client ID
@@ -448,6 +454,11 @@ func (h *OAuthHandler) getValidToken(ctx context.Context) (*Token, error) {
 		// A token refreshed shortly before it expires is still valid. Use it
 		// if the refresh failed without the server refusing it, for example
 		// on a network error or a 5xx, rather than ask for an authorization.
+		// A refresh whose new token could not be saved is not a failed
+		// refresh: report the save error rather than hide it.
+		if errors.Is(refresh.err, errRefreshedTokenNotSaved) {
+			return nil, refresh.err
+		}
 		var oauthErr OAuthError
 		if !token.IsExpired() && token.AccessToken != "" && !errors.As(refresh.err, &oauthErr) {
 			if err := h.checkKnownTokenIssuer(token); err != nil {
@@ -580,7 +591,7 @@ func (h *OAuthHandler) refreshToken(ctx context.Context, refreshToken, issuer st
 
 	// Save the token
 	if err := h.saveBoundToken(ctx, metadata, credentials, tokenResp); err != nil {
-		return nil, fmt.Errorf("failed to save token: %w", err)
+		return nil, fmt.Errorf("%w: %w", errRefreshedTokenNotSaved, err)
 	}
 
 	return tokenResp, nil

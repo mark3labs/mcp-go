@@ -3,6 +3,7 @@ package transport
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -365,4 +366,53 @@ func TestOAuthHandler_RefreshesShortlyBeforeExpiry(t *testing.T) {
 			assert.Equal(t, tt.wantRefreshes, server.refreshes.Load(), "refresh requests")
 		})
 	}
+}
+
+// failingSaveStore is a token store whose SaveToken fails once failing is set.
+type failingSaveStore struct {
+	TokenStore
+	failing atomic.Bool
+}
+
+var errStoreUnavailable = errors.New("token store unavailable")
+
+func (s *failingSaveStore) SaveToken(ctx context.Context, token *Token) error {
+	if s.failing.Load() {
+		return errStoreUnavailable
+	}
+	return s.TokenStore.SaveToken(ctx, token)
+}
+
+// A refresh that the server accepts but whose new token cannot be saved
+// reports the save error. The server has rotated the refresh token by then,
+// so handing back the stored access token as if the refresh had merely been
+// unavailable would hide the failure until the next refresh is rejected.
+func TestOAuthHandler_RefreshedTokenNotSaved(t *testing.T) {
+	server := newRefreshServer(t, singleUseTokens(0))
+	store := &failingSaveStore{TokenStore: NewMemoryTokenStore()}
+	require.NoError(t, store.SaveToken(t.Context(), &Token{
+		Issuer:       server.URL,
+		AccessToken:  "old-access",
+		TokenType:    "Bearer",
+		RefreshToken: "single-use",
+		ExpiresAt:    time.Now().Add(5 * time.Second),
+	}))
+	store.failing.Store(true)
+	handler := NewOAuthHandler(OAuthConfig{
+		ClientID:              "client",
+		TokenStore:            store,
+		AuthServerMetadataURL: server.URL + "/.well-known/oauth-authorization-server",
+	})
+
+	// The refresh succeeds and spends "single-use", but the new token is lost.
+	_, err := handler.GetAuthorizationHeader(t.Context())
+	require.ErrorIs(t, err, errStoreUnavailable)
+	assert.NotErrorIs(t, err, ErrOAuthAuthorizationRequired)
+	assert.Equal(t, int32(1), server.refreshes.Load(), "refresh requests")
+
+	// The store still holds the spent refresh token, which the server
+	// rejects, so the next call asks for an authorization.
+	_, err = handler.GetAuthorizationHeader(t.Context())
+	require.ErrorIs(t, err, ErrOAuthAuthorizationRequired)
+	assert.Equal(t, int32(2), server.refreshes.Load(), "refresh requests")
 }
