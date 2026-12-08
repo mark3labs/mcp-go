@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"testing"
@@ -48,22 +49,33 @@ func TestStreamableHTTP_RejectsNullIDOnNonResponse(t *testing.T) {
 	assert.False(t, called, "a request with a null id must not reach its handler")
 }
 
+// The null-id check must leave responses alone: a response with a null id is
+// handled exactly like the same response with a numeric id.
 func TestStreamableHTTP_NullIDResponsesAreNotRejected(t *testing.T) {
 	server := NewTestStreamableHTTPServer(NewMCPServer("test", "1.0.0"))
 	defer server.Close()
 
-	for name, body := range map[string]string{
-		"error":        `{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}`,
-		"empty result": `{"jsonrpc":"2.0","id":null,"result":{}}`,
-	} {
-		t.Run(name, func(t *testing.T) {
-			resp, err := postJSON(server.URL, json.RawMessage(body))
-			require.NoError(t, err)
-			defer func() { _ = resp.Body.Close() }()
-
-			got, err := io.ReadAll(resp.Body)
-			require.NoError(t, err)
-			assert.NotContains(t, string(got), "Invalid request id")
-		})
+	post := func(t *testing.T, body string) (int, string) {
+		t.Helper()
+		resp, err := postJSON(server.URL, json.RawMessage(body))
+		require.NoError(t, err)
+		defer func() { _ = resp.Body.Close() }()
+		got, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		return resp.StatusCode, string(got)
 	}
+
+	t.Run("empty result is accepted", func(t *testing.T) {
+		status, body := post(t, `{"jsonrpc":"2.0","id":null,"result":{}}`)
+		assert.Equal(t, http.StatusAccepted, status)
+		assert.Empty(t, body)
+	})
+
+	t.Run("error takes the same path as with a numeric id", func(t *testing.T) {
+		const response = `{"jsonrpc":"2.0","id":%s,"error":{"code":-32603,"message":"failed"}}`
+		status, body := post(t, fmt.Sprintf(response, "null"))
+		wantStatus, wantBody := post(t, fmt.Sprintf(response, "1"))
+		assert.Equal(t, wantStatus, status)
+		assert.Equal(t, wantBody, body)
+	})
 }
