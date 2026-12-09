@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -19,6 +20,25 @@ var (
 		"inputResponses", "notifications", "progress", "total", "message",
 	}
 )
+
+// isNullIDNonResponse reports whether a message has an explicit "id": null
+// and is not a response. MCP requests must not use null as their id, so such
+// a message is an invalid request, not a notification. Only a message without
+// a method member that carries result or error is a response; method is
+// checked as a member because an empty one decodes the same as an absent one.
+// rawID is the message's id member as sent, so the common case returns before
+// the message is decoded again.
+func isNullIDNonResponse(message, rawID json.RawMessage) bool {
+	if !bytes.Equal(bytes.TrimSpace(rawID), []byte("null")) {
+		return false
+	}
+	var members map[string]json.RawMessage
+	_ = json.Unmarshal(message, &members)
+	_, hasMethod := members["method"]
+	_, hasResult := members["result"]
+	_, hasError := members["error"]
+	return hasMethod || (!hasResult && !hasError)
+}
 
 // validateProtocolMemberNames rejects envelope and params member names that
 // differ from the defined ones only by case or Unicode folding, and repeated
