@@ -1867,11 +1867,16 @@ func (s *MCPServer) handleReadResource(
 	var matchedHandler ResourceTemplateHandlerFunc
 	var matched bool
 
-	// First check session templates if available
+	// First check session templates if available. A session stores its
+	// templates in a map, which keeps no registration order, so candidates
+	// are tried in order of their URI template string. That keeps the winner
+	// stable across requests instead of following Go's randomized map
+	// iteration order.
 	if session != nil {
 		if sessionWithTemplates, ok := session.(SessionWithResourceTemplates); ok {
 			sessionTemplates := sessionWithTemplates.GetSessionResourceTemplates()
-			for _, serverTemplate := range sessionTemplates {
+			for _, key := range slices.Sorted(maps.Keys(sessionTemplates)) {
+				serverTemplate := sessionTemplates[key]
 				if !hasURITemplate(serverTemplate.Template.URITemplate) {
 					continue
 				}
