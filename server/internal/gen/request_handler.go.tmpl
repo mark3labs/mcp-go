@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 
@@ -30,6 +29,34 @@ func (s *MCPServer) handleMessage(
 	// Add server to context
 	ctx = context.WithValue(ctx, serverKey{}, s)
 	var err *requestError
+
+	// Syntax validation pass: check member names before typed unmarshalling.
+	// This ensures invalid JSON-RPC envelope members return INVALID_REQUEST,
+	// not PARSE_ERROR. But first, verify the JSON is well-formed.
+	if !json.Valid(message) {
+		return createErrorResponse(
+			nil,
+			mcp.PARSE_ERROR,
+			"Failed to parse message",
+		)
+	}
+
+	protocolMethods := protocolDefinedMethods()
+	if err := validateProtocolMemberNames(message, protocolMethods); err != nil {
+		// Extract ID for error response if possible, without full unmarshalling
+		var baseID any
+		var idStruct struct {
+			ID any `json:"id,omitempty"`
+		}
+		if json.Unmarshal(message, &idStruct) == nil {
+			baseID = idStruct.ID
+		}
+		return createErrorResponse(
+			baseID,
+			mcp.INVALID_REQUEST,
+			err.Error(),
+		)
+	}
 
 	type envelope struct {
 		JSONRPC string          `json:"jsonrpc"`
