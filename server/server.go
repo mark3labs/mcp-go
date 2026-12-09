@@ -299,6 +299,8 @@ type MCPServer struct {
 	propagator                   tracing.Propagator
 	metaPropagator               tracing.MetaPropagator
 	requestLogger                *slog.Logger
+	// rateLimit, when set by WithRateLimit, admits tools/call requests.
+	rateLimit *rateLimitStore
 }
 
 // WithCacheHints sets the default SEP-2549 caching hints advertised on
@@ -832,6 +834,21 @@ func NewMCPServer(
 	}
 
 	return s
+}
+
+// Close releases background resources owned by the server. It currently stops
+// the rate-limit reaper installed by [WithRateLimit], so a server that is no
+// longer used does not keep a goroutine alive waiting for buckets to refill.
+//
+// Close is idempotent and does not wait for in-flight calls. It evicts no
+// bucket: refill-aware eviction is left as it is, so closing cannot restore
+// spent quota early. Calls that still arrive are still limited, but their
+// keys are no longer reaped, so a server should not be used after Close.
+func (s *MCPServer) Close() error {
+	if s.rateLimit != nil {
+		s.rateLimit.close()
+	}
+	return nil
 }
 
 // GenerateInProcessSessionID generates a unique session ID for inprocess clients
@@ -1867,11 +1884,16 @@ func (s *MCPServer) handleReadResource(
 	var matchedHandler ResourceTemplateHandlerFunc
 	var matched bool
 
-	// First check session templates if available
+	// First check session templates if available. A session stores its
+	// templates in a map, which keeps no registration order, so candidates
+	// are tried in order of their URI template string. That keeps the winner
+	// stable across requests instead of following Go's randomized map
+	// iteration order.
 	if session != nil {
 		if sessionWithTemplates, ok := session.(SessionWithResourceTemplates); ok {
 			sessionTemplates := sessionWithTemplates.GetSessionResourceTemplates()
-			for _, serverTemplate := range sessionTemplates {
+			for _, key := range slices.Sorted(maps.Keys(sessionTemplates)) {
+				serverTemplate := sessionTemplates[key]
 				if !hasURITemplate(serverTemplate.Template.URITemplate) {
 					continue
 				}
@@ -2283,6 +2305,17 @@ func (s *MCPServer) handleToolCall(
 		tracing.String(attrGenAIToolName, request.Params.Name),
 		tracing.String(attrToolName, request.Params.Name),
 	)
+
+	// Admit before lookup and before task-augmented execution so a denial is
+	// a JSON-RPC error on tools/call and does not create a task. Tool handler
+	// middleware runs too late for that on the task path.
+	release, err := s.admitToolCall(ctx, request)
+	if err != nil {
+		return nil, handlerError(ctx, id, err)
+	}
+	if release != nil {
+		defer release()
+	}
 
 	// First check session-specific tools
 	var tool ServerTool

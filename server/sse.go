@@ -786,8 +786,16 @@ func (s *SSEServer) handleMessage(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusAccepted)
 
 	// Create a new context for handling the message that will be canceled when the message handling is done
+	// or when the session ends: then the client can neither receive the result nor cancel the request.
 	messageCtx := context.WithValue(detachedCtx, requestHeader, r.Header)
 	messageCtx, cancel := context.WithCancel(messageCtx)
+	go func() {
+		select {
+		case <-session.done:
+			cancel()
+		case <-messageCtx.Done():
+		}
+	}()
 
 	go func(ctx context.Context) {
 		defer cancel()

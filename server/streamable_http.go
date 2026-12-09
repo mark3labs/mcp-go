@@ -787,6 +787,13 @@ func (s *StreamableHTTPServer) handlePost(w HTTPResponseWriter, r *HTTPRequest) 
 		return
 	}
 
+	// A null id on anything but a response is an invalid request. Check it
+	// before the shortcuts below, which would accept the message with 202.
+	if isNullIDNonResponse(rawData, jsonMessage.ID) {
+		s.writeJSONRPCError(w, nil, mcp.INVALID_REQUEST, "Invalid request id")
+		return
+	}
+
 	// detect empty ping response, skip session ID validation
 	isEmptyResponse := jsonMessage.Method == "" && jsonMessage.ID != nil &&
 		(isJSONEmpty(jsonMessage.Result) && isJSONEmpty(jsonMessage.Error))
