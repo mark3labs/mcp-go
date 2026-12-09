@@ -223,7 +223,7 @@ func TestHandleMessageRejectsMalformedJSON(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			response := server.HandleMessage(context.Background(), json.RawMessage(tt.message))
+			response := server.HandleMessage(t.Context(), json.RawMessage(tt.message))
 
 			errorResponse, ok := response.(mcp.JSONRPCError)
 			require.True(t, ok, "expected JSONRPCError, got %T", response)
@@ -265,7 +265,7 @@ func TestHandleEscapedMethodNameValidation(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			response := server.HandleMessage(context.Background(), json.RawMessage(tt.message))
+			response := server.HandleMessage(t.Context(), json.RawMessage(tt.message))
 
 			if tt.shouldReject {
 				errorResponse, ok := response.(mcp.JSONRPCError)
@@ -324,7 +324,7 @@ func TestHandleParamsMemberOrderBypass(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			response := server.HandleMessage(context.Background(), json.RawMessage(tt.message))
+			response := server.HandleMessage(t.Context(), json.RawMessage(tt.message))
 
 			if tt.shouldReject {
 				errorResponse, ok := response.(mcp.JSONRPCError)
