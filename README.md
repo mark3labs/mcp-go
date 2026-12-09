@@ -659,6 +659,7 @@ Key examples include:
 - [`examples/structured_input_and_output/`](examples/structured_input_and_output/) - Shows how to use struct-based input/output schemas with type-safe tool handlers
 - [`examples/typed_tools/`](examples/typed_tools/) - Demonstrates type-safe tool handlers with strongly-typed arguments
 - [`examples/custom_context/`](examples/custom_context/) - Shows how to use custom contexts in tool handlers
+- [`examples/floo_client/`](examples/floo_client/) - Connects the client to the Floo remote MCP server over Streamable HTTP with bearer-token auth, lists its tools, and calls one
 - Additional examples covering resources, prompts, and more in the examples directory
 
 ## Extras
