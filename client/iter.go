@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"fmt"
 	"iter"
 
 	"github.com/mark3labs/mcp-go/mcp"
@@ -175,6 +176,48 @@ func (c *Client) IterPrompts(
 				yield(mcp.Prompt{}, err)
 				return
 			}
+			request.Params.Cursor = result.NextCursor
+		}
+	}
+}
+
+// IterTasks returns an iterator that lazily fetches pages of tasks from
+// the server. Each iteration starts from the cursor in the original request.
+// Pages are fetched on demand as the iterator is consumed; breaking out of the
+// loop stops further requests.
+//
+// If an error occurs while fetching a page, the iterator yields a single
+// (zero-value, error) pair and then stops.
+func (c *Client) IterTasks(
+	ctx context.Context,
+	request mcp.ListTasksRequest,
+) iter.Seq2[mcp.Task, error] {
+	return func(yield func(mcp.Task, error) bool) {
+		request := request
+		seen := map[mcp.Cursor]struct{}{request.Params.Cursor: {}}
+		for {
+			if err := ctx.Err(); err != nil {
+				yield(mcp.Task{}, err)
+				return
+			}
+			result, err := c.ListTasksByPage(ctx, request)
+			if err != nil {
+				yield(mcp.Task{}, err)
+				return
+			}
+			for _, task := range result.Tasks {
+				if !yield(task, nil) {
+					return
+				}
+			}
+			if result.NextCursor == "" {
+				return
+			}
+			if _, duplicate := seen[result.NextCursor]; duplicate {
+				yield(mcp.Task{}, fmt.Errorf("%w: %q", ErrRepeatedTaskListCursor, result.NextCursor))
+				return
+			}
+			seen[result.NextCursor] = struct{}{}
 			request.Params.Cursor = result.NextCursor
 		}
 	}

@@ -169,6 +169,31 @@ func (e *UnparsableMessageError) GetMethod() mcp.MCPMethod {
 	return e.method
 }
 
+// paramsErrorCode returns the JSON-RPC error code for a request whose
+// params failed to decode into the method's parameter type. A params value
+// that is not an object or array at all (a string, a number, a boolean) is
+// not a valid Request object, so it keeps INVALID_REQUEST. Any other decode
+// failure — an object or array whose contents do not fit the parameter
+// type — is INVALID_PARAMS: by the time the typed request is unmarshalled,
+// jsonrpc, id and method have already been parsed, so only the params can
+// be at fault.
+func paramsErrorCode(message json.RawMessage) int {
+	var envelope struct {
+		Params json.RawMessage `json:"params"`
+	}
+	if err := json.Unmarshal(message, &envelope); err != nil {
+		return mcp.INVALID_REQUEST
+	}
+	params := strings.TrimSpace(string(envelope.Params))
+	if len(params) == 0 {
+		return mcp.INVALID_REQUEST
+	}
+	if params[0] == '{' || params[0] == '[' {
+		return mcp.INVALID_PARAMS
+	}
+	return mcp.INVALID_REQUEST
+}
+
 // RequestError is an error that can be converted to a JSON-RPC error.
 // Implements Unwrap() to allow inspecting the error chain.
 type requestError struct {
@@ -2962,6 +2987,8 @@ func (s *MCPServer) handleCancelTask(
 	return &result, nil
 }
 
+const maxCompletionValues = 100
+
 func (s *MCPServer) handleComplete(
 	ctx context.Context,
 	id any,
@@ -3012,6 +3039,11 @@ func (s *MCPServer) handleComplete(
 	// rather than null.
 	if result.Completion.Values == nil {
 		result.Completion.Values = []string{}
+	}
+	if n := len(result.Completion.Values); n > maxCompletionValues {
+		result.Completion.Values = result.Completion.Values[:maxCompletionValues]
+		result.Completion.Total = max(result.Completion.Total, n)
+		result.Completion.HasMore = true
 	}
 	return result, nil
 }
