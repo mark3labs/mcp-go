@@ -50,6 +50,7 @@ type SSE struct {
 
 	started          atomic.Bool
 	closed           atomic.Bool
+	streamEnded      atomic.Bool
 	cancelSSEStream  context.CancelFunc
 	protocolVersion  atomic.Value // string
 	onConnectionLost func(error)
@@ -374,6 +375,7 @@ func (c *SSE) start(ctx context.Context) error {
 		return ErrTransportClosed
 	}
 	c.started.Store(true)
+	c.streamEnded.Store(false)
 	startSucceeded = true
 	c.lifecycleMu.Unlock()
 	return nil
@@ -405,6 +407,8 @@ func (c *SSE) readSSE(reader io.ReadCloser, endpointChan chan struct{}, endpoint
 				c.handleSSEEvent(event, data, endpointChan, endpointOnce)
 			}
 		}
+		c.streamEnded.Store(true)
+		c.failPendingResponses()
 		c.connectionLostMu.RLock()
 		handler := c.onConnectionLost
 		c.connectionLostMu.RUnlock()
@@ -743,8 +747,20 @@ func (c *SSE) SendRequest(
 		if ok {
 			return response, nil
 		}
+		if !c.closed.Load() && c.streamEnded.Load() {
+			return nil, fmt.Errorf("SSE stream closed before a response was received")
+		}
 		return nil, fmt.Errorf("connection has been closed")
 	}
+}
+
+func (c *SSE) failPendingResponses() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, ch := range c.responses {
+		close(ch)
+	}
+	c.responses = make(map[string]chan *JSONRPCResponse)
 }
 
 // Close shuts down the SSE client connection and cleans up any pending responses.
@@ -768,12 +784,7 @@ func (c *SSE) Close() error {
 	}
 
 	// Clean up any pending responses
-	c.mu.Lock()
-	for _, ch := range c.responses {
-		close(ch)
-	}
-	c.responses = make(map[string]chan *JSONRPCResponse)
-	c.mu.Unlock()
+	c.failPendingResponses()
 
 	return nil
 }
