@@ -56,9 +56,8 @@ func TestSSESendRequestFailsWhenStreamEnds(t *testing.T) {
 	defer cancel()
 	start := time.Now()
 	_, err = tr.SendRequest(ctx, JSONRPCRequest{JSONRPC: mcp.JSONRPC_VERSION, ID: mcp.NewRequestId(int64(1)), Method: "ping"})
-	require.Error(t, err)
+	require.ErrorIs(t, err, ErrSSEStreamClosed)
 	assert.NotErrorIs(t, err, context.DeadlineExceeded)
-	assert.Contains(t, err.Error(), "stream")
 	assert.Less(t, time.Since(start), 3*time.Second)
 }
 
@@ -114,6 +113,27 @@ func TestSSEResponseAfterStreamEndIsDropped(t *testing.T) {
 	assert.False(t, ok)
 }
 
+func TestSSEStaleStreamEndKeepsNewerPending(t *testing.T) {
+	c := newBareSSE()
+	stale := c.streamGen.Add(1)
+	current := c.streamGen.Add(1)
+	ch := make(chan *JSONRPCResponse, 1)
+	c.responses["1"] = ch
+
+	c.endStream(stale)
+	select {
+	case _, ok := <-ch:
+		t.Fatalf("pending request failed by a stale stream end (ok=%v)", ok)
+	default:
+	}
+	assert.False(t, c.streamEnded.Load())
+
+	c.endStream(current)
+	_, ok := <-ch
+	assert.False(t, ok)
+	assert.True(t, c.streamEnded.Load())
+}
+
 func TestSSEFailPendingIdempotent(t *testing.T) {
 	c := newBareSSE()
 	c.responses["1"] = make(chan *JSONRPCResponse, 1)
@@ -125,7 +145,7 @@ func TestSSEFailPendingIdempotent(t *testing.T) {
 }
 
 func TestSSEFailPendingRaceWithDispatch(t *testing.T) {
-	for i := 0; i < 200; i++ {
+	for range 200 {
 		c := newBareSSE()
 		ch := make(chan *JSONRPCResponse, 1)
 		c.responses["1"] = ch
@@ -154,7 +174,7 @@ func TestSSEFailPendingRaceWithDispatch(t *testing.T) {
 }
 
 func TestSSEStreamEndStress(t *testing.T) {
-	for i := 0; i < 50; i++ {
+	for i := range 50 {
 		srv := newStreamEndServer(t, i%2 == 0)
 		tr, err := NewSSE(srv.URL, WithEndpointTimeout(time.Second))
 		require.NoError(t, err)

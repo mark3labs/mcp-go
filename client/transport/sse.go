@@ -19,6 +19,8 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 )
 
+var ErrSSEStreamClosed = errors.New("SSE stream closed before a response was received")
+
 // SSE implements the transport layer of the MCP protocol using Server-Sent Events (SSE).
 // It maintains a persistent HTTP connection to receive server-pushed events
 // while sending requests over regular HTTP POST calls. The client handles
@@ -51,6 +53,7 @@ type SSE struct {
 	started          atomic.Bool
 	closed           atomic.Bool
 	streamEnded      atomic.Bool
+	streamGen        atomic.Uint64
 	cancelSSEStream  context.CancelFunc
 	protocolVersion  atomic.Value // string
 	onConnectionLost func(error)
@@ -338,7 +341,8 @@ func (c *SSE) start(ctx context.Context) error {
 		return fmt.Errorf("unexpected status code: %d", resp.StatusCode)
 	}
 
-	go c.readSSE(resp.Body, endpointChan, endpointOnce)
+	gen := c.streamGen.Add(1)
+	go c.readSSEGen(resp.Body, gen, endpointChan, endpointOnce)
 
 	// Wait for the endpoint to be received
 	endpointTimeout := c.endpointTimeout
@@ -384,6 +388,10 @@ func (c *SSE) start(ctx context.Context) error {
 // readSSE continuously reads the SSE stream and processes events.
 // It runs until the connection is closed or an error occurs.
 func (c *SSE) readSSE(reader io.ReadCloser, endpointChan chan struct{}, endpointOnce *sync.Once) {
+	c.readSSEGen(reader, c.streamGen.Load(), endpointChan, endpointOnce)
+}
+
+func (c *SSE) readSSEGen(reader io.ReadCloser, gen uint64, endpointChan chan struct{}, endpointOnce *sync.Once) {
 	defer reader.Close()
 
 	br := bufio.NewReader(reader)
@@ -407,8 +415,7 @@ func (c *SSE) readSSE(reader io.ReadCloser, endpointChan chan struct{}, endpoint
 				c.handleSSEEvent(event, data, endpointChan, endpointOnce)
 			}
 		}
-		c.streamEnded.Store(true)
-		c.failPendingResponses()
+		c.endStream(gen)
 		c.connectionLostMu.RLock()
 		handler := c.onConnectionLost
 		c.connectionLostMu.RUnlock()
@@ -748,15 +755,29 @@ func (c *SSE) SendRequest(
 			return response, nil
 		}
 		if !c.closed.Load() && c.streamEnded.Load() {
-			return nil, fmt.Errorf("SSE stream closed before a response was received")
+			return nil, ErrSSEStreamClosed
 		}
 		return nil, fmt.Errorf("connection has been closed")
 	}
 }
 
+func (c *SSE) endStream(gen uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.streamGen.Load() != gen {
+		return
+	}
+	c.streamEnded.Store(true)
+	c.closePendingLocked()
+}
+
 func (c *SSE) failPendingResponses() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.closePendingLocked()
+}
+
+func (c *SSE) closePendingLocked() {
 	for _, ch := range c.responses {
 		close(ch)
 	}
