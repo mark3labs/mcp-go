@@ -3,6 +3,7 @@ package otel_test
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -18,6 +19,22 @@ import (
 )
 
 const attrOutcome = "outcome"
+
+type testSession struct {
+	id string
+	ch chan mcp.JSONRPCNotification
+}
+
+func (s *testSession) Initialize()       {}
+func (s *testSession) Initialized() bool { return true }
+func (s *testSession) SessionID() string { return s.id }
+func (s *testSession) NotificationChannel() chan<- mcp.JSONRPCNotification {
+	return s.ch
+}
+
+func newTestSession(id string) *testSession {
+	return &testSession{id: id, ch: make(chan mcp.JSONRPCNotification, 4)}
+}
 
 func newManualMeter(t *testing.T) (*sdkmetric.ManualReader, metric.Meter) {
 	t.Helper()
@@ -191,6 +208,68 @@ func TestServerMetrics_RejectedRequestRecordsErrorOutcome(t *testing.T) {
 		}
 	}
 	assert.True(t, sawError, "missing an error outcome for resources/read")
+}
+
+func TestServerMetrics_NativeTaskToolCallIsRecorded(t *testing.T) {
+	reader, meter := newManualMeter(t)
+	s := server.NewMCPServer("metrics-srv", "1.0", otelmcp.WithServerMetrics(meter))
+	s.AddTaskTool(mcp.Tool{
+		Name:      "slow",
+		Execution: &mcp.ToolExecution{TaskSupport: mcp.TaskSupportRequired},
+	}, func(context.Context, mcp.CallToolRequest) (*mcp.CreateTaskResult, error) {
+		return &mcp.CreateTaskResult{}, nil
+	})
+	dispatchInitialized(t, s)
+
+	body := []byte(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"slow","arguments":{},"task":{}}}`)
+	require.NotNil(t, s.HandleMessage(t.Context(), body))
+
+	rm := collectMetrics(t, reader)
+	toolCalls, ok := findInt64Sum(t, rm, "mcp.tool.calls")
+	require.True(t, ok, "missing mcp.tool.calls")
+	require.Len(t, toolCalls.DataPoints, 1)
+
+	name, ok := attrString(toolCalls.DataPoints[0].Attributes, attrGenAIToolName)
+	require.True(t, ok, "missing %s", attrGenAIToolName)
+	assert.Equal(t, "slow", name)
+}
+
+func TestServerMetrics_RequestIDReuseAcrossSessions(t *testing.T) {
+	reader, meter := newManualMeter(t)
+	s := server.NewMCPServer("metrics-srv", "1.0", otelmcp.WithServerMetrics(meter))
+	s.AddTool(mcp.Tool{Name: "echo"}, func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return mcp.NewToolResultText("ok"), nil
+	})
+	dispatchInitialized(t, s)
+
+	body := []byte(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"echo","arguments":{}}}`)
+	ctxA := s.WithContext(t.Context(), newTestSession("session-a"))
+	ctxB := s.WithContext(t.Context(), newTestSession("session-b"))
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		s.HandleMessage(ctxA, body)
+	}()
+	go func() {
+		defer wg.Done()
+		s.HandleMessage(ctxB, body)
+	}()
+	wg.Wait()
+
+	rm := collectMetrics(t, reader)
+	hist, ok := findFloat64Histogram(t, rm, "mcp.request.duration")
+	require.True(t, ok, "missing mcp.request.duration")
+
+	var toolDurations uint64
+	for _, dp := range hist.DataPoints {
+		method, _ := attrString(dp.Attributes, attrMethodName)
+		if method == string(mcp.MethodToolsCall) {
+			toolDurations += dp.Count
+		}
+	}
+	assert.EqualValues(t, 2, toolDurations, "both sessions should record a duration for their own request")
 }
 
 func TestWithServerMetrics_NilMeterIsNoop(t *testing.T) {

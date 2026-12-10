@@ -30,13 +30,21 @@ const (
 
 	outcomeOK    = "ok"
 	outcomeError = "error"
+
+	// inflightRequest and inflightTool namespace the start-time map so a
+	// tools/call request, which fires both the generic and the per-method
+	// hooks, does not overwrite its own entry.
+	inflightRequest = "request"
+	inflightTool    = "tool"
 )
 
 // serverMetrics records request- and tool-level metrics for an MCPServer.
 //
 // Request metrics come from the OnBeforeAny / OnSuccess / OnError hooks, which
-// cover every dispatched method. Tool metrics come from a tool handler
-// middleware, which is the only place the tool name is available.
+// cover every dispatched method. Tool metrics come from the OnBeforeCallTool /
+// OnAfterCallTool hooks plus the OnError path, which together cover every
+// tools/call request, including the native task path that calls a task tool
+// handler directly and therefore bypasses a tool handler middleware.
 type serverMetrics struct {
 	requestCalls    metric.Int64Counter
 	requestDuration metric.Float64Histogram
@@ -50,14 +58,18 @@ type serverMetrics struct {
 // WithServerMetrics installs OpenTelemetry metrics on the server.
 //
 // It records mcp.request.calls and mcp.request.duration for every dispatched
-// method through the server hooks, and mcp.tool.calls / mcp.tool.duration for
-// every tools/call invocation through a tool handler middleware. A nil meter
-// makes the option a no-op.
+// method, and mcp.tool.calls / mcp.tool.duration for every tools/call request.
+// A nil meter makes the option a no-op.
+//
+// Tool metrics describe the tools/call request, not the lifetime of a task
+// created by a task-augmented call: such a request is recorded as ok when the
+// task is created, and the task's later outcome is observable through
+// notifications/tasks/status.
 //
 // WithServerMetrics appends to the hooks already configured on the server. A
 // WithHooks option applied after it replaces the hook set and stops the
-// request-level instruments from recording, so register WithServerMetrics
-// after any WithHooks option.
+// instruments from recording, so register WithServerMetrics after any
+// WithHooks option.
 func WithServerMetrics(meter metric.Meter) server.ServerOption {
 	return func(s *server.MCPServer) {
 		if meter == nil {
@@ -75,7 +87,8 @@ func WithServerMetrics(meter metric.Meter) server.ServerOption {
 		hooks.AddBeforeAny(m.onBeforeAny)
 		hooks.AddOnSuccess(m.onSuccess)
 		hooks.AddOnError(m.onError)
-		server.WithToolHandlerMiddleware(m.toolMiddleware)(s)
+		hooks.AddBeforeCallTool(m.onBeforeCallTool)
+		hooks.AddAfterCallTool(m.onAfterCallTool)
 	}
 }
 
@@ -98,7 +111,7 @@ func newServerMetrics(meter metric.Meter) (*serverMetrics, error) {
 	}
 	toolCalls, err := meter.Int64Counter(
 		metricToolCalls,
-		metric.WithDescription("Number of tools/call invocations, by tool and outcome."),
+		metric.WithDescription("Number of tools/call requests, by tool and outcome."),
 		metric.WithUnit("{call}"),
 	)
 	if err != nil {
@@ -106,7 +119,7 @@ func newServerMetrics(meter metric.Meter) (*serverMetrics, error) {
 	}
 	toolDuration, err := meter.Float64Histogram(
 		metricToolDuration,
-		metric.WithDescription("Duration of tools/call invocations, by tool and outcome."),
+		metric.WithDescription("Duration of tools/call request handling, by tool and outcome."),
 		metric.WithUnit("s"),
 	)
 	if err != nil {
@@ -121,58 +134,84 @@ func newServerMetrics(meter metric.Meter) (*serverMetrics, error) {
 	}, nil
 }
 
-func (m *serverMetrics) onBeforeAny(_ context.Context, id any, _ mcp.MCPMethod, _ any) {
-	m.mu.Lock()
-	m.inflight[requestKey(id)] = time.Now()
-	m.mu.Unlock()
+func (m *serverMetrics) onBeforeAny(ctx context.Context, id any, _ mcp.MCPMethod, _ any) {
+	m.start(ctx, inflightRequest, id)
 }
 
 func (m *serverMetrics) onSuccess(ctx context.Context, id any, method mcp.MCPMethod, _ any, _ any) {
-	m.record(ctx, id, method, outcomeOK)
+	m.recordRequest(ctx, id, method, outcomeOK)
 }
 
-func (m *serverMetrics) onError(ctx context.Context, id any, method mcp.MCPMethod, _ any, _ error) {
-	m.record(ctx, id, method, outcomeError)
+func (m *serverMetrics) onError(ctx context.Context, id any, method mcp.MCPMethod, message any, _ error) {
+	m.recordRequest(ctx, id, method, outcomeError)
+	if method == mcp.MethodToolsCall {
+		if request, ok := message.(*mcp.CallToolRequest); ok {
+			m.recordTool(ctx, id, request, outcomeError)
+		}
+	}
 }
 
-// record emits the request counter and, when a matching OnBeforeAny was seen,
-// the request duration. OnError can fire without a prior OnBeforeAny for
+func (m *serverMetrics) onBeforeCallTool(ctx context.Context, id any, _ *mcp.CallToolRequest) {
+	m.start(ctx, inflightTool, id)
+}
+
+func (m *serverMetrics) onAfterCallTool(ctx context.Context, id any, request *mcp.CallToolRequest, result any) {
+	outcome := outcomeOK
+	if toolResult, ok := result.(*mcp.CallToolResult); ok && toolResult != nil && toolResult.IsError {
+		outcome = outcomeError
+	}
+	m.recordTool(ctx, id, request, outcome)
+}
+
+// recordRequest emits the request counter and, when a matching OnBeforeAny was
+// seen, the request duration. OnError can fire without a prior OnBeforeAny for
 // requests rejected before dispatch, in which case only the counter is
 // recorded.
-func (m *serverMetrics) record(ctx context.Context, id any, method mcp.MCPMethod, outcome string) {
+func (m *serverMetrics) recordRequest(ctx context.Context, id any, method mcp.MCPMethod, outcome string) {
 	attrs := append([]attribute.KeyValue{
 		attribute.String(attrMethod, string(method)),
 		attribute.String(attrOutcome, outcome),
 	}, sessionAttrs(ctx)...)
 	m.requestCalls.Add(ctx, 1, metric.WithAttributes(attrs...))
 
-	key := requestKey(id)
+	if elapsed, ok := m.stop(ctx, inflightRequest, id); ok {
+		m.requestDuration.Record(ctx, elapsed, metric.WithAttributes(attrs...))
+	}
+}
+
+// recordTool emits the tool counter and duration. The tool name comes from the
+// parsed request, so calls rejected before parsing never reach this path.
+func (m *serverMetrics) recordTool(ctx context.Context, id any, request *mcp.CallToolRequest, outcome string) {
+	if request == nil || request.Params.Name == "" {
+		return
+	}
+	attrs := append([]attribute.KeyValue{
+		attribute.String(attrToolName, request.Params.Name),
+		attribute.String(attrOutcome, outcome),
+	}, sessionAttrs(ctx)...)
+	m.toolCalls.Add(ctx, 1, metric.WithAttributes(attrs...))
+
+	if elapsed, ok := m.stop(ctx, inflightTool, id); ok {
+		m.toolDuration.Record(ctx, elapsed, metric.WithAttributes(attrs...))
+	}
+}
+
+func (m *serverMetrics) start(ctx context.Context, kind string, id any) {
+	m.mu.Lock()
+	m.inflight[requestKey(ctx, kind, id)] = time.Now()
+	m.mu.Unlock()
+}
+
+func (m *serverMetrics) stop(ctx context.Context, kind string, id any) (float64, bool) {
+	key := requestKey(ctx, kind, id)
 	m.mu.Lock()
 	start, ok := m.inflight[key]
 	delete(m.inflight, key)
 	m.mu.Unlock()
-	if ok {
-		m.requestDuration.Record(ctx, time.Since(start).Seconds(), metric.WithAttributes(attrs...))
+	if !ok {
+		return 0, false
 	}
-}
-
-func (m *serverMetrics) toolMiddleware(next server.ToolHandlerFunc) server.ToolHandlerFunc {
-	return func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-		start := time.Now()
-		result, err := next(ctx, request)
-
-		outcome := outcomeOK
-		if err != nil || (result != nil && result.IsError) {
-			outcome = outcomeError
-		}
-		attrs := append([]attribute.KeyValue{
-			attribute.String(attrToolName, request.Params.Name),
-			attribute.String(attrOutcome, outcome),
-		}, sessionAttrs(ctx)...)
-		m.toolCalls.Add(ctx, 1, metric.WithAttributes(attrs...))
-		m.toolDuration.Record(ctx, time.Since(start).Seconds(), metric.WithAttributes(attrs...))
-		return result, err
-	}
+	return time.Since(start).Seconds(), true
 }
 
 // sessionAttrs returns the session-scoped attributes available on ctx. Both are
@@ -195,8 +234,14 @@ func sessionAttrs(ctx context.Context) []attribute.KeyValue {
 	return attrs
 }
 
-// requestKey normalizes a JSON-RPC id so the same request can be matched
-// between OnBeforeAny and OnSuccess/OnError.
-func requestKey(id any) string {
-	return fmt.Sprint(id)
+// requestKey builds a key that is unique per session and per request, and that
+// keeps the JSON-RPC id type: the number 7 and the string "7" are different
+// requests and must not share an entry. The kind prefix separates the generic
+// request entry from the tool entry of the same tools/call request.
+func requestKey(ctx context.Context, kind string, id any) string {
+	var sessionID string
+	if session := server.ClientSessionFromContext(ctx); session != nil {
+		sessionID = session.SessionID()
+	}
+	return kind + "\x00" + sessionID + "\x00" + mcp.NewRequestId(id).String()
 }

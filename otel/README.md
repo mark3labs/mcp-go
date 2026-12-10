@@ -47,7 +47,11 @@ also contain these names.
 the option a no-op.
 
 ```go
-mp := metric.NewMeterProvider(metric.WithReader(exporter))
+import sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+
+mp := sdkmetric.NewMeterProvider(
+    sdkmetric.WithReader(sdkmetric.NewPeriodicReader(exporter)),
+)
 srv := server.NewMCPServer("svc", "1.0",
     otelmcp.WithServerTracing(tp.Tracer("mcp")),
     otelmcp.WithServerMetrics(mp.Meter("mcp")),
@@ -68,9 +72,12 @@ or a result with `IsError` set is recorded with `outcome=error`.
 
 Request metrics come from the server hooks, so they cover every dispatched
 method, including requests rejected before a handler runs. Tool metrics come
-from a tool handler middleware, which is the only place the tool name is
-available. Register `WithServerMetrics` after any `WithHooks` option: a later
-`WithHooks` replaces the hook set and stops the request-level instruments from
+from the `OnBeforeCallTool` / `OnAfterCallTool` hooks plus the error path, so
+they cover every `tools/call` request, including native task tools that call
+their handler directly. A task-augmented call is recorded as `ok` when the task
+is created; the task's later outcome is observable through
+`notifications/tasks/status`. Register `WithServerMetrics` after any `WithHooks`
+option: a later `WithHooks` replaces the hook set and stops the instruments from
 recording.
 
 See [example/](example/) for a runnable round-trip with stderr span output.
