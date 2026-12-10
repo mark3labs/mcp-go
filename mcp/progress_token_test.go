@@ -8,8 +8,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Integers above 2^53 must survive decoding unchanged; encoding/json would
-// round 9007199254740993 to 9007199254740992 when decoding into any.
+// TestMetaUnmarshalPreservesLargeIntegerProgressToken checks that integers
+// above 2^53 survive decoding unchanged; encoding/json would round
+// 9007199254740993 to 9007199254740992 when decoding into any.
 func TestMetaUnmarshalPreservesLargeIntegerProgressToken(t *testing.T) {
 	const wire = `{"progressToken":9007199254740993}`
 
@@ -19,9 +20,12 @@ func TestMetaUnmarshalPreservesLargeIntegerProgressToken(t *testing.T) {
 
 	encoded, err := json.Marshal(&meta)
 	require.NoError(t, err)
-	assert.JSONEq(t, wire, string(encoded))
+	assert.Equal(t, wire, string(encoded))
 }
 
+// TestCallToolRequestPreservesLargeIntegerProgressToken checks the request
+// path: a tool call whose _meta carries a large integer token must keep it
+// exactly through decode and re-encode.
 func TestCallToolRequestPreservesLargeIntegerProgressToken(t *testing.T) {
 	const wire = `{"method":"tools/call","params":{"name":"work","_meta":{"progressToken":9007199254740993}}}`
 
@@ -35,6 +39,8 @@ func TestCallToolRequestPreservesLargeIntegerProgressToken(t *testing.T) {
 	assert.Equal(t, "9007199254740993", string(encoded))
 }
 
+// TestProgressNotificationParamsPreserveProgressToken checks the typed
+// progress notification decoder for integer, string and small integer tokens.
 func TestProgressNotificationParamsPreserveProgressToken(t *testing.T) {
 	tests := []struct {
 		name  string
@@ -72,8 +78,10 @@ func TestProgressNotificationParamsPreserveProgressToken(t *testing.T) {
 	}
 }
 
-// An integer literal too large for int64 keeps its exact digits instead of
-// being rounded through float64.
+// TestProgressTokenBeyondInt64KeepsExactDigits checks that an integer literal
+// too large for int64 keeps its exact digits instead of being rounded through
+// float64. The encoded text is compared as a string, because assert.JSONEq
+// decodes both sides through float64 and would accept the rounded form.
 func TestProgressTokenBeyondInt64KeepsExactDigits(t *testing.T) {
 	const wire = `{"progressToken":123456789012345678901234567890}`
 
@@ -82,9 +90,11 @@ func TestProgressTokenBeyondInt64KeepsExactDigits(t *testing.T) {
 
 	encoded, err := json.Marshal(&meta)
 	require.NoError(t, err)
-	assert.JSONEq(t, wire, string(encoded))
+	assert.Equal(t, wire, string(encoded))
 }
 
+// TestProgressTokenFractionalRoundTrips checks that a fractional token is
+// re-encoded without changing its digits.
 func TestProgressTokenFractionalRoundTrips(t *testing.T) {
 	const wire = `{"progressToken":1.5}`
 
@@ -93,9 +103,10 @@ func TestProgressTokenFractionalRoundTrips(t *testing.T) {
 
 	encoded, err := json.Marshal(&meta)
 	require.NoError(t, err)
-	assert.JSONEq(t, wire, string(encoded))
+	assert.Equal(t, wire, string(encoded))
 }
 
+// mustTokenJSON encodes a progress token for substring comparison.
 func mustTokenJSON(t *testing.T, token ProgressToken) string {
 	t.Helper()
 	encoded, err := json.Marshal(token)
