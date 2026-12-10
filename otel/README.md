@@ -66,12 +66,33 @@ srv := server.NewMCPServer("svc", "1.0",
 | `mcp.tool.duration`    | histogram | `s`      |
 
 Attributes: `mcp.method.name`, `gen_ai.tool.name` (tool instruments only),
-`mcp.session.id`, `mcp.protocol.version` (resolved from the request `_meta`
-first, then the session), and `outcome` (`ok` or `error`). A tool handler that
-returns an error or a result with `IsError` set is recorded with
-`outcome=error`. Calls to an unregistered or filtered-out tool are recorded with
-`gen_ai.tool.name=unknown`, so a client cannot create unbounded series from
-arbitrary names.
+`mcp.protocol.version` (resolved from the request `_meta` first, then the
+session), and `outcome` (`ok` or `error`). A tool handler that returns an error
+or a result with `IsError` set is recorded with `outcome=error`.
+
+`mcp.session.id` is **not** recorded by default: the HTTP transport mints a
+fresh UUID per session, so recording it on every instrument would keep one set
+of series per session for the lifetime of the meter provider. Opt in with
+`WithSessionIDAttribute()` when session turnover is bounded, and keep
+per-client attribution in traces or logs otherwise.
+
+```go
+srv := server.NewMCPServer("svc", "1.0",
+    otelmcp.WithServerMetrics(mp.Meter("mcp"), otelmcp.WithSessionIDAttribute()),
+)
+```
+
+Two attribute values are bounded so a client cannot create unbounded series
+from values it controls:
+
+- `gen_ai.tool.name` is `unknown` when the call never reached dispatch (for
+  example when `params` failed to decode) and when the lookup rejected the
+  name, which covers both unregistered and filtered-out tools. An error a
+  registered handler returned keeps the tool's own name, even when that handler
+  returns `server.ErrToolNotFound`.
+- `mcp.protocol.version` is `unknown` for a version this SDK does not know. A
+  sessionless request can declare any string in `_meta`, and the dispatcher
+  retains a malformed version as legacy rather than rejecting it.
 
 Request metrics come from the server hooks, so they cover every dispatched
 method, including requests rejected before a handler runs. Tool metrics come

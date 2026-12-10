@@ -37,6 +37,12 @@ const (
 	// them verbatim would let a client create unbounded metric series.
 	toolNameUnknown = "unknown"
 
+	// protocolVersionUnknown replaces a protocol version this SDK does not
+	// know. A sessionless request can declare any string in _meta and the
+	// dispatcher retains a malformed version as legacy, so recording it
+	// verbatim would let a client create unbounded metric series.
+	protocolVersionUnknown = "unknown"
+
 	// inflightRequest and inflightTool namespace the start-time map so a
 	// tools/call request, which fires both the generic and the per-method
 	// hooks, does not overwrite its own entry.
@@ -57,8 +63,30 @@ type serverMetrics struct {
 	toolCalls       metric.Int64Counter
 	toolDuration    metric.Float64Histogram
 
+	includeSessionID bool
+
 	mu       sync.Mutex
 	inflight map[string]time.Time
+}
+
+// serverMetricsConfig holds the settings a ServerMetricsOption can change.
+type serverMetricsConfig struct {
+	includeSessionID bool
+}
+
+// ServerMetricsOption configures the instruments installed by
+// WithServerMetrics.
+type ServerMetricsOption func(*serverMetricsConfig)
+
+// WithSessionIDAttribute records mcp.session.id on all four instruments.
+//
+// Session IDs are excluded by default. The HTTP transport mints a fresh UUID
+// per session, and the SDK's default aggregation is cumulative, so every
+// session would keep a set of series for the lifetime of the meter provider
+// even after the session closes. Per-client attribution belongs in traces or
+// logs; opt in here only when session turnover is bounded.
+func WithSessionIDAttribute() ServerMetricsOption {
+	return func(c *serverMetricsConfig) { c.includeSessionID = true }
 }
 
 // WithServerMetrics installs OpenTelemetry metrics on the server.
@@ -76,7 +104,7 @@ type serverMetrics struct {
 // WithHooks option applied after it replaces the hook set and stops the
 // instruments from recording, so register WithServerMetrics after any
 // WithHooks option.
-func WithServerMetrics(meter metric.Meter) server.ServerOption {
+func WithServerMetrics(meter metric.Meter, opts ...ServerMetricsOption) server.ServerOption {
 	return func(s *server.MCPServer) {
 		if meter == nil {
 			return
@@ -85,6 +113,14 @@ func WithServerMetrics(meter metric.Meter) server.ServerOption {
 		if err != nil {
 			return
 		}
+		config := &serverMetricsConfig{}
+		for _, opt := range opts {
+			if opt != nil {
+				opt(config)
+			}
+		}
+		m.includeSessionID = config.includeSessionID
+
 		hooks := s.GetHooks()
 		if hooks == nil {
 			hooks = &server.Hooks{}
@@ -157,13 +193,63 @@ func (m *serverMetrics) onError(ctx context.Context, id any, method mcp.MCPMetho
 	if !ok {
 		return
 	}
-	// Unknown and filtered-out tools are both reported as ErrToolNotFound and
-	// carry a client-supplied name, so collapse them into one bounded value.
-	name := request.Params.Name
-	if errors.Is(err, server.ErrToolNotFound) {
-		name = toolNameUnknown
+	m.recordTool(ctx, id, m.toolNameForError(ctx, id, request, err), outcomeError)
+}
+
+// toolNameForError bounds the tool-name dimension for a failed tools/call.
+//
+// A client controls request.Params.Name, so the name is recorded only when the
+// call reached dispatch and did not fail the tool lookup. Three cases collapse
+// to toolNameUnknown:
+//
+//   - the request never reached dispatch, because its params failed to decode
+//     or the server has no tools capability. OnBeforeCallTool never ran, so no
+//     in-flight entry exists for this request.
+//   - the lookup rejected the name, because the tool is unregistered or
+//     filtered out. Both surface as server.ErrToolNotFound reported as
+//     INVALID_PARAMS.
+//   - the error carries no readable JSON-RPC code, where the bounded value is
+//     the safe default.
+//
+// An error a registered handler returned keeps the tool's name. Such an error
+// reaches onError through the server's handler-error path, which reports
+// INTERNAL_ERROR or the code the handler exposed, so it stays distinguishable
+// from a lookup rejection even when the handler itself returned
+// server.ErrToolNotFound.
+func (m *serverMetrics) toolNameForError(ctx context.Context, id any, request *mcp.CallToolRequest, err error) string {
+	if !m.dispatched(ctx, id) {
+		return toolNameUnknown
 	}
-	m.recordTool(ctx, id, name, outcomeError)
+	if lookupRejected(err) {
+		return toolNameUnknown
+	}
+	return request.Params.Name
+}
+
+// jsonRPCError is implemented by the server's request errors. It is the only
+// signal that separates a tool lookup rejection from an error a registered
+// handler returned: both arrive as the server's unexported request error type.
+type jsonRPCError interface {
+	ToJSONRPCError() mcp.JSONRPCError
+}
+
+// lookupRejected reports whether err is the server rejecting a tool name
+// rather than a registered handler failing.
+//
+// Both wrap server.ErrToolNotFound, so the sentinel alone cannot tell them
+// apart: a registered handler may return that sentinel too. The dispatcher
+// reports a lookup rejection as INVALID_PARAMS and a handler error as
+// INTERNAL_ERROR or the code the handler exposed, so the JSON-RPC code
+// separates them.
+func lookupRejected(err error) bool {
+	if !errors.Is(err, server.ErrToolNotFound) {
+		return false
+	}
+	var rpcErr jsonRPCError
+	if !errors.As(err, &rpcErr) {
+		return true
+	}
+	return rpcErr.ToJSONRPCError().Error.Code == mcp.INVALID_PARAMS
 }
 
 func (m *serverMetrics) onBeforeCallTool(ctx context.Context, id any, _ *mcp.CallToolRequest) {
@@ -190,7 +276,7 @@ func (m *serverMetrics) recordRequest(ctx context.Context, id any, method mcp.MC
 	attrs := append([]attribute.KeyValue{
 		attribute.String(attrMethod, string(method)),
 		attribute.String(attrOutcome, outcome),
-	}, contextAttrs(ctx)...)
+	}, m.contextAttrs(ctx)...)
 	m.requestCalls.Add(ctx, 1, metric.WithAttributes(attrs...))
 
 	if elapsed, ok := m.stop(ctx, inflightRequest, id); ok {
@@ -209,7 +295,7 @@ func (m *serverMetrics) recordTool(ctx context.Context, id any, name, outcome st
 	attrs := append([]attribute.KeyValue{
 		attribute.String(attrToolName, name),
 		attribute.String(attrOutcome, outcome),
-	}, contextAttrs(ctx)...)
+	}, m.contextAttrs(ctx)...)
 	m.toolCalls.Add(ctx, 1, metric.WithAttributes(attrs...))
 
 	if timed {
@@ -235,21 +321,37 @@ func (m *serverMetrics) stop(ctx context.Context, kind string, id any) (float64,
 	return time.Since(start).Seconds(), true
 }
 
+// dispatched reports whether OnBeforeCallTool ran for this request, which is
+// what separates a dispatched call from one rejected before dispatch.
+func (m *serverMetrics) dispatched(ctx context.Context, id any) bool {
+	key := requestKey(ctx, inflightTool, id)
+	m.mu.Lock()
+	_, ok := m.inflight[key]
+	m.mu.Unlock()
+	return ok
+}
+
 // contextAttrs returns the session- and request-scoped attributes available on
-// ctx. Both are optional: in-process callers and transports that do not attach
-// a session simply omit the session ID, and requests without _meta omit the
-// protocol version.
-func contextAttrs(ctx context.Context) []attribute.KeyValue {
+// ctx. Both are optional: the session ID is recorded only when
+// WithSessionIDAttribute opted in, and requests without _meta omit the protocol
+// version.
+func (m *serverMetrics) contextAttrs(ctx context.Context) []attribute.KeyValue {
 	var attrs []attribute.KeyValue
-	if session := server.ClientSessionFromContext(ctx); session != nil {
-		if id := session.SessionID(); id != "" {
-			attrs = append(attrs, attribute.String(attrSessionID, id))
+	if m.includeSessionID {
+		if session := server.ClientSessionFromContext(ctx); session != nil {
+			if id := session.SessionID(); id != "" {
+				attrs = append(attrs, attribute.String(attrSessionID, id))
+			}
 		}
 	}
 	// RequestProtocolVersion resolves the version from the request _meta first
 	// and falls back to the session, so a sessionless request still reports the
-	// version it negotiated on the wire.
+	// version it negotiated on the wire. A version this SDK does not know is
+	// client-supplied, so it collapses into one bounded value.
 	if version := server.RequestProtocolVersion(ctx); version != "" {
+		if !mcp.IsValidProtocolVersion(version) {
+			version = protocolVersionUnknown
+		}
 		attrs = append(attrs, attribute.String(attrProtocolVersion, version))
 	}
 	return attrs
@@ -259,6 +361,9 @@ func contextAttrs(ctx context.Context) []attribute.KeyValue {
 // keeps the JSON-RPC id type: the number 7 and the string "7" are different
 // requests and must not share an entry. The kind prefix separates the generic
 // request entry from the tool entry of the same tools/call request.
+//
+// The session ID is part of the key regardless of WithSessionIDAttribute: it
+// keeps concurrent requests apart and is never recorded as an attribute here.
 func requestKey(ctx context.Context, kind string, id any) string {
 	var sessionID string
 	if session := server.ClientSessionFromContext(ctx); session != nil {

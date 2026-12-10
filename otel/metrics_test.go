@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -237,7 +238,28 @@ func TestServerMetrics_NativeTaskToolCallIsRecorded(t *testing.T) {
 func TestServerMetrics_RequestIDReuseAcrossSessions(t *testing.T) {
 	reader, meter := newManualMeter(t)
 	s := server.NewMCPServer("metrics-srv", "1.0", otelmcp.WithServerMetrics(meter))
+
+	// A bounded rendezvous: each handler blocks until both have entered, so the
+	// two requests are guaranteed to be in flight at the same time. Without it
+	// a session-agnostic timer key would also produce two observations, and the
+	// test would pass without exercising the collision.
+	entered := make(chan struct{}, 2)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	// Release blocked handlers if the rendezvous never completes, so a failure
+	// cannot hang the test.
+	t.Cleanup(unblock)
+
 	s.AddTool(mcp.Tool{Name: "echo"}, func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		entered <- struct{}{}
+		if len(entered) == 2 {
+			unblock()
+		}
+		select {
+		case <-release:
+		case <-time.After(5 * time.Second):
+		}
 		return mcp.NewToolResultText("ok"), nil
 	})
 	dispatchInitialized(t, s)
@@ -306,4 +328,143 @@ func TestWithServerMetrics_NilMeterIsNoop(t *testing.T) {
 	callTool(t, s, "echo")
 
 	assert.Nil(t, s.GetHooks())
+}
+
+func TestServerMetrics_SessionIDIsOptIn(t *testing.T) {
+	reader, meter := newManualMeter(t)
+	s := server.NewMCPServer("metrics-srv", "1.0", otelmcp.WithServerMetrics(meter))
+	s.AddTool(mcp.Tool{Name: "echo"}, func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return mcp.NewToolResultText("ok"), nil
+	})
+	dispatchInitialized(t, s)
+
+	body := []byte(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"echo","arguments":{}}}`)
+	ctx := s.WithContext(t.Context(), newTestSession("session-a"))
+	require.NotNil(t, s.HandleMessage(ctx, body))
+
+	rm := collectMetrics(t, reader)
+	requestCalls, ok := findInt64Sum(t, rm, "mcp.request.calls")
+	require.True(t, ok, "missing mcp.request.calls")
+
+	for _, dp := range requestCalls.DataPoints {
+		_, present := attrString(dp.Attributes, "mcp.session.id")
+		assert.False(t, present, "session ID must not be recorded without WithSessionIDAttribute")
+	}
+}
+
+func TestServerMetrics_SessionIDRecordedWhenOptedIn(t *testing.T) {
+	reader, meter := newManualMeter(t)
+	s := server.NewMCPServer("metrics-srv", "1.0",
+		otelmcp.WithServerMetrics(meter, otelmcp.WithSessionIDAttribute()))
+	s.AddTool(mcp.Tool{Name: "echo"}, func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return mcp.NewToolResultText("ok"), nil
+	})
+	dispatchInitialized(t, s)
+
+	body := []byte(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"echo","arguments":{}}}`)
+	ctx := s.WithContext(t.Context(), newTestSession("session-a"))
+	require.NotNil(t, s.HandleMessage(ctx, body))
+
+	rm := collectMetrics(t, reader)
+	requestCalls, ok := findInt64Sum(t, rm, "mcp.request.calls")
+	require.True(t, ok, "missing mcp.request.calls")
+
+	var sawSessionID bool
+	for _, dp := range requestCalls.DataPoints {
+		method, _ := attrString(dp.Attributes, attrMethodName)
+		if method != string(mcp.MethodToolsCall) {
+			continue
+		}
+		sessionID, present := attrString(dp.Attributes, "mcp.session.id")
+		if present {
+			sawSessionID = true
+			assert.Equal(t, "session-a", sessionID)
+		}
+	}
+	assert.True(t, sawSessionID, "session ID should be recorded when opted in")
+}
+
+func TestServerMetrics_MalformedToolCallArgsRecordUnknownName(t *testing.T) {
+	reader, meter := newManualMeter(t)
+	s := server.NewMCPServer("metrics-srv", "1.0", otelmcp.WithServerMetrics(meter))
+	s.AddTool(mcp.Tool{Name: "echo"}, func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return mcp.NewToolResultText("ok"), nil
+	})
+	dispatchInitialized(t, s)
+
+	// params.task must decode as an object, so a string fails the whole params
+	// decode. The request never reaches dispatch, which leaves the client-chosen
+	// name unvalidated. Note that params.arguments is typed as any, so a
+	// malformed arguments value alone does not fail the decode.
+	for _, name := range []string{"client-chosen-1", "client-chosen-2"} {
+		body := []byte(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"` + name + `","arguments":{},"task":"nope"}}`)
+		require.NotNil(t, s.HandleMessage(t.Context(), body))
+	}
+
+	rm := collectMetrics(t, reader)
+	toolCalls, ok := findInt64Sum(t, rm, "mcp.tool.calls")
+	require.True(t, ok, "missing mcp.tool.calls")
+	require.Len(t, toolCalls.DataPoints, 1, "malformed calls must collapse into one series")
+
+	name, ok := attrString(toolCalls.DataPoints[0].Attributes, attrGenAIToolName)
+	require.True(t, ok, "missing %s", attrGenAIToolName)
+	assert.Equal(t, "unknown", name)
+
+	outcome, ok := attrString(toolCalls.DataPoints[0].Attributes, attrOutcome)
+	require.True(t, ok, "missing %s", attrOutcome)
+	assert.Equal(t, "error", outcome)
+}
+
+func TestServerMetrics_HandlerToolNotFoundKeepsToolName(t *testing.T) {
+	reader, meter := newManualMeter(t)
+	s := server.NewMCPServer("metrics-srv", "1.0", otelmcp.WithServerMetrics(meter))
+	s.AddTool(mcp.Tool{Name: "echo"}, func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		// A registered handler may return the same sentinel the server uses for
+		// a rejected lookup; the registered name must be preserved.
+		return nil, server.ErrToolNotFound
+	})
+	dispatchInitialized(t, s)
+
+	callTool(t, s, "echo")
+	rm := collectMetrics(t, reader)
+
+	toolCalls, ok := findInt64Sum(t, rm, "mcp.tool.calls")
+	require.True(t, ok, "missing mcp.tool.calls")
+	require.Len(t, toolCalls.DataPoints, 1)
+
+	name, ok := attrString(toolCalls.DataPoints[0].Attributes, attrGenAIToolName)
+	require.True(t, ok, "missing %s", attrGenAIToolName)
+	assert.Equal(t, "echo", name, "a handler error must keep the registered tool name")
+
+	outcome, ok := attrString(toolCalls.DataPoints[0].Attributes, attrOutcome)
+	require.True(t, ok, "missing %s", attrOutcome)
+	assert.Equal(t, "error", outcome)
+}
+
+func TestServerMetrics_UnknownProtocolVersionIsBounded(t *testing.T) {
+	reader, meter := newManualMeter(t)
+	s := server.NewMCPServer("metrics-srv", "1.0", otelmcp.WithServerMetrics(meter))
+	s.AddTool(mcp.Tool{Name: "echo"}, func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return mcp.NewToolResultText("ok"), nil
+	})
+
+	// A sessionless request declaring arbitrary versions must not create one
+	// series per version.
+	for _, version := range []string{"arbitrary-1", "arbitrary-2"} {
+		body := []byte(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"echo","arguments":{},"_meta":{"io.modelcontextprotocol/protocolVersion":"` + version + `"}}}`)
+		require.NotNil(t, s.HandleMessage(t.Context(), body))
+	}
+
+	rm := collectMetrics(t, reader)
+	requestCalls, ok := findInt64Sum(t, rm, "mcp.request.calls")
+	require.True(t, ok, "missing mcp.request.calls")
+
+	versions := make(map[string]bool)
+	for _, dp := range requestCalls.DataPoints {
+		if version, present := attrString(dp.Attributes, "mcp.protocol.version"); present {
+			versions[version] = true
+		}
+	}
+	assert.Equal(t, map[string]bool{"unknown": true}, versions,
+		"unsupported protocol versions must collapse into one bounded value")
 }
