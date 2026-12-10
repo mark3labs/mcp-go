@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -250,6 +251,10 @@ func TestServerMetrics_RequestIDReuseAcrossSessions(t *testing.T) {
 	// Release blocked handlers if the rendezvous never completes, so a failure
 	// cannot hang the test.
 	t.Cleanup(unblock)
+	// A timeout means the requests never overlapped, which invalidates the
+	// assertion below: a regression that drops the session ID from requestKey
+	// would still record two durations if the calls ran one after the other.
+	var rendezvousFailed atomic.Bool
 
 	s.AddTool(mcp.Tool{Name: "echo"}, func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		entered <- struct{}{}
@@ -259,6 +264,7 @@ func TestServerMetrics_RequestIDReuseAcrossSessions(t *testing.T) {
 		select {
 		case <-release:
 		case <-time.After(5 * time.Second):
+			rendezvousFailed.Store(true)
 		}
 		return mcp.NewToolResultText("ok"), nil
 	})
@@ -279,6 +285,8 @@ func TestServerMetrics_RequestIDReuseAcrossSessions(t *testing.T) {
 		s.HandleMessage(ctxB, body)
 	}()
 	wg.Wait()
+	require.False(t, rendezvousFailed.Load(),
+		"rendezvous timed out: the requests never overlapped, so this test cannot prove per-session isolation")
 
 	rm := collectMetrics(t, reader)
 	hist, ok := findFloat64Histogram(t, rm, "mcp.request.duration")
@@ -467,4 +475,47 @@ func TestServerMetrics_UnknownProtocolVersionIsBounded(t *testing.T) {
 	}
 	assert.Equal(t, map[string]bool{"unknown": true}, versions,
 		"unsupported protocol versions must collapse into one bounded value")
+}
+
+// invalidParamsNotFoundProvider reports INVALID_PARAMS and unwraps to
+// server.ErrToolNotFound, mimicking a handler that returns a typed JSON-RPC
+// error through server.NewHandlerError.
+type invalidParamsNotFoundProvider struct{}
+
+func (invalidParamsNotFoundProvider) Error() string { return "tool not found" }
+
+func (invalidParamsNotFoundProvider) Unwrap() error { return server.ErrToolNotFound }
+
+func (invalidParamsNotFoundProvider) JSONRPCError() mcp.JSONRPCError {
+	return mcp.JSONRPCError{
+		JSONRPC: mcp.JSONRPC_VERSION,
+		Error:   mcp.NewJSONRPCErrorDetails(mcp.INVALID_PARAMS, "tool not found", nil),
+	}
+}
+
+func TestServerMetrics_HandlerProvidedInvalidParamsKeepsToolName(t *testing.T) {
+	reader, meter := newManualMeter(t)
+	s := server.NewMCPServer("metrics-srv", "1.0", otelmcp.WithServerMetrics(meter))
+	s.AddTool(mcp.Tool{Name: "echo"}, func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		// The dispatcher preserves both this code and the wrapped sentinel, so
+		// the code alone cannot tell it apart from a rejected lookup.
+		return nil, server.NewHandlerError(invalidParamsNotFoundProvider{})
+	})
+	dispatchInitialized(t, s)
+
+	callTool(t, s, "echo")
+	rm := collectMetrics(t, reader)
+
+	toolCalls, ok := findInt64Sum(t, rm, "mcp.tool.calls")
+	require.True(t, ok, "missing mcp.tool.calls")
+	require.Len(t, toolCalls.DataPoints, 1)
+
+	name, ok := attrString(toolCalls.DataPoints[0].Attributes, attrGenAIToolName)
+	require.True(t, ok, "missing %s", attrGenAIToolName)
+	assert.Equal(t, "echo", name,
+		"a handler-provided INVALID_PARAMS error must keep the registered tool name")
+
+	outcome, ok := attrString(toolCalls.DataPoints[0].Attributes, attrOutcome)
+	require.True(t, ok, "missing %s", attrOutcome)
+	assert.Equal(t, "error", outcome)
 }

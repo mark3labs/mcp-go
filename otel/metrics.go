@@ -239,10 +239,20 @@ type jsonRPCError interface {
 // Both wrap server.ErrToolNotFound, so the sentinel alone cannot tell them
 // apart: a registered handler may return that sentinel too. The dispatcher
 // reports a lookup rejection as INVALID_PARAMS and a handler error as
-// INTERNAL_ERROR or the code the handler exposed, so the JSON-RPC code
-// separates them.
+// INTERNAL_ERROR, so the JSON-RPC code separates them in the common case.
+//
+// The code alone is not enough: a handler may return a JSON-RPC error through
+// server.NewHandlerError, and the dispatcher preserves both its code and its
+// error chain. Such a provider can report INVALID_PARAMS and unwrap to
+// server.ErrToolNotFound, which would otherwise look exactly like a lookup
+// rejection. A handler-provided error is the only case whose chain contains a
+// server.JSONRPCErrorProvider, so check for that first.
 func lookupRejected(err error) bool {
 	if !errors.Is(err, server.ErrToolNotFound) {
+		return false
+	}
+	var provider server.JSONRPCErrorProvider
+	if errors.As(err, &provider) {
 		return false
 	}
 	var rpcErr jsonRPCError

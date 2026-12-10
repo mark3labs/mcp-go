@@ -6,6 +6,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/attribute"
+
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 )
@@ -15,15 +19,11 @@ func TestRecordToolClearsTimerBeforeEmptyNameGuard(t *testing.T) {
 	ctx := t.Context()
 
 	m.start(ctx, inflightTool, 7)
-	if got := len(m.inflight); got != 1 {
-		t.Fatalf("expected 1 in-flight entry, got %d", got)
-	}
+	require.Len(t, m.inflight, 1, "expected 1 in-flight entry")
 
 	m.recordTool(ctx, 7, "", outcomeError)
 
-	if got := len(m.inflight); got != 0 {
-		t.Fatalf("empty-name call left %d in-flight entries behind", got)
-	}
+	assert.Empty(t, m.inflight, "empty-name call left an in-flight entry behind")
 }
 
 func TestContextAttrsReadsProtocolVersionWithoutSession(t *testing.T) {
@@ -32,15 +32,7 @@ func TestContextAttrsReadsProtocolVersionWithoutSession(t *testing.T) {
 		ProtocolVersion: "2026-07-28",
 	})
 
-	var got string
-	for _, kv := range m.contextAttrs(ctx) {
-		if string(kv.Key) == attrProtocolVersion {
-			got = kv.Value.AsString()
-		}
-	}
-	if got != "2026-07-28" {
-		t.Fatalf("protocol version attribute = %q, want %q", got, "2026-07-28")
-	}
+	assert.Equal(t, "2026-07-28", attrValue(m.contextAttrs(ctx), attrProtocolVersion))
 }
 
 func TestContextAttrsBoundsUnknownProtocolVersion(t *testing.T) {
@@ -49,87 +41,86 @@ func TestContextAttrsBoundsUnknownProtocolVersion(t *testing.T) {
 		ProtocolVersion: "arbitrary-1",
 	})
 
-	var got string
-	for _, kv := range m.contextAttrs(ctx) {
-		if string(kv.Key) == attrProtocolVersion {
-			got = kv.Value.AsString()
-		}
-	}
-	if got != protocolVersionUnknown {
-		t.Fatalf("protocol version attribute = %q, want %q", got, protocolVersionUnknown)
-	}
+	assert.Equal(t, protocolVersionUnknown, attrValue(m.contextAttrs(ctx), attrProtocolVersion))
 }
 
 func TestContextAttrsOmitsSessionIDByDefault(t *testing.T) {
 	m := &serverMetrics{}
 	ctx := server.NewMCPServer("metrics-srv", "1.0").WithContext(t.Context(), &stubSession{id: "session-a"})
 
-	for _, kv := range m.contextAttrs(ctx) {
-		if string(kv.Key) == attrSessionID {
-			t.Fatalf("session ID attribute recorded without opt-in: %q", kv.Value.AsString())
-		}
-	}
+	assert.Empty(t, attrValue(m.contextAttrs(ctx), attrSessionID),
+		"session ID attribute recorded without opt-in")
 }
 
 func TestContextAttrsRecordsSessionIDWhenOptedIn(t *testing.T) {
 	m := &serverMetrics{includeSessionID: true}
 	ctx := server.NewMCPServer("metrics-srv", "1.0").WithContext(t.Context(), &stubSession{id: "session-a"})
 
-	var got string
-	for _, kv := range m.contextAttrs(ctx) {
-		if string(kv.Key) == attrSessionID {
-			got = kv.Value.AsString()
+	assert.Equal(t, "session-a", attrValue(m.contextAttrs(ctx), attrSessionID))
+}
+
+// attrValue returns the string value of key in attrs, or "" when absent.
+func attrValue(attrs []attribute.KeyValue, key string) string {
+	for _, kv := range attrs {
+		if string(kv.Key) == key {
+			return kv.Value.AsString()
 		}
 	}
-	if got != "session-a" {
-		t.Fatalf("session ID attribute = %q, want %q", got, "session-a")
-	}
+	return ""
 }
 
-func TestToolNameForErrorBeforeDispatchIsBounded(t *testing.T) {
-	m := &serverMetrics{inflight: make(map[string]time.Time)}
-	request := &mcp.CallToolRequest{}
-	request.Params.Name = "client-chosen-1"
-
-	// No OnBeforeCallTool ran, so the request never reached dispatch.
-	got := m.toolNameForError(t.Context(), 7, request, errors.New("decode failed"))
-	if got != toolNameUnknown {
-		t.Fatalf("tool name = %q, want %q", got, toolNameUnknown)
+func TestToolNameForError(t *testing.T) {
+	tests := []struct {
+		name string
+		// dispatch records an in-flight entry, as OnBeforeCallTool would.
+		dispatch bool
+		err      error
+		want     string
+	}{
+		{
+			name:     "before dispatch is bounded",
+			dispatch: false,
+			err:      errors.New("decode failed"),
+			want:     toolNameUnknown,
+		},
+		{
+			name:     "lookup rejection is bounded",
+			dispatch: true,
+			err:      stubRequestError{code: mcp.INVALID_PARAMS, err: fmt.Errorf("tool not found: %w", server.ErrToolNotFound)},
+			want:     toolNameUnknown,
+		},
+		{
+			name:     "handler error keeps the registered name",
+			dispatch: true,
+			err:      stubRequestError{code: mcp.INTERNAL_ERROR, err: fmt.Errorf("handler failed: %w", server.ErrToolNotFound)},
+			want:     "echo",
+		},
+		{
+			name:     "handler-provided INVALID_PARAMS keeps the registered name",
+			dispatch: true,
+			err:      stubRequestError{code: mcp.INVALID_PARAMS, err: &stubProviderError{}},
+			want:     "echo",
+		},
+		{
+			name:     "error without a readable code is bounded",
+			dispatch: true,
+			err:      fmt.Errorf("tool not found: %w", server.ErrToolNotFound),
+			want:     toolNameUnknown,
+		},
 	}
-}
 
-func TestToolNameForErrorLookupRejectionIsBounded(t *testing.T) {
-	m := &serverMetrics{inflight: make(map[string]time.Time)}
-	ctx := t.Context()
-	m.start(ctx, inflightTool, 7)
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			m := &serverMetrics{inflight: make(map[string]time.Time)}
+			ctx := t.Context()
+			if tc.dispatch {
+				m.start(ctx, inflightTool, 7)
+			}
+			request := &mcp.CallToolRequest{}
+			request.Params.Name = "echo"
 
-	request := &mcp.CallToolRequest{}
-	request.Params.Name = "client-chosen-1"
-
-	// A rejected lookup is reported as ErrToolNotFound with INVALID_PARAMS.
-	err := stubRequestError{code: mcp.INVALID_PARAMS, err: fmt.Errorf("tool not found: %w", server.ErrToolNotFound)}
-
-	got := m.toolNameForError(ctx, 7, request, err)
-	if got != toolNameUnknown {
-		t.Fatalf("tool name = %q, want %q", got, toolNameUnknown)
-	}
-}
-
-func TestToolNameForErrorHandlerErrorKeepsToolName(t *testing.T) {
-	m := &serverMetrics{inflight: make(map[string]time.Time)}
-	ctx := t.Context()
-	m.start(ctx, inflightTool, 7)
-
-	request := &mcp.CallToolRequest{}
-	request.Params.Name = "echo"
-
-	// A registered handler may return the same sentinel; the server reports it
-	// as INTERNAL_ERROR, so the registered name must be preserved.
-	err := stubRequestError{code: mcp.INTERNAL_ERROR, err: fmt.Errorf("handler failed: %w", server.ErrToolNotFound)}
-
-	got := m.toolNameForError(ctx, 7, request, err)
-	if got != "echo" {
-		t.Fatalf("tool name = %q, want %q", got, "echo")
+			assert.Equal(t, tc.want, m.toolNameForError(ctx, 7, request, tc.err))
+		})
 	}
 }
 
@@ -148,6 +139,22 @@ func (e stubRequestError) ToJSONRPCError() mcp.JSONRPCError {
 	return mcp.JSONRPCError{
 		JSONRPC: mcp.JSONRPC_VERSION,
 		Error:   mcp.NewJSONRPCErrorDetails(e.code, e.err.Error(), nil),
+	}
+}
+
+// stubProviderError mimics a JSON-RPC error a handler supplied through
+// server.NewHandlerError: it is a server.JSONRPCErrorProvider and unwraps to
+// the tool-not-found sentinel.
+type stubProviderError struct{}
+
+func (*stubProviderError) Error() string { return "tool not found" }
+
+func (*stubProviderError) Unwrap() error { return server.ErrToolNotFound }
+
+func (*stubProviderError) JSONRPCError() mcp.JSONRPCError {
+	return mcp.JSONRPCError{
+		JSONRPC: mcp.JSONRPC_VERSION,
+		Error:   mcp.NewJSONRPCErrorDetails(mcp.INVALID_PARAMS, "tool not found", nil),
 	}
 }
 
