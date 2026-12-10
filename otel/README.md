@@ -1,6 +1,6 @@
 # mcp-go OpenTelemetry adapter
 
-OpenTelemetry tracing for [`mcp-go`](https://github.com/mark3labs/mcp-go),
+OpenTelemetry tracing and metrics for [`mcp-go`](https://github.com/mark3labs/mcp-go),
 shipped as a separate Go module so the core has zero OpenTelemetry
 dependencies.
 
@@ -40,5 +40,37 @@ and are deprecated.
 Tool name attributes contain the requested name verbatim, including on
 rejected calls to unknown or filtered tools. Error status descriptions can
 also contain these names.
+
+## Metrics
+
+`WithServerMetrics` records request- and tool-level metrics. A nil meter makes
+the option a no-op.
+
+```go
+mp := metric.NewMeterProvider(metric.WithReader(exporter))
+srv := server.NewMCPServer("svc", "1.0",
+    otelmcp.WithServerTracing(tp.Tracer("mcp")),
+    otelmcp.WithServerMetrics(mp.Meter("mcp")),
+)
+```
+
+| Instrument             | Type      | Unit     |
+| ---------------------- | --------- | -------- |
+| `mcp.request.calls`    | counter   | `{call}` |
+| `mcp.request.duration` | histogram | `s`      |
+| `mcp.tool.calls`       | counter   | `{call}` |
+| `mcp.tool.duration`    | histogram | `s`      |
+
+Attributes: `mcp.method.name`, `gen_ai.tool.name` (tool instruments only),
+`mcp.session.id` and `mcp.protocol.version` (when the transport attaches a
+session), and `outcome` (`ok` or `error`). A tool handler that returns an error
+or a result with `IsError` set is recorded with `outcome=error`.
+
+Request metrics come from the server hooks, so they cover every dispatched
+method, including requests rejected before a handler runs. Tool metrics come
+from a tool handler middleware, which is the only place the tool name is
+available. Register `WithServerMetrics` after any `WithHooks` option: a later
+`WithHooks` replaces the hook set and stops the request-level instruments from
+recording.
 
 See [example/](example/) for a runnable round-trip with stderr span output.
