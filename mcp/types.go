@@ -3,6 +3,7 @@
 package mcp
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -237,14 +238,63 @@ func (m *Meta) MarshalJSON() ([]byte, error) {
 }
 
 func (m *Meta) UnmarshalJSON(data []byte) error {
-	raw := make(map[string]any)
+	raw := make(map[string]json.RawMessage)
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
-	m.ProgressToken = raw["progressToken"]
-	delete(raw, "progressToken")
-	m.AdditionalFields = raw
+
+	fields := make(map[string]any, len(raw))
+	for key, value := range raw {
+		if key == "progressToken" {
+			continue
+		}
+		var decoded any
+		if err := json.Unmarshal(value, &decoded); err != nil {
+			return err
+		}
+		fields[key] = decoded
+	}
+
+	token, err := decodeProgressToken(raw["progressToken"])
+	if err != nil {
+		return err
+	}
+
+	m.ProgressToken = token
+	m.AdditionalFields = fields
 	return nil
+}
+
+// decodeProgressToken decodes a raw progress token without losing integer
+// precision. encoding/json decodes numbers into float64 by default, which
+// rounds integers above 2^53 and would hand back a different token than the
+// one the peer sent. Integer literals that fit in int64 are returned as int64,
+// other numeric literals are returned as json.Number so they round-trip
+// exactly, and every other JSON value is returned as encoding/json decodes it.
+func decodeProgressToken(raw json.RawMessage) (ProgressToken, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+
+	var value any
+	if err := dec.Decode(&value); err != nil {
+		return nil, err
+	}
+
+	number, ok := value.(json.Number)
+	if !ok {
+		return value, nil
+	}
+	if integer, err := number.Int64(); err == nil {
+		return integer, nil
+	}
+	if _, err := number.Float64(); err != nil {
+		return nil, fmt.Errorf("invalid progress token %q: %w", number.String(), err)
+	}
+	return number, nil
 }
 
 // NewMetaFromMap builds metadata without modifying or retaining the caller's map.
@@ -782,6 +832,31 @@ type ProgressNotificationParams struct {
 	// Message related to progress. This should provide relevant human-readable
 	// progress information.
 	Message string `json:"message,omitempty"`
+}
+
+// UnmarshalJSON preserves the exact progress token, including integers above
+// 2^53 that encoding/json would otherwise round through float64.
+func (p *ProgressNotificationParams) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		ProgressToken json.RawMessage `json:"progressToken"`
+		Progress      float64         `json:"progress"`
+		Total         float64         `json:"total,omitempty"`
+		Message       string          `json:"message,omitempty"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+
+	token, err := decodeProgressToken(raw.ProgressToken)
+	if err != nil {
+		return err
+	}
+
+	p.ProgressToken = token
+	p.Progress = raw.Progress
+	p.Total = raw.Total
+	p.Message = raw.Message
+	return nil
 }
 
 /* Pagination */
