@@ -192,3 +192,26 @@ func TestSSEStreamEndStress(t *testing.T) {
 		_ = tr.Close()
 	}
 }
+
+func TestSSEStreamEndingRightAfterEndpointFailsFast(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "event: endpoint\ndata: /messages\n\n")
+	}))
+	t.Cleanup(srv.Close)
+
+	tr, err := NewSSE(srv.URL, WithEndpointTimeout(time.Second))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = tr.Close() })
+	require.NoError(t, tr.Start(t.Context()))
+
+	time.Sleep(50 * time.Millisecond)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	_, err = tr.SendRequest(ctx, JSONRPCRequest{JSONRPC: mcp.JSONRPC_VERSION, ID: mcp.NewRequestId(int64(1)), Method: "ping"})
+	require.ErrorIs(t, err, ErrSSEStreamClosed)
+}

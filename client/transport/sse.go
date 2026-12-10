@@ -341,7 +341,10 @@ func (c *SSE) start(ctx context.Context) error {
 		return fmt.Errorf("unexpected status code: %d", resp.StatusCode)
 	}
 
+	c.mu.Lock()
 	gen := c.streamGen.Add(1)
+	c.streamEnded.Store(false)
+	c.mu.Unlock()
 	go c.readSSEGen(resp.Body, gen, endpointChan, endpointOnce)
 
 	// Wait for the endpoint to be received
@@ -379,7 +382,6 @@ func (c *SSE) start(ctx context.Context) error {
 		return ErrTransportClosed
 	}
 	c.started.Store(true)
-	c.streamEnded.Store(false)
 	startSucceeded = true
 	c.lifecycleMu.Unlock()
 	return nil
@@ -722,6 +724,21 @@ func (c *SSE) SendRequest(
 		}
 
 		return nil, fmt.Errorf("request failed with status %d: %s", resp.StatusCode, body)
+	}
+
+	c.mu.RLock()
+	ended := c.streamEnded.Load()
+	c.mu.RUnlock()
+	if ended {
+		select {
+		case response, ok := <-responseChan:
+			if ok {
+				return response, nil
+			}
+		default:
+		}
+		deleteResponseChan()
+		return nil, ErrSSEStreamClosed
 	}
 
 	// Calculate response timeout
