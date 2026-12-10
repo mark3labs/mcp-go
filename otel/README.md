@@ -66,9 +66,12 @@ srv := server.NewMCPServer("svc", "1.0",
 | `mcp.tool.duration`    | histogram | `s`      |
 
 Attributes: `mcp.method.name`, `gen_ai.tool.name` (tool instruments only),
-`mcp.session.id` and `mcp.protocol.version` (when the transport attaches a
-session), and `outcome` (`ok` or `error`). A tool handler that returns an error
-or a result with `IsError` set is recorded with `outcome=error`.
+`mcp.session.id`, `mcp.protocol.version` (resolved from the request `_meta`
+first, then the session), and `outcome` (`ok` or `error`). A tool handler that
+returns an error or a result with `IsError` set is recorded with
+`outcome=error`. Calls to an unregistered or filtered-out tool are recorded with
+`gen_ai.tool.name=unknown`, so a client cannot create unbounded series from
+arbitrary names.
 
 Request metrics come from the server hooks, so they cover every dispatched
 method, including requests rejected before a handler runs. Tool metrics come

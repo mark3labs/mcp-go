@@ -2,6 +2,7 @@ package otel
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
@@ -30,6 +31,11 @@ const (
 
 	outcomeOK    = "ok"
 	outcomeError = "error"
+
+	// toolNameUnknown replaces a client-supplied name that did not resolve to a
+	// registered tool. Rejected lookups carry arbitrary names, so recording
+	// them verbatim would let a client create unbounded metric series.
+	toolNameUnknown = "unknown"
 
 	// inflightRequest and inflightTool namespace the start-time map so a
 	// tools/call request, which fires both the generic and the per-method
@@ -142,13 +148,22 @@ func (m *serverMetrics) onSuccess(ctx context.Context, id any, method mcp.MCPMet
 	m.recordRequest(ctx, id, method, outcomeOK)
 }
 
-func (m *serverMetrics) onError(ctx context.Context, id any, method mcp.MCPMethod, message any, _ error) {
+func (m *serverMetrics) onError(ctx context.Context, id any, method mcp.MCPMethod, message any, err error) {
 	m.recordRequest(ctx, id, method, outcomeError)
-	if method == mcp.MethodToolsCall {
-		if request, ok := message.(*mcp.CallToolRequest); ok {
-			m.recordTool(ctx, id, request, outcomeError)
-		}
+	if method != mcp.MethodToolsCall {
+		return
 	}
+	request, ok := message.(*mcp.CallToolRequest)
+	if !ok {
+		return
+	}
+	// Unknown and filtered-out tools are both reported as ErrToolNotFound and
+	// carry a client-supplied name, so collapse them into one bounded value.
+	name := request.Params.Name
+	if errors.Is(err, server.ErrToolNotFound) {
+		name = toolNameUnknown
+	}
+	m.recordTool(ctx, id, name, outcomeError)
 }
 
 func (m *serverMetrics) onBeforeCallTool(ctx context.Context, id any, _ *mcp.CallToolRequest) {
@@ -160,7 +175,11 @@ func (m *serverMetrics) onAfterCallTool(ctx context.Context, id any, request *mc
 	if toolResult, ok := result.(*mcp.CallToolResult); ok && toolResult != nil && toolResult.IsError {
 		outcome = outcomeError
 	}
-	m.recordTool(ctx, id, request, outcome)
+	if request == nil {
+		m.recordTool(ctx, id, "", outcome)
+		return
+	}
+	m.recordTool(ctx, id, request.Params.Name, outcome)
 }
 
 // recordRequest emits the request counter and, when a matching OnBeforeAny was
@@ -171,7 +190,7 @@ func (m *serverMetrics) recordRequest(ctx context.Context, id any, method mcp.MC
 	attrs := append([]attribute.KeyValue{
 		attribute.String(attrMethod, string(method)),
 		attribute.String(attrOutcome, outcome),
-	}, sessionAttrs(ctx)...)
+	}, contextAttrs(ctx)...)
 	m.requestCalls.Add(ctx, 1, metric.WithAttributes(attrs...))
 
 	if elapsed, ok := m.stop(ctx, inflightRequest, id); ok {
@@ -179,19 +198,21 @@ func (m *serverMetrics) recordRequest(ctx context.Context, id any, method mcp.MC
 	}
 }
 
-// recordTool emits the tool counter and duration. The tool name comes from the
-// parsed request, so calls rejected before parsing never reach this path.
-func (m *serverMetrics) recordTool(ctx context.Context, id any, request *mcp.CallToolRequest, outcome string) {
-	if request == nil || request.Params.Name == "" {
+// recordTool emits the tool counter and duration. The timer is cleared before
+// the empty-name guard so a parsed call that never resolves to a tool cannot
+// leave an entry behind in the in-flight map.
+func (m *serverMetrics) recordTool(ctx context.Context, id any, name, outcome string) {
+	elapsed, timed := m.stop(ctx, inflightTool, id)
+	if name == "" {
 		return
 	}
 	attrs := append([]attribute.KeyValue{
-		attribute.String(attrToolName, request.Params.Name),
+		attribute.String(attrToolName, name),
 		attribute.String(attrOutcome, outcome),
-	}, sessionAttrs(ctx)...)
+	}, contextAttrs(ctx)...)
 	m.toolCalls.Add(ctx, 1, metric.WithAttributes(attrs...))
 
-	if elapsed, ok := m.stop(ctx, inflightTool, id); ok {
+	if timed {
 		m.toolDuration.Record(ctx, elapsed, metric.WithAttributes(attrs...))
 	}
 }
@@ -214,22 +235,22 @@ func (m *serverMetrics) stop(ctx context.Context, kind string, id any) (float64,
 	return time.Since(start).Seconds(), true
 }
 
-// sessionAttrs returns the session-scoped attributes available on ctx. Both are
-// optional: in-process callers and transports that do not attach a session
-// simply omit them.
-func sessionAttrs(ctx context.Context) []attribute.KeyValue {
-	session := server.ClientSessionFromContext(ctx)
-	if session == nil {
-		return nil
-	}
+// contextAttrs returns the session- and request-scoped attributes available on
+// ctx. Both are optional: in-process callers and transports that do not attach
+// a session simply omit the session ID, and requests without _meta omit the
+// protocol version.
+func contextAttrs(ctx context.Context) []attribute.KeyValue {
 	var attrs []attribute.KeyValue
-	if id := session.SessionID(); id != "" {
-		attrs = append(attrs, attribute.String(attrSessionID, id))
-	}
-	if versioned, ok := session.(interface{ ProtocolVersion() string }); ok {
-		if version := versioned.ProtocolVersion(); version != "" {
-			attrs = append(attrs, attribute.String(attrProtocolVersion, version))
+	if session := server.ClientSessionFromContext(ctx); session != nil {
+		if id := session.SessionID(); id != "" {
+			attrs = append(attrs, attribute.String(attrSessionID, id))
 		}
+	}
+	// RequestProtocolVersion resolves the version from the request _meta first
+	// and falls back to the session, so a sessionless request still reports the
+	// version it negotiated on the wire.
+	if version := server.RequestProtocolVersion(ctx); version != "" {
+		attrs = append(attrs, attribute.String(attrProtocolVersion, version))
 	}
 	return attrs
 }

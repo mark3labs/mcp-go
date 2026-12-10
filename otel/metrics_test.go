@@ -272,6 +272,31 @@ func TestServerMetrics_RequestIDReuseAcrossSessions(t *testing.T) {
 	assert.EqualValues(t, 2, toolDurations, "both sessions should record a duration for their own request")
 }
 
+func TestServerMetrics_UnknownToolNameIsBounded(t *testing.T) {
+	reader, meter := newManualMeter(t)
+	s := server.NewMCPServer("metrics-srv", "1.0", otelmcp.WithServerMetrics(meter))
+	s.AddTool(mcp.Tool{Name: "echo"}, func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return mcp.NewToolResultText("ok"), nil
+	})
+	dispatchInitialized(t, s)
+
+	callTool(t, s, "unknown-1")
+	callTool(t, s, "unknown-2")
+
+	rm := collectMetrics(t, reader)
+	toolCalls, ok := findInt64Sum(t, rm, "mcp.tool.calls")
+	require.True(t, ok, "missing mcp.tool.calls")
+	require.Len(t, toolCalls.DataPoints, 1, "unregistered tool names must collapse into one series")
+
+	name, ok := attrString(toolCalls.DataPoints[0].Attributes, attrGenAIToolName)
+	require.True(t, ok, "missing %s", attrGenAIToolName)
+	assert.Equal(t, "unknown", name)
+
+	outcome, ok := attrString(toolCalls.DataPoints[0].Attributes, attrOutcome)
+	require.True(t, ok, "missing %s", attrOutcome)
+	assert.Equal(t, "error", outcome)
+}
+
 func TestWithServerMetrics_NilMeterIsNoop(t *testing.T) {
 	s := server.NewMCPServer("metrics-srv", "1.0", otelmcp.WithServerMetrics(nil))
 	s.AddTool(mcp.Tool{Name: "echo"}, func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
