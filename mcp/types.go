@@ -3,6 +3,7 @@
 package mcp
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -207,6 +208,33 @@ type JSONRPCMessage any
 // ProgressToken is used to associate progress notifications with the original request.
 type ProgressToken any
 
+// decodeProgressToken preserves integer tokens that cannot be represented
+// exactly as a float64. Strings and small integers keep their existing
+// representations.
+func decodeProgressToken(data []byte) (ProgressToken, error) {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	var value any
+	if err := decoder.Decode(&value); err != nil {
+		return nil, err
+	}
+	number, ok := value.(json.Number)
+	if !ok {
+		return value, nil
+	}
+	if integer, ok := integerRequestNumber(number); ok {
+		if value, ok := integer.(int64); ok && value >= minSafeInteger && value <= maxSafeInteger {
+			return float64(value), nil
+		}
+		return number, nil
+	}
+	parsed, err := number.Float64()
+	if err != nil {
+		return number, nil
+	}
+	return parsed, nil
+}
+
 // Cursor is an opaque token used to represent a cursor for pagination.
 type Cursor string
 
@@ -237,13 +265,33 @@ func (m *Meta) MarshalJSON() ([]byte, error) {
 }
 
 func (m *Meta) UnmarshalJSON(data []byte) error {
-	raw := make(map[string]any)
-	if err := json.Unmarshal(data, &raw); err != nil {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
 		return err
 	}
-	m.ProgressToken = raw["progressToken"]
-	delete(raw, "progressToken")
-	m.AdditionalFields = raw
+	if fields == nil {
+		m.ProgressToken = nil
+		m.AdditionalFields = nil
+		return nil
+	}
+	additional := make(map[string]any, len(fields))
+	m.ProgressToken = nil
+	for name, raw := range fields {
+		if name == "progressToken" {
+			token, err := decodeProgressToken(raw)
+			if err != nil {
+				return err
+			}
+			m.ProgressToken = token
+			continue
+		}
+		var value any
+		if err := json.Unmarshal(raw, &value); err != nil {
+			return err
+		}
+		additional[name] = value
+	}
+	m.AdditionalFields = additional
 	return nil
 }
 
@@ -323,6 +371,18 @@ func (p *NotificationParams) UnmarshalJSON(data []byte) error {
 	}
 	m := make(map[string]any, len(fields))
 	for name, raw := range fields {
+		if name == "progressToken" {
+			if token, err := decodeProgressToken(raw); err == nil {
+				m[name] = token
+				continue
+			}
+		}
+		if name == "_meta" {
+			if meta, err := decodeNotificationMeta(raw); err == nil {
+				m[name] = meta
+				continue
+			}
+		}
 		if name == "requestId" {
 			var id RequestId
 			if err := json.Unmarshal(raw, &id); err == nil {
@@ -349,6 +409,32 @@ func (p *NotificationParams) UnmarshalJSON(data []byte) error {
 	p.AdditionalFields = m
 
 	return nil
+}
+
+// decodeNotificationMeta decodes notification metadata while preserving integer
+// progress tokens outside the float64 safe range.
+func decodeNotificationMeta(data []byte) (map[string]any, error) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return nil, err
+	}
+	meta := make(map[string]any, len(fields))
+	for name, raw := range fields {
+		if name == "progressToken" {
+			token, err := decodeProgressToken(raw)
+			if err != nil {
+				return nil, err
+			}
+			meta[name] = token
+			continue
+		}
+		var value any
+		if err := json.Unmarshal(raw, &value); err != nil {
+			return nil, err
+		}
+		meta[name] = value
+	}
+	return meta, nil
 }
 
 type Result struct {
@@ -782,6 +868,26 @@ type ProgressNotificationParams struct {
 	// Message related to progress. This should provide relevant human-readable
 	// progress information.
 	Message string `json:"message,omitempty"`
+}
+
+// UnmarshalJSON preserves integer progress tokens outside the float64 safe range.
+func (p *ProgressNotificationParams) UnmarshalJSON(data []byte) error {
+	type paramsAlias ProgressNotificationParams
+	aux := struct {
+		ProgressToken json.RawMessage `json:"progressToken"`
+		*paramsAlias
+	}{paramsAlias: (*paramsAlias)(p)}
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	if aux.ProgressToken != nil {
+		token, err := decodeProgressToken(aux.ProgressToken)
+		if err != nil {
+			return err
+		}
+		p.ProgressToken = token
+	}
+	return nil
 }
 
 /* Pagination */
