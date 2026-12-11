@@ -1826,6 +1826,16 @@ func (h *OAuthHandler) GetAuthorizationURL(ctx context.Context, state, codeChall
 	}
 	authorizationEndpoint := metadata.AuthorizationEndpoint
 	h.metadataMu.Unlock()
+	// RFC 6749 section 3.1: the endpoint may carry a query, which must be
+	// retained, but must not carry a fragment.
+	endpointURL, err := url.Parse(authorizationEndpoint)
+	if err == nil && endpointURL.Fragment != "" {
+		err = errors.New("authorization endpoint must not include a fragment")
+	}
+	if err != nil {
+		h.credentialsMu.Unlock()
+		return "", fmt.Errorf("invalid authorization endpoint: %w", err)
+	}
 	h.mu.Lock()
 	h.expectedState = state
 	h.flowIssuer = metadata.Issuer
@@ -1833,7 +1843,9 @@ func (h *OAuthHandler) GetAuthorizationURL(ctx context.Context, state, codeChall
 	h.mu.Unlock()
 	h.credentialsMu.Unlock()
 
-	params := url.Values{}
+	// Start from the endpoint's own query. Every parameter set below replaces
+	// a key of the same name there, so none is sent twice.
+	params := endpointURL.Query()
 	params.Set("response_type", "code")
 	params.Set("client_id", transaction.clientID)
 	params.Set("redirect_uri", transaction.redirectURI)
@@ -1843,6 +1855,9 @@ func (h *OAuthHandler) GetAuthorizationURL(ctx context.Context, state, codeChall
 		params.Set("scope", strings.Join(h.config.Scopes, " "))
 	}
 
+	// Without PKCE, a challenge carried in the endpoint query has no verifier.
+	params.Del("code_challenge")
+	params.Del("code_challenge_method")
 	if transaction.pkceEnabled {
 		params.Set("code_challenge", codeChallenge)
 		params.Set("code_challenge_method", "S256")
@@ -1853,5 +1868,6 @@ func (h *OAuthHandler) GetAuthorizationURL(ctx context.Context, state, codeChall
 		params.Set("resource", resourceURL)
 	}
 
-	return authorizationEndpoint + "?" + params.Encode(), nil
+	endpointURL.RawQuery = params.Encode()
+	return endpointURL.String(), nil
 }
