@@ -1853,5 +1853,16 @@ func (h *OAuthHandler) GetAuthorizationURL(ctx context.Context, state, codeChall
 		params.Set("resource", resourceURL)
 	}
 
-	return authorizationEndpoint + "?" + params.Encode(), nil
+	// RFC 6749 §3.1: the authorization endpoint may already carry a query, so
+	// merge into it instead of appending a second "?" (or landing after a fragment).
+	endpoint, err := url.Parse(authorizationEndpoint)
+	if err != nil {
+		return "", fmt.Errorf("invalid authorization endpoint %q: %w", authorizationEndpoint, err)
+	}
+	query := endpoint.Query()
+	for key, values := range params {
+		query[key] = values
+	}
+	endpoint.RawQuery = query.Encode()
+	return endpoint.String(), nil
 }
