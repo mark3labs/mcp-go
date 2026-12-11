@@ -699,11 +699,27 @@ func (c *SSE) SendRequest(
 		delete(c.responses, idKey)
 		c.mu.Unlock()
 	}
+	deliveredBeforeStreamEnd := func() (*JSONRPCResponse, bool) {
+		if ctx.Err() != nil || postCtx.Err() == nil {
+			return nil, false
+		}
+		select {
+		case response, ok := <-responseChan:
+			if ok && response != nil {
+				return response, true
+			}
+		default:
+		}
+		return nil, false
+	}
 
 	// Send request
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		deleteResponseChan()
+		if response, ok := deliveredBeforeStreamEnd(); ok {
+			return response, nil
+		}
 		return nil, fmt.Errorf("failed to send request: %w", postErr(err))
 	}
 
@@ -713,6 +729,9 @@ func (c *SSE) SendRequest(
 
 	if err != nil {
 		deleteResponseChan()
+		if response, ok := deliveredBeforeStreamEnd(); ok {
+			return response, nil
+		}
 		return nil, fmt.Errorf("failed to read response body: %w", postErr(err))
 	}
 
@@ -763,7 +782,7 @@ func (c *SSE) SendRequest(
 		default:
 		}
 		deleteResponseChan()
-		return nil, ErrSSEStreamClosed
+		return nil, streamEndErr(streamCtx)
 	}
 
 	// Calculate response timeout
@@ -797,10 +816,19 @@ func (c *SSE) SendRequest(
 			return response, nil
 		}
 		if !c.closed.Load() && c.streamEnded.Load() {
-			return nil, ErrSSEStreamClosed
+			return nil, streamEndErr(streamCtx)
 		}
 		return nil, fmt.Errorf("connection has been closed")
 	}
+}
+
+func streamEndErr(streamCtx context.Context) error {
+	if streamCtx != nil {
+		if cause := context.Cause(streamCtx); cause != nil {
+			return cause
+		}
+	}
+	return ErrSSEStreamClosed
 }
 
 func (c *SSE) endStream(gen uint64, err error) {
