@@ -386,6 +386,7 @@ func (c *SSE) readSSE(reader io.ReadCloser, endpointChan chan struct{}, endpoint
 
 	br := bufio.NewReader(reader)
 	var event, data string
+	var hasData bool
 
 	// end handles the stream ending with err.
 	end := func(err error) {
@@ -396,9 +397,10 @@ func (c *SSE) readSSE(reader io.ReadCloser, endpointChan chan struct{}, endpoint
 			return
 		}
 		if err == io.EOF {
-			// Process any pending event before exit
+			// Process any non-empty pending event before exit (preserving
+			// existing EOF behavior without dispatching unterminated empty data:).
 			if data != "" {
-				// If no event type is specified, use empty string (default event type)
+				// If no event type is specified, use "message" (default event type)
 				if event == "" {
 					event = "message"
 				}
@@ -429,13 +431,14 @@ func (c *SSE) readSSE(reader io.ReadCloser, endpointChan chan struct{}, endpoint
 		line = strings.TrimRight(line, "\r\n")
 		if line == "" {
 			// Empty line means end of event
-			if data != "" {
-				// If no event type is specified, use empty string (default event type)
+			if hasData {
+				// If no event type is specified, use "message" (default event type)
 				if event == "" {
 					event = "message"
 				}
 				c.handleSSEEvent(event, data, endpointChan, endpointOnce)
 				data = ""
+				hasData = false
 			}
 			// The event type resets on every dispatch, even one with no
 			// data, so it cannot leak into the next event.
@@ -446,9 +449,10 @@ func (c *SSE) readSSE(reader io.ReadCloser, endpointChan chan struct{}, endpoint
 		field, value, _ := strings.Cut(line, ":")
 		switch field {
 		case "event":
-			event = strings.TrimSpace(value)
+			event = strings.TrimPrefix(value, " ")
 		case "data":
-			data = appendSSEData(data, value)
+			data = appendSSEData(data, value, hasData)
+			hasData = true
 			if c.maxMessageBytes > 0 && int64(len(data)) > c.maxMessageBytes {
 				end(ErrMessageTooLarge)
 				return
@@ -460,16 +464,16 @@ func (c *SSE) readSSE(reader io.ReadCloser, endpointChan chan struct{}, endpoint
 // appendSSEData joins the value of an SSE "data:" field onto any data already
 // accumulated for the current event. Per the Server-Sent Events specification,
 // a single event may carry multiple "data:" lines and they must be
-// concatenated with a newline. The previous implementation overwrote the
-// buffer on every line, silently truncating multi-line payloads to their final
-// line and corrupting JSON-RPC messages that span more than one data line.
+// concatenated with a newline, including when earlier "data:" lines in the
+// same event carried an empty value (hasData reports whether a "data:" field
+// has already been seen for the current event).
 //
 // Only a single optional leading space after "data:" is removed, as the spec
 // requires; any other leading or trailing whitespace in the value is
 // significant and preserved.
-func appendSSEData(existing, line string) string {
+func appendSSEData(existing, line string, hasData bool) string {
 	value := strings.TrimPrefix(line, " ")
-	if existing == "" {
+	if !hasData {
 		return value
 	}
 	return existing + "\n" + value
@@ -480,6 +484,10 @@ func appendSSEData(existing, line string) string {
 func (c *SSE) handleSSEEvent(event, data string, endpointChan chan struct{}, endpointOnce *sync.Once) {
 	switch event {
 	case "endpoint":
+		if data == "" {
+			c.logger.Error("Endpoint event has no URI")
+			return
+		}
 		endpoint, err := c.baseURL.Parse(data)
 		if err != nil {
 			c.logger.Error("Error parsing endpoint URL", "err", err)
