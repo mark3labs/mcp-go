@@ -49,6 +49,11 @@ type resumableStream struct {
 	// response) has been recorded; a stream resumed after that point is
 	// replayed and closed.
 	closed bool
+	// terminated is set when the session has been cleaned up (DELETE, idle
+	// sweep, Shutdown) and its stored events purged. A detached handler still
+	// unwinding must not record anything more, or it would recreate the purged
+	// event log.
+	terminated bool
 }
 
 // resumableConn is one attached connection's write side. Events are handed to
@@ -98,6 +103,13 @@ func (st *resumableStream) deliver(ctx context.Context, message any, last bool) 
 	}
 
 	st.mu.Lock()
+	if st.terminated {
+		// The session was purged; recording again would resurrect its event
+		// log. A connection drop does not reach here (it does not terminate
+		// the session) — only session teardown sets this.
+		st.mu.Unlock()
+		return
+	}
 	eventID, err := st.server.eventStore.StoreEvent(ctx, st.sessionID, st.id, data)
 	if err != nil {
 		// Recording failed; deliver live without an ID rather than dropping.
@@ -475,6 +487,7 @@ func (s *StreamableHTTPServer) cleanupResumableState(ctx context.Context, sessio
 		st := value.(*resumableStream)
 		if st.sessionID == sessionID {
 			st.mu.Lock()
+			st.terminated = true
 			st.detachLocked()
 			st.mu.Unlock()
 			s.resumableStreams.Delete(key)
