@@ -560,8 +560,8 @@ func (s *SSEServer) handleSSE(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 	}
 
-	flusher, ok := w.(http.Flusher)
-	if !ok {
+	flush := resolveFlusher(w)
+	if flush == nil {
 		http.Error(w, "Streaming unsupported", http.StatusInternalServerError)
 		return
 	}
@@ -674,7 +674,7 @@ func (s *SSEServer) handleSSE(w http.ResponseWriter, r *http.Request) {
 		endpoint += "&" + r.URL.RawQuery
 	}
 	fmt.Fprintf(w, "event: endpoint\ndata: %s\r\n\r\n", endpoint)
-	flusher.Flush()
+	flush()
 
 	// Main event loop - this runs in the HTTP handler goroutine
 	for {
@@ -682,7 +682,7 @@ func (s *SSEServer) handleSSE(w http.ResponseWriter, r *http.Request) {
 		case event := <-session.eventQueue:
 			// Write the event to the response
 			fmt.Fprint(w, event)
-			flusher.Flush()
+			flush()
 		case <-r.Context().Done():
 			session.closeDone()
 			return

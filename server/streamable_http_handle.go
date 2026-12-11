@@ -116,16 +116,15 @@ type HTTPResponseWriter interface {
 // httpResponseWriterAdapter adapts an http.ResponseWriter to
 // HTTPResponseWriter. Streaming support is detected via http.Flusher.
 type httpResponseWriterAdapter struct {
-	w       http.ResponseWriter
-	flusher http.Flusher // nil when underlying writer cannot stream
+	w     http.ResponseWriter
+	flush func()
 }
 
 func newHTTPResponseWriterAdapter(w http.ResponseWriter) *httpResponseWriterAdapter {
-	a := &httpResponseWriterAdapter{w: w}
-	if f, ok := w.(http.Flusher); ok {
-		a.flusher = f
+	return &httpResponseWriterAdapter{
+		w:     w,
+		flush: resolveFlusher(w),
 	}
-	return a
 }
 
 func (a *httpResponseWriterAdapter) Header() http.Header         { return a.w.Header() }
@@ -133,8 +132,8 @@ func (a *httpResponseWriterAdapter) WriteHeader(status int)      { a.w.WriteHead
 func (a *httpResponseWriterAdapter) Write(p []byte) (int, error) { return a.w.Write(p) }
 
 func (a *httpResponseWriterAdapter) Flush() {
-	if a.flusher != nil {
-		a.flusher.Flush()
+	if a.flush != nil {
+		a.flush()
 	}
 }
 
@@ -145,7 +144,29 @@ func (a *httpResponseWriterAdapter) SetWriteDeadline(t time.Time) error {
 	return http.NewResponseController(a.w).SetWriteDeadline(t)
 }
 
-func (a *httpResponseWriterAdapter) CanStream() bool { return a.flusher != nil }
+func (a *httpResponseWriterAdapter) CanStream() bool { return a.flush != nil }
+
+const maxResponseWriterUnwrapDepth = 64
+
+func resolveFlusher(w http.ResponseWriter) func() {
+	cur := w
+	for range maxResponseWriterUnwrapDepth {
+		if cur == nil {
+			return nil
+		}
+		switch t := cur.(type) {
+		case interface{ FlushError() error }:
+			return func() { _ = t.FlushError() }
+		case http.Flusher:
+			return t.Flush
+		case interface{ Unwrap() http.ResponseWriter }:
+			cur = t.Unwrap()
+		default:
+			return nil
+		}
+	}
+	return nil
+}
 
 // httpErrorTextHeader sets the conventional headers for plain-text HTTP
 // errors, matching net/http's http.Error behavior for response writers that
