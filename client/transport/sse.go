@@ -729,8 +729,10 @@ func (c *SSE) SendRequest(
 
 	if err != nil {
 		deleteResponseChan()
-		if response, ok := deliveredBeforeStreamEnd(); ok {
-			return response, nil
+		if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusAccepted {
+			if response, ok := deliveredBeforeStreamEnd(); ok {
+				return response, nil
+			}
 		}
 		return nil, fmt.Errorf("failed to read response body: %w", postErr(err))
 	}

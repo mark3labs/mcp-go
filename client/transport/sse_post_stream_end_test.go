@@ -213,3 +213,47 @@ func TestSSEStreamEndKeepsResponseDeliveredDuringPost(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, resp)
 }
+
+func TestSSEStreamEndKeepsRejectedPostFailing(t *testing.T) {
+	posted := make(chan struct{})
+	release := make(chan struct{})
+	var postedOnce sync.Once
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = io.WriteString(w, "partial")
+			w.(http.Flusher).Flush()
+			postedOnce.Do(func() { close(posted) })
+			select {
+			case <-release:
+			case <-r.Context().Done():
+			}
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "event: endpoint\ndata: /messages\n\n")
+		w.(http.Flusher).Flush()
+		select {
+		case <-posted:
+		case <-r.Context().Done():
+			return
+		}
+		_, _ = io.WriteString(w, "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}\n\n")
+		w.(http.Flusher).Flush()
+	}))
+	t.Cleanup(func() {
+		close(release)
+		srv.Close()
+	})
+
+	tr, err := NewSSE(srv.URL, WithEndpointTimeout(time.Second))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = tr.Close() })
+	require.NoError(t, tr.Start(t.Context()))
+
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	resp, err := tr.SendRequest(ctx, JSONRPCRequest{JSONRPC: mcp.JSONRPC_VERSION, ID: mcp.NewRequestId(int64(1)), Method: "ping"})
+	require.Error(t, err)
+	assert.Nil(t, resp)
+}
