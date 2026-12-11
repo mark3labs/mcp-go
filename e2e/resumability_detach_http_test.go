@@ -24,6 +24,11 @@ import (
 // an emitter that never looks at ctx and run one request at a time, so they do
 // not exercise either effect of the handler context being cancelled with the
 // connection.
+//
+// To stay deterministic they drive the handler past the disconnect explicitly:
+// the "await-disconnect" command blocks the handler on server.ClientDisconnected
+// until the connection is actually observed as gone, so the assertions always
+// run against execution that continued after the drop.
 
 // startCtxAwareServer builds a server whose "emitter" tool respects its
 // context: it streams a notification per command and returns the error if the
@@ -37,16 +42,27 @@ func startCtxAwareServer(t *testing.T, store server.EventStore) (*server.MCPServ
 	closeCmds := sync.OnceFunc(func() { close(cmds) })
 
 	mcpServer.AddTool(mcp.NewTool("emitter"), func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		disconnected := server.ClientDisconnected(ctx)
 		for {
 			select {
 			case <-ctx.Done():
 				return nil, ctx.Err()
 			case cmd, ok := <-cmds:
-				if !ok || cmd == "return" {
+				switch {
+				case !ok || cmd == "return":
 					return mcp.NewToolResultText("done"), nil
-				}
-				if err := mcpServer.SendNotificationToClient(ctx, "notifications/message", map[string]any{"data": cmd}); err != nil {
-					return nil, fmt.Errorf("send notification: %w", err)
+				case cmd == "await-disconnect":
+					// Block until the client connection is actually gone, so
+					// the commands that follow are handled after the drop.
+					select {
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					case <-disconnected:
+					}
+				default:
+					if err := mcpServer.SendNotificationToClient(ctx, "notifications/message", map[string]any{"data": cmd}); err != nil {
+						return nil, fmt.Errorf("send notification: %w", err)
+					}
 				}
 			}
 		}
@@ -88,11 +104,15 @@ func startRoutedServer(t *testing.T, store server.EventStore) (*server.MCPServer
 		func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			tag := req.GetString("tag", "")
 			for cmd := range getCh(tag) {
-				if cmd == "return" {
-					break
-				}
-				if err := mcpServer.SendNotificationToClient(ctx, "notifications/message", map[string]any{"data": cmd}); err != nil {
-					return nil, fmt.Errorf("send notification: %w", err)
+				switch cmd {
+				case "return":
+					return mcp.NewToolResultText("done-" + tag), nil
+				case "await-disconnect":
+					<-server.ClientDisconnected(ctx)
+				default:
+					if err := mcpServer.SendNotificationToClient(ctx, "notifications/message", map[string]any{"data": cmd}); err != nil {
+						return nil, fmt.Errorf("send notification: %w", err)
+					}
 				}
 			}
 			return mcp.NewToolResultText("done-" + tag), nil
@@ -155,7 +175,10 @@ func TestResumability_InterruptedCtxAwareRequestSucceeds(t *testing.T) {
 	require.NotEmpty(t, evP1.id)
 	require.Equal(t, "p1", notificationData(t, evP1.data))
 
-	// Drop the connection mid-request, then let the handler finish its work.
+	// Park the handler until the drop is observed, then drop the connection.
+	// The handler respects its context, so before the fix it is cancelled here
+	// and only "context canceled" is recorded; it must instead keep running.
+	cmds <- "await-disconnect"
 	cancelPost()
 	cmds <- "p2"
 	cmds <- "return"
@@ -183,14 +206,15 @@ func TestResumability_BrokenStreamDoesNotReroute(t *testing.T) {
 	_, ts, send := startRoutedServer(t, store)
 	sid := initSession(t, ts)
 
-	// A: one live notification, then its connection drops. The tool keeps
-	// running (it ignores ctx), so it goes on emitting while disconnected.
+	// A: one live notification, then its connection drops. The tool ignores
+	// ctx and waits for the drop, so it goes on emitting while disconnected.
 	respChA, cancelA := startToolCallArgs(t, ts, sid, 1, "emitter", `{"tag":"A"}`)
 	send("A", "a1")
 	respA := waitResponse(t, respChA)
 	brA := bufio.NewReader(respA.Body)
 	evA1 := requireEvent(t, brA)
 	require.Equal(t, "a1", notificationData(t, evA1.data))
+	send("A", "await-disconnect")
 	cancelA()
 
 	// B: a second call on the same session, kept live throughout.

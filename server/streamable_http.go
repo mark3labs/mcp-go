@@ -730,6 +730,22 @@ func (s *StreamableHTTPServer) CloseSessions(ctx context.Context) {
 
 // --- internal methods ---
 
+// clientDisconnectKey carries a channel closed when the client connection for
+// the current request goes away.
+type clientDisconnectKey struct{}
+
+// ClientDisconnected returns a channel that is closed when the client
+// connection carrying the current request has gone away. For a resumable
+// request (an event store is configured and the protocol predates 2026-07-28)
+// the handler's context is deliberately not cancelled when the connection
+// drops, because the client may resume the stream with Last-Event-ID; a
+// handler that wants to stop optional work when the client leaves can select
+// on this channel instead. It is nil outside a Streamable HTTP POST handler.
+func ClientDisconnected(ctx context.Context) <-chan struct{} {
+	ch, _ := ctx.Value(clientDisconnectKey{}).(<-chan struct{})
+	return ch
+}
+
 func (s *StreamableHTTPServer) handlePost(w HTTPResponseWriter, r *HTTPRequest) {
 	// post request carry request/notification message
 
@@ -940,10 +956,16 @@ func (s *StreamableHTTPServer) handlePost(w HTTPResponseWriter, r *HTTPRequest) 
 
 	// For non-initialize requests, try to reuse existing registered session
 	var session *streamableHttpSession
+	// managed reports whether this session is tracked by the server, so that
+	// its termination (DELETE, the idle sweeper, Shutdown) is sure to close
+	// session.done. An ephemeral session created below is untracked, so
+	// nothing would ever close its done.
+	managed := false
 	if !isInitializeRequest && !era.modern {
 		if sessionValue, ok := s.server.sessions.Load(sessionID); ok {
 			if existingSession, ok := sessionValue.(*streamableHttpSession); ok {
 				session = existingSession
+				managed = true
 			}
 		}
 	}
@@ -954,6 +976,7 @@ func (s *StreamableHTTPServer) handlePost(w HTTPResponseWriter, r *HTTPRequest) 
 		if sessionInterface, exists := s.activeSessions.Load(sessionID); exists {
 			if persistentSession, ok := sessionInterface.(*streamableHttpSession); ok {
 				session = persistentSession
+				managed = true
 			}
 		}
 	}
@@ -993,8 +1016,13 @@ func (s *StreamableHTTPServer) handlePost(w HTTPResponseWriter, r *HTTPRequest) 
 	// idle sweep, Shutdown) or when this handler returns. notifications/cancelled
 	// still cancels the request, since startRequest wraps this context with its
 	// own cancel keyed in inflightCancels.
+	//
+	// Only detach when the session is tracked: session.done is then sure to be
+	// closed, so the detached context cannot outlive every cancellation path.
+	// An ephemeral session has no such lifecycle, so there a dropped
+	// connection keeps cancelling the handler, as before.
 	reqCtx := connCtx
-	if resumable {
+	if resumable && managed {
 		var cancelReq context.CancelFunc
 		reqCtx, cancelReq = context.WithCancel(context.WithoutCancel(connCtx))
 		defer cancelReq()
@@ -1013,6 +1041,10 @@ func (s *StreamableHTTPServer) handlePost(w HTTPResponseWriter, r *HTTPRequest) 
 	if s.contextFunc != nil {
 		ctx = s.contextFunc(ctx, r.asHTTPRequest())
 	}
+	// Expose the client-connection liveness so a handler can react to the
+	// client going away even when a resumable request's own context is not
+	// cancelled by it (see ClientDisconnected).
+	ctx = context.WithValue(ctx, clientDisconnectKey{}, connCtx.Done())
 	// Stopping subscription work must still allow its completion response
 	// while the underlying HTTP request remains connected. responseCtx tracks
 	// the connection, not the (possibly detached) handler context.
