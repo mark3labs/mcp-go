@@ -54,6 +54,8 @@ type SSE struct {
 	closed           atomic.Bool
 	streamEnded      atomic.Bool
 	streamGen        atomic.Uint64
+	streamCtx        context.Context
+	streamCancel     context.CancelCauseFunc
 	cancelSSEStream  context.CancelFunc
 	protocolVersion  atomic.Value // string
 	onConnectionLost func(error)
@@ -341,9 +343,15 @@ func (c *SSE) start(ctx context.Context) error {
 		return fmt.Errorf("unexpected status code: %d", resp.StatusCode)
 	}
 
+	streamCtx, streamCancel := context.WithCancelCause(context.Background())
 	c.mu.Lock()
 	gen := c.streamGen.Add(1)
 	c.streamEnded.Store(false)
+	if c.streamCancel != nil {
+		c.streamCancel(ErrSSEStreamClosed)
+	}
+	c.streamCtx = streamCtx
+	c.streamCancel = streamCancel
 	c.mu.Unlock()
 	go c.readSSEGen(resp.Body, gen, endpointChan, endpointOnce)
 
@@ -417,7 +425,7 @@ func (c *SSE) readSSEGen(reader io.ReadCloser, gen uint64, endpointChan chan str
 				c.handleSSEEvent(event, data, endpointChan, endpointOnce)
 			}
 		}
-		c.endStream(gen)
+		c.endStream(gen, err)
 		c.connectionLostMu.RLock()
 		handler := c.onConnectionLost
 		c.connectionLostMu.RUnlock()
@@ -668,7 +676,24 @@ func (c *SSE) SendRequest(
 	responseChan := make(chan *JSONRPCResponse, 1)
 	c.mu.Lock()
 	c.responses[idKey] = responseChan
+	streamCtx := c.streamCtx
 	c.mu.Unlock()
+
+	postCtx, cancelPost := context.WithCancelCause(ctx)
+	defer cancelPost(nil)
+	if streamCtx != nil {
+		stop := context.AfterFunc(streamCtx, func() {
+			cancelPost(context.Cause(streamCtx))
+		})
+		defer stop()
+	}
+	req = req.WithContext(postCtx)
+	postErr := func(err error) error {
+		if ctx.Err() == nil && postCtx.Err() != nil {
+			return context.Cause(postCtx)
+		}
+		return err
+	}
 	deleteResponseChan := func() {
 		c.mu.Lock()
 		delete(c.responses, idKey)
@@ -679,7 +704,7 @@ func (c *SSE) SendRequest(
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		deleteResponseChan()
-		return nil, fmt.Errorf("failed to send request: %w", err)
+		return nil, fmt.Errorf("failed to send request: %w", postErr(err))
 	}
 
 	// Drain any outstanding io; the body is only used to report an error.
@@ -688,7 +713,7 @@ func (c *SSE) SendRequest(
 
 	if err != nil {
 		deleteResponseChan()
-		return nil, fmt.Errorf("failed to read response body: %w", err)
+		return nil, fmt.Errorf("failed to read response body: %w", postErr(err))
 	}
 
 	// Check if we got an error response
@@ -778,13 +803,20 @@ func (c *SSE) SendRequest(
 	}
 }
 
-func (c *SSE) endStream(gen uint64) {
+func (c *SSE) endStream(gen uint64, err error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.streamGen.Load() != gen {
 		return
 	}
 	c.streamEnded.Store(true)
+	if c.streamCancel != nil {
+		cause := ErrSSEStreamClosed
+		if err != nil {
+			cause = fmt.Errorf("%w: %w", ErrSSEStreamClosed, err)
+		}
+		c.streamCancel(cause)
+	}
 	c.closePendingLocked()
 }
 

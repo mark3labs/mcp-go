@@ -120,7 +120,7 @@ func TestSSEStaleStreamEndKeepsNewerPending(t *testing.T) {
 	ch := make(chan *JSONRPCResponse, 1)
 	c.responses["1"] = ch
 
-	c.endStream(stale)
+	c.endStream(stale, nil)
 	select {
 	case _, ok := <-ch:
 		t.Fatalf("pending request failed by a stale stream end (ok=%v)", ok)
@@ -128,7 +128,7 @@ func TestSSEStaleStreamEndKeepsNewerPending(t *testing.T) {
 	}
 	assert.False(t, c.streamEnded.Load())
 
-	c.endStream(current)
+	c.endStream(current, nil)
 	_, ok := <-ch
 	assert.False(t, ok)
 	assert.True(t, c.streamEnded.Load())
