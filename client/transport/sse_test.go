@@ -230,25 +230,39 @@ func TestAppendSSEData(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			data := ""
-			hasData := false
+			var data sseData
 			for _, line := range tt.lines {
-				data = appendSSEData(data, line, hasData)
-				hasData = true
+				data.append(line)
 			}
-			require.Equal(t, tt.want, data)
+			require.Equal(t, tt.want, data.value)
 		})
 	}
 
 	// The reassembled multi-line JSON-RPC payload must still be valid JSON.
-	data := ""
-	hasData := false
+	var data sseData
 	for _, line := range []string{` {"jsonrpc":"2.0",`, ` "id":1,`, ` "result":{"ok":true}}`} {
-		data = appendSSEData(data, line, hasData)
-		hasData = true
+		data.append(line)
 	}
 	var msg map[string]any
-	require.NoError(t, json.Unmarshal([]byte(data), &msg))
+	require.NoError(t, json.Unmarshal([]byte(data.value), &msg))
+}
+
+func BenchmarkSSEData(b *testing.B) {
+	line := strings.Repeat("x", 64)
+	for _, n := range []int{1, 16, 128, 512} {
+		b.Run(fmt.Sprintf("%d-lines", n), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				var data sseData
+				for range n {
+					data.append(line)
+				}
+				if len(data.value) != n*(len(line)+1)-1 {
+					b.Fatal("unexpected event length")
+				}
+			}
+		})
+	}
 }
 
 func TestSSE(t *testing.T) {
