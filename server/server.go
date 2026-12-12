@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"log/slog"
 	"maps"
 	"slices"
@@ -44,6 +45,7 @@ type resourceTemplateEntry struct {
 type taskEntry struct {
 	task       mcp.Task
 	sessionID  string
+	stdioOwner *stdioListener     // The session ID alone is reused across Listen calls.
 	toolName   string             // Name of the tool that created this task
 	createdAt  time.Time          // When the task was created (for metrics)
 	result     any                // The actual result once completed
@@ -2591,9 +2593,49 @@ func (s *MCPServer) handleTaskAugmentedToolCall(
 // newDetachedTaskContext returns the context a task runs under. It keeps the
 // values of ctx but not its cancellation: ctx belongs to the tools/call request,
 // which ends as soon as the CreateTaskResult is returned. The task is cancelled
-// only through the returned cancel func, which tasks/cancel and TTL expiry call.
+// only through the returned cancel func, which tasks/cancel, TTL expiry and the
+// shutdown of the transport that started the task call.
 func newDetachedTaskContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	return context.WithCancel(context.WithoutCancel(ctx))
+}
+
+// taskLifetimeKey is the context key for a context that ends when the
+// transport serving a request shuts down. Each transport sets its own, so a
+// task is cancelled with the transport that started it and not with another
+// transport serving the same MCPServer.
+type taskLifetimeKey struct{}
+
+// withTaskLifetime returns a copy of ctx under which started tasks are
+// cancelled when lifetime ends.
+func withTaskLifetime(ctx, lifetime context.Context) context.Context {
+	return context.WithValue(ctx, taskLifetimeKey{}, lifetime)
+}
+
+// cancelTaskOnShutdown cancels entry, as tasks/cancel does, once the lifetime
+// set on ctx by withTaskLifetime ends. A worker calls the returned stop func
+// when its handler returns. A nil stop means shutdown already cancelled the
+// entry and the worker must skip its handler.
+func (s *MCPServer) cancelTaskOnShutdown(ctx context.Context, entry *taskEntry) (stop func() bool) {
+	lifetime, ok := ctx.Value(taskLifetimeKey{}).(context.Context)
+	if !ok {
+		return func() bool { return false }
+	}
+	hookCtx := context.WithoutCancel(ctx)
+	cancel := func() {
+		// AfterFunc runs outside the worker's recovery. The worker starts
+		// after createTask returns, so cancellation hooks run inline here.
+		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("mcp-go: panic cancelling task %s on shutdown: %v", entry.task.TaskId, r)
+			}
+		}()
+		_ = s.cancelTaskEntry(hookCtx, entry, "Task cancelled by server shutdown")
+	}
+	if lifetime.Err() != nil {
+		cancel()
+		return nil
+	}
+	return context.AfterFunc(lifetime, cancel)
 }
 
 // executeTaskTool executes a task tool handler asynchronously.
@@ -2627,6 +2669,11 @@ func (s *MCPServer) executeTaskTool(
 		_ = s.cancelTaskEntry(context.WithoutCancel(ctx), entry, context.Canceled.Error())
 		return
 	}
+	stop := s.cancelTaskOnShutdown(ctx, entry)
+	if stop == nil {
+		return
+	}
+	defer stop()
 
 	// Execute the task tool handler
 	result, err := taskTool.Handler(taskCtx, request)
@@ -2725,6 +2772,11 @@ func (s *MCPServer) executeRegularToolAsTask(
 		_ = s.cancelTaskEntry(context.WithoutCancel(ctx), entry, context.Canceled.Error())
 		return
 	}
+	stop := s.cancelTaskOnShutdown(ctx, entry)
+	if stop == nil {
+		return
+	}
+	defer stop()
 
 	// Execute the regular tool handler with middleware applied
 	finalHandler := regularTool.Handler
@@ -3106,6 +3158,7 @@ func (s *MCPServer) createTask(ctx context.Context, taskID string, toolName stri
 		createdAt: createdAt,
 		done:      make(chan struct{}),
 	}
+	entry.stdioOwner, _ = ClientSessionFromContext(ctx).(*stdioListener)
 
 	// Single critical section for check + increment + insert
 	s.tasksMu.Lock()
@@ -3295,7 +3348,7 @@ func (s *MCPServer) completeTask(entry *taskEntry, result any, err error) {
 	s.tasksMu.Unlock()
 
 	// Send task status notification
-	s.sendTaskStatusNotification(entry.sessionID, task)
+	s.sendTaskStatusNotification(entry, task)
 
 	// Fire task hooks, after the created hook if it is still running
 	if s.taskHooks != nil {
@@ -3350,7 +3403,7 @@ func (s *MCPServer) cancelTaskEntry(ctx context.Context, entry *taskEntry, messa
 	if cancel != nil {
 		cancel()
 	}
-	s.sendTaskStatusNotification(entry.sessionID, task)
+	s.sendTaskStatusNotification(entry, task)
 	if s.taskHooks != nil {
 		// After the created hook, if it is still running.
 		s.fireTaskHook(ctx, entry, func(ctx context.Context) { s.taskHooks.taskCancelled(ctx, metrics) })
@@ -3391,8 +3444,18 @@ func (s *MCPServer) scheduleTaskCleanup(taskID string, expected *taskEntry, ttlM
 }
 
 // sendTaskStatusNotification sends task status only to its originating session.
-func (s *MCPServer) sendTaskStatusNotification(sessionID string, task mcp.Task) {
-	if sessionID == "" {
+func (s *MCPServer) sendTaskStatusNotification(entry *taskEntry, task mcp.Task) {
+	if entry.sessionID == "" {
+		return
+	}
+	// Resolve the destination once. Even if Listen returns after this lookup,
+	// the selected queue belongs to the original listener.
+	value, _ := s.sessions.Load(entry.sessionID)
+	session, ok := value.(ClientSession)
+	if !ok || !session.Initialized() {
+		return
+	}
+	if listener, _ := session.(*stdioListener); listener != entry.stdioOwner {
 		return
 	}
 
@@ -3414,7 +3477,7 @@ func (s *MCPServer) sendTaskStatusNotification(sessionID string, task mcp.Task) 
 		taskMap["pollInterval"] = *task.PollInterval
 	}
 
-	_ = s.SendNotificationToSpecificClient(sessionID, mcp.MethodNotificationTasksStatus, taskMap)
+	_ = s.sendSessionNotification(session, mcp.MethodNotificationTasksStatus, taskMap)
 }
 
 // getSessionID extracts the session ID from the context.
