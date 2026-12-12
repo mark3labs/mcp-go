@@ -107,6 +107,8 @@ func (p *taskShutdownProbe) requireCancelledStatus(t *testing.T, s *MCPServer) {
 	assert.Empty(t, p.cancelled, "cancel hook must run once")
 }
 
+// TestTaskShutdownRecoversFromCancelHookPanic checks that a hook panic on the
+// shutdown goroutine leaves the task cancelled and the server running.
 func TestTaskShutdownRecoversFromCancelHookPanic(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s, probe := newTaskShutdownServer(true)
@@ -128,6 +130,8 @@ func TestTaskShutdownRecoversFromCancelHookPanic(t *testing.T) {
 	})
 }
 
+// TestStreamableHTTPShutdownCancelsTasks covers both session-based and
+// sessionless requests, including regular tools invoked as tasks.
 func TestStreamableHTTPShutdownCancelsTasks(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -196,6 +200,8 @@ func TestStreamableHTTPTaskStartedAfterShutdownIsCancelled(t *testing.T) {
 	}
 }
 
+// TestSSEShutdownCancelsTasks checks that shutdown reaches the running task
+// even after the POST that started it has returned HTTP 202.
 func TestSSEShutdownCancelsTasks(t *testing.T) {
 	for _, taskTool := range []bool{true, false} {
 		name := "regular tool"
@@ -233,6 +239,8 @@ func TestSSEShutdownCancelsTasks(t *testing.T) {
 	}
 }
 
+// TestStdioListenEndCancelsTasks checks that EOF cancels a listener's tasks
+// without delivering their status to the next listener.
 func TestStdioListenEndCancelsTasks(t *testing.T) {
 	for _, taskTool := range []bool{true, false} {
 		name := "regular tool"
