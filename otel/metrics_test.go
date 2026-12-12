@@ -242,8 +242,8 @@ func TestServerMetrics_RequestIDReuseAcrossSessions(t *testing.T) {
 
 	// A bounded rendezvous: each handler blocks until both have entered, so the
 	// two requests are guaranteed to be in flight at the same time. Without it
-	// a session-agnostic timer key would also produce two observations, and the
-	// test would pass without exercising the collision.
+	// a timer key that ignored the session would also produce two observations,
+	// and the test would pass without exercising the collision.
 	entered := make(chan struct{}, 2)
 	release := make(chan struct{})
 	var releaseOnce sync.Once
@@ -252,8 +252,8 @@ func TestServerMetrics_RequestIDReuseAcrossSessions(t *testing.T) {
 	// cannot hang the test.
 	t.Cleanup(unblock)
 	// A timeout means the requests never overlapped, which invalidates the
-	// assertion below: a regression that drops the session ID from requestKey
-	// would still record two durations if the calls ran one after the other.
+	// assertion below: a regression that keyed timers by request ID alone would
+	// still record two durations if the calls ran one after the other.
 	var rendezvousFailed atomic.Bool
 
 	s.AddTool(mcp.Tool{Name: "echo"}, func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -300,6 +300,85 @@ func TestServerMetrics_RequestIDReuseAcrossSessions(t *testing.T) {
 		}
 	}
 	assert.EqualValues(t, 2, toolDurations, "both sessions should record a duration for their own request")
+}
+
+// TestServerMetrics_SessionlessRequestIDReuse covers concurrent requests that
+// share a JSON-RPC id and have no session. The server reserves an id only for
+// callers that have a session, so both requests are dispatched. Keying timers
+// by session and id made the second start overwrite the first, and the pair
+// recorded two calls but a single duration.
+func TestServerMetrics_SessionlessRequestIDReuse(t *testing.T) {
+	reader, meter := newManualMeter(t)
+	s := server.NewMCPServer("metrics-srv", "1.0", otelmcp.WithServerMetrics(meter))
+
+	// Same bounded rendezvous as above: both calls must be in flight at once
+	// for the test to exercise the collision.
+	entered := make(chan struct{}, 2)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(unblock)
+	var rendezvousFailed atomic.Bool
+
+	s.AddTool(mcp.Tool{Name: "echo"}, func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		entered <- struct{}{}
+		if len(entered) == 2 {
+			unblock()
+		}
+		select {
+		case <-release:
+		case <-time.After(5 * time.Second):
+			rendezvousFailed.Store(true)
+		}
+		return mcp.NewToolResultText("ok"), nil
+	})
+	dispatchInitialized(t, s)
+
+	body := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{}}}`)
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	// No session: both requests are dispatched under the same id.
+	go func() {
+		defer wg.Done()
+		s.HandleMessage(t.Context(), body)
+	}()
+	go func() {
+		defer wg.Done()
+		s.HandleMessage(t.Context(), body)
+	}()
+	wg.Wait()
+	require.False(t, rendezvousFailed.Load(),
+		"rendezvous timed out: the requests never overlapped, so this test cannot prove per-invocation timing")
+
+	rm := collectMetrics(t, reader)
+
+	toolCalls, ok := findInt64Sum(t, rm, "mcp.tool.calls")
+	require.True(t, ok, "missing mcp.tool.calls")
+	var calls int64
+	for _, dp := range toolCalls.DataPoints {
+		calls += dp.Value
+	}
+	assert.EqualValues(t, 2, calls, "both requests should be counted")
+
+	toolDuration, ok := findFloat64Histogram(t, rm, "mcp.tool.duration")
+	require.True(t, ok, "missing mcp.tool.duration")
+	var toolDurations uint64
+	for _, dp := range toolDuration.DataPoints {
+		toolDurations += dp.Count
+	}
+	assert.EqualValues(t, 2, toolDurations, "each invocation must record its own duration")
+
+	requestDuration, ok := findFloat64Histogram(t, rm, "mcp.request.duration")
+	require.True(t, ok, "missing mcp.request.duration")
+	var requestDurations uint64
+	for _, dp := range requestDuration.DataPoints {
+		method, _ := attrString(dp.Attributes, attrMethodName)
+		if method == string(mcp.MethodToolsCall) {
+			requestDurations += dp.Count
+		}
+	}
+	assert.EqualValues(t, 2, requestDurations, "each invocation must record its own request duration")
 }
 
 func TestServerMetrics_UnknownToolNameIsBounded(t *testing.T) {

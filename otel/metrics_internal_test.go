@@ -15,13 +15,14 @@ import (
 )
 
 func TestRecordToolClearsTimerBeforeEmptyNameGuard(t *testing.T) {
-	m := &serverMetrics{inflight: make(map[string]time.Time)}
+	m := &serverMetrics{inflight: make(map[inflightKey]time.Time)}
 	ctx := t.Context()
+	request := &mcp.CallToolRequest{}
 
-	m.start(ctx, inflightTool, 7)
+	m.start(inflightTool, request)
 	require.Len(t, m.inflight, 1, "expected 1 in-flight entry")
 
-	m.recordTool(ctx, 7, "", outcomeError)
+	m.recordTool(ctx, request, "", outcomeError)
 
 	assert.Empty(t, m.inflight, "empty-name call left an in-flight entry behind")
 }
@@ -111,15 +112,37 @@ func TestToolNameForError(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			m := &serverMetrics{inflight: make(map[string]time.Time)}
-			ctx := t.Context()
-			if tc.dispatch {
-				m.start(ctx, inflightTool, 7)
-			}
+			m := &serverMetrics{inflight: make(map[inflightKey]time.Time)}
 			request := &mcp.CallToolRequest{}
 			request.Params.Name = "echo"
+			if tc.dispatch {
+				m.start(inflightTool, request)
+			}
 
-			assert.Equal(t, tc.want, m.toolNameForError(ctx, 7, request, tc.err))
+			assert.Equal(t, tc.want, m.toolNameForError(request, tc.err))
+		})
+	}
+}
+
+func TestNewInflightKeyRejectsUntrackedMessages(t *testing.T) {
+	request := &mcp.CallToolRequest{}
+	var nilRequest *mcp.CallToolRequest
+
+	tests := []struct {
+		name    string
+		message any
+		want    bool
+	}{
+		{name: "parsed request is tracked", message: request, want: true},
+		{name: "nil message is not tracked", message: nil, want: false},
+		{name: "nil pointer is not tracked", message: nilRequest, want: false},
+		{name: "notification map is not tracked", message: map[string]any{"method": "notifications/x"}, want: false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			_, ok := newInflightKey(inflightTool, tc.message)
+			assert.Equal(t, tc.want, ok)
 		})
 	}
 }

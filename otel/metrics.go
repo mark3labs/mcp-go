@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
 	"sync"
 	"time"
 
@@ -50,6 +51,22 @@ const (
 	inflightTool    = "tool"
 )
 
+// inflightKey identifies one invocation of one hook family.
+//
+// The parsed request is a distinct pointer for every invocation, so keying on
+// it keeps concurrent calls apart even when they share a JSON-RPC id. Sharing
+// an id is legal: the server reserves ids only for callers that have a
+// session, so two sessionless requests may both use id 1 and both be
+// dispatched. Keying on the id alone let the second start overwrite the first,
+// and the pair then recorded two calls but a single duration.
+//
+// The kind prefix separates the generic request entry from the tool entry of
+// the same tools/call request, which share one message pointer.
+type inflightKey struct {
+	kind    string
+	message any
+}
+
 // serverMetrics records request- and tool-level metrics for an MCPServer.
 //
 // Request metrics come from the OnBeforeAny / OnSuccess / OnError hooks, which
@@ -66,7 +83,7 @@ type serverMetrics struct {
 	includeSessionID bool
 
 	mu       sync.Mutex
-	inflight map[string]time.Time
+	inflight map[inflightKey]time.Time
 }
 
 // serverMetricsConfig holds the settings a ServerMetricsOption can change.
@@ -172,20 +189,20 @@ func newServerMetrics(meter metric.Meter) (*serverMetrics, error) {
 		requestDuration: requestDuration,
 		toolCalls:       toolCalls,
 		toolDuration:    toolDuration,
-		inflight:        make(map[string]time.Time),
+		inflight:        make(map[inflightKey]time.Time),
 	}, nil
 }
 
-func (m *serverMetrics) onBeforeAny(ctx context.Context, id any, _ mcp.MCPMethod, _ any) {
-	m.start(ctx, inflightRequest, id)
+func (m *serverMetrics) onBeforeAny(_ context.Context, _ any, _ mcp.MCPMethod, message any) {
+	m.start(inflightRequest, message)
 }
 
-func (m *serverMetrics) onSuccess(ctx context.Context, id any, method mcp.MCPMethod, _ any, _ any) {
-	m.recordRequest(ctx, id, method, outcomeOK)
+func (m *serverMetrics) onSuccess(ctx context.Context, _ any, method mcp.MCPMethod, message any, _ any) {
+	m.recordRequest(ctx, message, method, outcomeOK)
 }
 
-func (m *serverMetrics) onError(ctx context.Context, id any, method mcp.MCPMethod, message any, err error) {
-	m.recordRequest(ctx, id, method, outcomeError)
+func (m *serverMetrics) onError(ctx context.Context, _ any, method mcp.MCPMethod, message any, err error) {
+	m.recordRequest(ctx, message, method, outcomeError)
 	if method != mcp.MethodToolsCall {
 		return
 	}
@@ -193,7 +210,7 @@ func (m *serverMetrics) onError(ctx context.Context, id any, method mcp.MCPMetho
 	if !ok {
 		return
 	}
-	m.recordTool(ctx, id, m.toolNameForError(ctx, id, request, err), outcomeError)
+	m.recordTool(ctx, request, m.toolNameForError(request, err), outcomeError)
 }
 
 // toolNameForError bounds the tool-name dimension for a failed tools/call.
@@ -216,8 +233,8 @@ func (m *serverMetrics) onError(ctx context.Context, id any, method mcp.MCPMetho
 // INTERNAL_ERROR or the code the handler exposed, so it stays distinguishable
 // from a lookup rejection even when the handler itself returned
 // server.ErrToolNotFound.
-func (m *serverMetrics) toolNameForError(ctx context.Context, id any, request *mcp.CallToolRequest, err error) string {
-	if !m.dispatched(ctx, id) {
+func (m *serverMetrics) toolNameForError(request *mcp.CallToolRequest, err error) string {
+	if !m.dispatched(request) {
 		return toolNameUnknown
 	}
 	if lookupRejected(err) {
@@ -262,34 +279,34 @@ func lookupRejected(err error) bool {
 	return rpcErr.ToJSONRPCError().Error.Code == mcp.INVALID_PARAMS
 }
 
-func (m *serverMetrics) onBeforeCallTool(ctx context.Context, id any, _ *mcp.CallToolRequest) {
-	m.start(ctx, inflightTool, id)
+func (m *serverMetrics) onBeforeCallTool(_ context.Context, _ any, request *mcp.CallToolRequest) {
+	m.start(inflightTool, request)
 }
 
-func (m *serverMetrics) onAfterCallTool(ctx context.Context, id any, request *mcp.CallToolRequest, result any) {
+func (m *serverMetrics) onAfterCallTool(ctx context.Context, _ any, request *mcp.CallToolRequest, result any) {
 	outcome := outcomeOK
 	if toolResult, ok := result.(*mcp.CallToolResult); ok && toolResult != nil && toolResult.IsError {
 		outcome = outcomeError
 	}
+	// A nil request never started a timer, so there is nothing to clear.
 	if request == nil {
-		m.recordTool(ctx, id, "", outcome)
 		return
 	}
-	m.recordTool(ctx, id, request.Params.Name, outcome)
+	m.recordTool(ctx, request, request.Params.Name, outcome)
 }
 
 // recordRequest emits the request counter and, when a matching OnBeforeAny was
 // seen, the request duration. OnError can fire without a prior OnBeforeAny for
 // requests rejected before dispatch, in which case only the counter is
 // recorded.
-func (m *serverMetrics) recordRequest(ctx context.Context, id any, method mcp.MCPMethod, outcome string) {
+func (m *serverMetrics) recordRequest(ctx context.Context, message any, method mcp.MCPMethod, outcome string) {
 	attrs := append([]attribute.KeyValue{
 		attribute.String(attrMethod, string(method)),
 		attribute.String(attrOutcome, outcome),
 	}, m.contextAttrs(ctx)...)
 	m.requestCalls.Add(ctx, 1, metric.WithAttributes(attrs...))
 
-	if elapsed, ok := m.stop(ctx, inflightRequest, id); ok {
+	if elapsed, ok := m.stop(inflightRequest, message); ok {
 		m.requestDuration.Record(ctx, elapsed, metric.WithAttributes(attrs...))
 	}
 }
@@ -297,8 +314,8 @@ func (m *serverMetrics) recordRequest(ctx context.Context, id any, method mcp.MC
 // recordTool emits the tool counter and duration. The timer is cleared before
 // the empty-name guard so a parsed call that never resolves to a tool cannot
 // leave an entry behind in the in-flight map.
-func (m *serverMetrics) recordTool(ctx context.Context, id any, name, outcome string) {
-	elapsed, timed := m.stop(ctx, inflightTool, id)
+func (m *serverMetrics) recordTool(ctx context.Context, message any, name, outcome string) {
+	elapsed, timed := m.stop(inflightTool, message)
 	if name == "" {
 		return
 	}
@@ -313,14 +330,21 @@ func (m *serverMetrics) recordTool(ctx context.Context, id any, name, outcome st
 	}
 }
 
-func (m *serverMetrics) start(ctx context.Context, kind string, id any) {
+func (m *serverMetrics) start(kind string, message any) {
+	key, ok := newInflightKey(kind, message)
+	if !ok {
+		return
+	}
 	m.mu.Lock()
-	m.inflight[requestKey(ctx, kind, id)] = time.Now()
+	m.inflight[key] = time.Now()
 	m.mu.Unlock()
 }
 
-func (m *serverMetrics) stop(ctx context.Context, kind string, id any) (float64, bool) {
-	key := requestKey(ctx, kind, id)
+func (m *serverMetrics) stop(kind string, message any) (float64, bool) {
+	key, ok := newInflightKey(kind, message)
+	if !ok {
+		return 0, false
+	}
 	m.mu.Lock()
 	start, ok := m.inflight[key]
 	delete(m.inflight, key)
@@ -333,10 +357,13 @@ func (m *serverMetrics) stop(ctx context.Context, kind string, id any) (float64,
 
 // dispatched reports whether OnBeforeCallTool ran for this request, which is
 // what separates a dispatched call from one rejected before dispatch.
-func (m *serverMetrics) dispatched(ctx context.Context, id any) bool {
-	key := requestKey(ctx, inflightTool, id)
+func (m *serverMetrics) dispatched(message any) bool {
+	key, ok := newInflightKey(inflightTool, message)
+	if !ok {
+		return false
+	}
 	m.mu.Lock()
-	_, ok := m.inflight[key]
+	_, ok = m.inflight[key]
 	m.mu.Unlock()
 	return ok
 }
@@ -367,17 +394,19 @@ func (m *serverMetrics) contextAttrs(ctx context.Context) []attribute.KeyValue {
 	return attrs
 }
 
-// requestKey builds a key that is unique per session and per request, and that
-// keeps the JSON-RPC id type: the number 7 and the string "7" are different
-// requests and must not share an entry. The kind prefix separates the generic
-// request entry from the tool entry of the same tools/call request.
+// newInflightKey returns the key for a parsed request message.
 //
-// The session ID is part of the key regardless of WithSessionIDAttribute: it
-// keeps concurrent requests apart and is never recorded as an attribute here.
-func requestKey(ctx context.Context, kind string, id any) string {
-	var sessionID string
-	if session := server.ClientSessionFromContext(ctx); session != nil {
-		sessionID = session.SessionID()
+// It reports false for anything that is not a non-nil pointer. Every hook that
+// starts a timer receives a pointer to the request it parsed, and the matching
+// completion hook receives that same pointer. Hooks that report a notification
+// pass a map and never started a timer, so they are simply not tracked.
+func newInflightKey(kind string, message any) (inflightKey, bool) {
+	if message == nil {
+		return inflightKey{}, false
 	}
-	return kind + "\x00" + sessionID + "\x00" + mcp.NewRequestId(id).String()
+	value := reflect.ValueOf(message)
+	if value.Kind() != reflect.Pointer || value.IsNil() {
+		return inflightKey{}, false
+	}
+	return inflightKey{kind: kind, message: message}, true
 }
