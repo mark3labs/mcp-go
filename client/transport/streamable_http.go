@@ -1265,8 +1265,9 @@ func (c *StreamableHTTP) readSSEWithCursor(ctx context.Context, reader io.ReadCl
 	}()
 
 	br := bufio.NewReader(reader)
-	var event, data, id string
-	var hasData, hasID bool
+	var event, id string
+	var data sseData
+	var hasID bool
 	commitID := func() {
 		if cursor != nil && hasID {
 			cursor.lastEventID = id
@@ -1286,11 +1287,11 @@ func (c *StreamableHTTP) readSSEWithCursor(ctx context.Context, reader io.ReadCl
 				// existing EOF behavior without dispatching unterminated empty
 				// data:). Its id isn't recorded, as the event was never finished:
 				// resuming from the one before at worst repeats it.
-				if data != "" {
+				if data.value != "" {
 					if event == "" {
 						event = "message"
 					}
-					handler(event, data)
+					handler(event, data.value)
 				}
 				return nil
 			}
@@ -1303,13 +1304,12 @@ func (c *StreamableHTTP) readSSEWithCursor(ctx context.Context, reader io.ReadCl
 		if line == "" {
 			// Empty line means end of event
 			commitID()
-			if hasData {
+			if data.seen {
 				if event == "" {
 					event = "message"
 				}
-				handler(event, data)
-				data = ""
-				hasData = false
+				handler(event, data.value)
+				data = sseData{}
 			}
 			// The event type resets on every dispatch, even one with no
 			// data, so it cannot leak into the next event.
@@ -1322,9 +1322,8 @@ func (c *StreamableHTTP) readSSEWithCursor(ctx context.Context, reader io.ReadCl
 		case "event":
 			event = strings.TrimPrefix(value, " ")
 		case "data":
-			data = appendSSEData(data, value, hasData)
-			hasData = true
-			if c.maxMessageBytes > 0 && int64(len(data)) > c.maxMessageBytes {
+			data.append(value)
+			if c.maxMessageBytes > 0 && int64(len(data.value)) > c.maxMessageBytes {
 				c.logger.Error("SSE stream error", "err", ErrMessageTooLarge)
 				return ErrMessageTooLarge
 			}
