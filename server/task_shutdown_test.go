@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -104,6 +105,27 @@ func (p *taskShutdownProbe) requireCancelledStatus(t *testing.T, s *MCPServer) {
 	}
 	assert.Zero(t, s.activeTasks)
 	assert.Empty(t, p.cancelled, "cancel hook must run once")
+}
+
+func TestTaskShutdownRecoversFromCancelHookPanic(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s, probe := newTaskShutdownServer(true)
+		s.taskHooks.AddOnTaskCancelled(func(context.Context, TaskMetrics) {
+			panic("cancel hook bug")
+		})
+		lifetime, shutdown := context.WithCancel(t.Context())
+		defer shutdown()
+		ctx := withTaskLifetime(t.Context(), lifetime)
+		_, err := s.handleTaskAugmentedToolCall(ctx, 1, mcp.CallToolRequest{
+			Params: mcp.CallToolParams{Name: "work", Task: &mcp.TaskParams{}},
+		})
+		require.Nil(t, err)
+		probe.waitStarted(t)
+
+		shutdown()
+		synctest.Wait() // Let the shutdown callback finish, including the panicking hook.
+		probe.requireCancelledByShutdown(t, s)
+	})
 }
 
 func TestStreamableHTTPShutdownCancelsTasks(t *testing.T) {

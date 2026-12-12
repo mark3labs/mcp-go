@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"log/slog"
 	"maps"
 	"slices"
@@ -2621,6 +2622,13 @@ func (s *MCPServer) cancelTaskOnShutdown(ctx context.Context, entry *taskEntry) 
 	}
 	hookCtx := context.WithoutCancel(ctx)
 	cancel := func() {
+		// AfterFunc runs outside the worker's recovery. The worker starts
+		// after createTask returns, so cancellation hooks run inline here.
+		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("mcp-go: panic cancelling task %s on shutdown: %v", entry.task.TaskId, r)
+			}
+		}()
 		_ = s.cancelTaskEntry(hookCtx, entry, "Task cancelled by server shutdown")
 	}
 	if lifetime.Err() != nil {
