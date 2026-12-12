@@ -1644,8 +1644,9 @@ func (c *StreamableHTTP) handleIncomingRequest(ctx context.Context, request JSON
 				}()
 			}
 		}()
-		// Create a new context with timeout for request handling, respecting parent context
-		requestCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		// No fixed deadline, as on stdio: an elicitation waits on a person and a
+		// sampling request on a model, and either can take longer than any limit.
+		requestCtx, cancel := context.WithCancel(ctx)
 		defer cancel()
 
 		response, err := handler(requestCtx, request)
