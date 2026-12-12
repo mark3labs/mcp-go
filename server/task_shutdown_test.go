@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -230,6 +231,23 @@ func TestStdioListenEndCancelsTasks(t *testing.T) {
 			require.NoError(t, err)
 			probe.waitStarted(t)
 
+			// Pause shutdown between recording cancellation and sending its
+			// status, so the next Listen can register under the same ID.
+			paused := make(chan struct{})
+			resume := make(chan struct{})
+			release := sync.OnceFunc(func() { close(resume) })
+			defer release()
+			s.tasksMu.Lock()
+			for _, entry := range s.tasks {
+				cancel := entry.cancelFunc
+				entry.cancelFunc = func() {
+					close(paused)
+					<-resume
+					cancel()
+				}
+			}
+			s.tasksMu.Unlock()
+
 			// The client going away ends Listen.
 			require.NoError(t, input.Close())
 			select {
@@ -238,7 +256,27 @@ func TestStdioListenEndCancelsTasks(t *testing.T) {
 			case <-time.After(2 * time.Second):
 				t.Fatal("Listen did not return after EOF")
 			}
-			probe.requireCancelledByShutdown(t, s)
+			select {
+			case <-paused:
+			case <-time.After(2 * time.Second):
+				t.Fatal("shutdown did not begin task cancellation")
+			}
+
+			// Check the new listener's queue before its notification loop starts.
+			stdioServer.SetContextFunc(func(ctx context.Context) context.Context {
+				session := ClientSessionFromContext(ctx)
+				session.Initialize()
+				release()
+				probe.requireCancelledByShutdown(t, s)
+				assert.Empty(t, session.NotificationChannel(), "previous listener's task status leaked")
+
+				current, err := s.createTask(ctx, "current", "work", nil, nil)
+				require.NoError(t, err)
+				s.completeTask(current, mcp.NewToolResultText("ok"), nil)
+				assert.Len(t, session.NotificationChannel(), 1, "current listener lost its task status")
+				return ctx
+			})
+			require.NoError(t, stdioServer.Listen(t.Context(), strings.NewReader(""), io.Discard))
 		})
 	}
 }

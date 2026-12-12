@@ -483,6 +483,10 @@ func (s *MCPServer) SendNotificationToSpecificClient(
 	if !ok || !session.Initialized() {
 		return ErrSessionNotInitialized
 	}
+	return s.sendSessionNotification(session, method, params)
+}
+
+func (s *MCPServer) sendSessionNotification(session ClientSession, method string, params map[string]any) error {
 	notification := mcp.JSONRPCNotification{
 		JSONRPC: mcp.JSONRPC_VERSION,
 		Notification: mcp.Notification{

@@ -44,6 +44,7 @@ type resourceTemplateEntry struct {
 type taskEntry struct {
 	task       mcp.Task
 	sessionID  string
+	stdioOwner *stdioListener     // The session ID alone is reused across Listen calls.
 	toolName   string             // Name of the tool that created this task
 	createdAt  time.Time          // When the task was created (for metrics)
 	result     any                // The actual result once completed
@@ -3149,6 +3150,7 @@ func (s *MCPServer) createTask(ctx context.Context, taskID string, toolName stri
 		createdAt: createdAt,
 		done:      make(chan struct{}),
 	}
+	entry.stdioOwner, _ = ClientSessionFromContext(ctx).(*stdioListener)
 
 	// Single critical section for check + increment + insert
 	s.tasksMu.Lock()
@@ -3338,7 +3340,7 @@ func (s *MCPServer) completeTask(entry *taskEntry, result any, err error) {
 	s.tasksMu.Unlock()
 
 	// Send task status notification
-	s.sendTaskStatusNotification(entry.sessionID, task)
+	s.sendTaskStatusNotification(entry, task)
 
 	// Fire task hooks, after the created hook if it is still running
 	if s.taskHooks != nil {
@@ -3393,7 +3395,7 @@ func (s *MCPServer) cancelTaskEntry(ctx context.Context, entry *taskEntry, messa
 	if cancel != nil {
 		cancel()
 	}
-	s.sendTaskStatusNotification(entry.sessionID, task)
+	s.sendTaskStatusNotification(entry, task)
 	if s.taskHooks != nil {
 		// After the created hook, if it is still running.
 		s.fireTaskHook(ctx, entry, func(ctx context.Context) { s.taskHooks.taskCancelled(ctx, metrics) })
@@ -3434,8 +3436,18 @@ func (s *MCPServer) scheduleTaskCleanup(taskID string, expected *taskEntry, ttlM
 }
 
 // sendTaskStatusNotification sends task status only to its originating session.
-func (s *MCPServer) sendTaskStatusNotification(sessionID string, task mcp.Task) {
-	if sessionID == "" {
+func (s *MCPServer) sendTaskStatusNotification(entry *taskEntry, task mcp.Task) {
+	if entry.sessionID == "" {
+		return
+	}
+	// Resolve the destination once. Even if Listen returns after this lookup,
+	// the selected queue belongs to the original listener.
+	value, _ := s.sessions.Load(entry.sessionID)
+	session, ok := value.(ClientSession)
+	if !ok || !session.Initialized() {
+		return
+	}
+	if listener, _ := session.(*stdioListener); listener != entry.stdioOwner {
 		return
 	}
 
@@ -3457,7 +3469,7 @@ func (s *MCPServer) sendTaskStatusNotification(sessionID string, task mcp.Task) 
 		taskMap["pollInterval"] = *task.PollInterval
 	}
 
-	_ = s.SendNotificationToSpecificClient(sessionID, mcp.MethodNotificationTasksStatus, taskMap)
+	_ = s.sendSessionNotification(session, mcp.MethodNotificationTasksStatus, taskMap)
 }
 
 // getSessionID extracts the session ID from the context.

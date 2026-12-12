@@ -115,11 +115,20 @@ func WithQueueSize(size int) StdioOption {
 	}
 }
 
-// stdioSession is a static client session, since stdio has only one client.
+// Each Listen owns a notification queue. A late send to a previous listener
+// must never be consumed by the next one, even though both use the ID "stdio".
+type stdioListener struct {
+	*stdioSession
+	notifications chan mcp.JSONRPCNotification
+}
+
+func (s *stdioListener) NotificationChannel() chan<- mcp.JSONRPCNotification {
+	return s.notifications
+}
+
 type stdioSession struct {
 	clientInfoStore // provides Get/SetClientInfo and Get/SetClientCapabilities via method promotion
 
-	notifications       chan mcp.JSONRPCNotification
 	initialized         atomic.Bool
 	loggingLevel        atomic.Value
 	writer              io.Writer                           // for sending requests to client
@@ -154,10 +163,6 @@ type rootsResponse struct {
 
 func (s *stdioSession) SessionID() string {
 	return "stdio"
-}
-
-func (s *stdioSession) NotificationChannel() chan<- mcp.JSONRPCNotification {
-	return s.notifications
 }
 
 func (s *stdioSession) Initialize() {
@@ -428,16 +433,15 @@ func (s *stdioSession) markStopped(gen uint64) {
 }
 
 var (
-	_ ClientSession          = (*stdioSession)(nil)
-	_ SessionWithLogging     = (*stdioSession)(nil)
-	_ SessionWithClientInfo  = (*stdioSession)(nil)
-	_ SessionWithSampling    = (*stdioSession)(nil)
-	_ SessionWithElicitation = (*stdioSession)(nil)
-	_ SessionWithRoots       = (*stdioSession)(nil)
+	_ ClientSession          = (*stdioListener)(nil)
+	_ SessionWithLogging     = (*stdioListener)(nil)
+	_ SessionWithClientInfo  = (*stdioListener)(nil)
+	_ SessionWithSampling    = (*stdioListener)(nil)
+	_ SessionWithElicitation = (*stdioListener)(nil)
+	_ SessionWithRoots       = (*stdioListener)(nil)
 )
 
 var stdioSessionInstance = stdioSession{
-	notifications:       make(chan mcp.JSONRPCNotification, 100),
 	pendingRequests:     make(map[int64]chan *samplingResponse),
 	pendingElicitations: make(map[int64]chan *elicitationResponse),
 	pendingRoots:        make(map[int64]chan *rootsResponse),
@@ -474,10 +478,10 @@ func (s *StdioServer) SetContextFunc(fn StdioContextFunc) {
 // handleNotifications continuously processes notifications from the session's notification channel
 // and writes them to the provided output. It runs until the context is cancelled.
 // Any errors encountered while writing notifications are logged but do not stop the handler.
-func (s *StdioServer) handleNotifications(ctx context.Context, stdout io.Writer) {
+func (s *StdioServer) handleNotifications(ctx context.Context, stdout io.Writer, notifications <-chan mcp.JSONRPCNotification) {
 	for {
 		select {
-		case notification := <-stdioSessionInstance.notifications:
+		case notification := <-notifications:
 			if err := s.writeResponse(notification, stdout); err != nil {
 				s.errLogger.Printf("Error writing notification: %v", err)
 			}
@@ -617,17 +621,17 @@ func (s *StdioServer) Listen(
 	s.toolCallQueue = make(chan *toolCallWork, s.queueSize)
 	s.rejectionSlots = make(chan struct{}, s.queueSize)
 
-	// Set a static client context since stdio only has one client
-	if err := s.server.RegisterSession(ctx, &stdioSessionInstance); err != nil {
+	session := &stdioListener{
+		stdioSession:  &stdioSessionInstance,
+		notifications: make(chan mcp.JSONRPCNotification, 100),
+	}
+	if err := s.server.RegisterSession(ctx, session); err != nil {
 		return fmt.Errorf("register session: %w", err)
 	}
-	// Tasks started over this listener are cancelled once its session is
-	// unregistered, so their status notifications are not left queued for
-	// a later Listen.
 	tasksCtx, cancelTasks := context.WithCancel(context.Background())
 	defer cancelTasks()
-	defer s.server.UnregisterSession(ctx, stdioSessionInstance.SessionID())
-	ctx = s.server.WithContext(ctx, &stdioSessionInstance)
+	defer s.server.UnregisterSession(ctx, session.SessionID())
+	ctx = s.server.WithContext(ctx, session)
 	ctx = withTaskLifetime(ctx, tasksCtx)
 
 	// Set the writer for sending requests to the client
@@ -654,7 +658,7 @@ func (s *StdioServer) Listen(
 	}
 
 	// Start notification handler
-	go s.handleNotifications(ctx, stdout)
+	go s.handleNotifications(ctx, stdout, session.notifications)
 
 	// Process input stream
 	err := s.processInputStream(ctx, reader, stdout)
