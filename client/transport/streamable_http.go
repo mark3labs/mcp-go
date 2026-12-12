@@ -1686,7 +1686,11 @@ func (c *StreamableHTTP) handleIncomingRequest(ctx context.Context, request JSON
 		}
 
 		if response != nil {
-			c.sendResponseToServer(requestCtx, response)
+			// The handler has no deadline, but its reply is still bounded: a
+			// server that never answers the POST must not hold it until Close.
+			sendCtx, cancelSend := context.WithTimeout(ctx, 30*time.Second)
+			defer cancelSend()
+			c.sendResponseToServer(sendCtx, response)
 		}
 	}()
 }
