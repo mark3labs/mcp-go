@@ -1,6 +1,6 @@
 # mcp-go OpenTelemetry adapter
 
-OpenTelemetry tracing for [`mcp-go`](https://github.com/mark3labs/mcp-go),
+OpenTelemetry tracing and metrics for [`mcp-go`](https://github.com/mark3labs/mcp-go),
 shipped as a separate Go module so the core has zero OpenTelemetry
 dependencies.
 
@@ -40,5 +40,68 @@ and are deprecated.
 Tool name attributes contain the requested name verbatim, including on
 rejected calls to unknown or filtered tools. Error status descriptions can
 also contain these names.
+
+## Metrics
+
+`WithServerMetrics` records request- and tool-level metrics. A nil meter makes
+the option a no-op.
+
+```go
+import sdkmetric "go.opentelemetry.io/otel/sdk/metric"
+
+mp := sdkmetric.NewMeterProvider(
+    sdkmetric.WithReader(sdkmetric.NewPeriodicReader(exporter)),
+)
+srv := server.NewMCPServer("svc", "1.0",
+    otelmcp.WithServerTracing(tp.Tracer("mcp")),
+    otelmcp.WithServerMetrics(mp.Meter("mcp")),
+)
+```
+
+| Instrument             | Type      | Unit     |
+| ---------------------- | --------- | -------- |
+| `mcp.request.calls`    | counter   | `{call}` |
+| `mcp.request.duration` | histogram | `s`      |
+| `mcp.tool.calls`       | counter   | `{call}` |
+| `mcp.tool.duration`    | histogram | `s`      |
+
+Attributes: `mcp.method.name`, `gen_ai.tool.name` (tool instruments only),
+`mcp.protocol.version` (resolved from the request `_meta` first, then the
+session), and `outcome` (`ok` or `error`). A tool handler that returns an error
+or a result with `IsError` set is recorded with `outcome=error`.
+
+`mcp.session.id` is **not** recorded by default: the HTTP transport mints a
+fresh UUID per session, so recording it on every instrument would keep one set
+of series per session for the lifetime of the meter provider. Opt in with
+`WithSessionIDAttribute()` when session turnover is bounded, and keep
+per-client attribution in traces or logs otherwise.
+
+```go
+srv := server.NewMCPServer("svc", "1.0",
+    otelmcp.WithServerMetrics(mp.Meter("mcp"), otelmcp.WithSessionIDAttribute()),
+)
+```
+
+Two attribute values are bounded so a client cannot create unbounded series
+from values it controls:
+
+- `gen_ai.tool.name` is `unknown` when the call never reached dispatch (for
+  example when `params` failed to decode) and when the lookup rejected the
+  name, which covers both unregistered and filtered-out tools. An error a
+  registered handler returned keeps the tool's own name, even when that handler
+  returns `server.ErrToolNotFound`.
+- `mcp.protocol.version` is `unknown` for a version this SDK does not know. A
+  sessionless request can declare any string in `_meta`, and the dispatcher
+  retains a malformed version as legacy rather than rejecting it.
+
+Request metrics come from the server hooks, so they cover every dispatched
+method, including requests rejected before a handler runs. Tool metrics come
+from the `OnBeforeCallTool` / `OnAfterCallTool` hooks plus the error path, so
+they cover every `tools/call` request, including native task tools that call
+their handler directly. A task-augmented call is recorded as `ok` when the task
+is created; the task's later outcome is observable through
+`notifications/tasks/status`. Register `WithServerMetrics` after any `WithHooks`
+option: a later `WithHooks` replaces the hook set and stops the instruments from
+recording.
 
 See [example/](example/) for a runnable round-trip with stderr span output.
