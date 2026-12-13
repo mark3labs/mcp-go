@@ -11,6 +11,13 @@ import (
 	"github.com/google/jsonschema-go/jsonschema"
 )
 
+var (
+	jsonMarshalerType  = reflect.TypeFor[json.Marshaler]()
+	jsonNumberType     = reflect.TypeFor[json.Number]()
+	jsonRawMessageType = reflect.TypeFor[json.RawMessage]()
+	textMarshalerType  = reflect.TypeFor[encoding.TextMarshaler]()
+)
+
 // schemaFor generates a JSON schema for T, applying mcp-go struct field tag
 // conventions on top of github.com/google/jsonschema-go/jsonschema.
 //
@@ -18,7 +25,10 @@ import (
 //   - jsonschema_description: property description
 //   - jsonschema: plain text description, or comma-separated options such as enum=value
 func schemaFor[T any]() (*jsonschema.Schema, error) {
-	opts := &jsonschema.ForOptions{IgnoreInvalidTypes: true}
+	opts := &jsonschema.ForOptions{
+		IgnoreInvalidTypes: true,
+		TypeSchemas:        jsonEncodingTypeSchemas(reflect.TypeFor[T]()),
+	}
 	state := schemaFallbackState{active: make(map[reflect.Type]bool)}
 
 	schema, err := jsonschema.For[T](opts)
@@ -37,6 +47,104 @@ func schemaFor[T any]() (*jsonschema.Schema, error) {
 	applyStructFieldTagsToType(reflect.TypeFor[T](), schema, applyStructFieldTags)
 	applyQuotedFieldTags(reflect.TypeFor[T](), schema, false)
 	return schema, nil
+}
+
+// jsonEncodingTypeSchemas returns overrides for Go types whose encoding/json
+// representation differs from jsonschema-go's default reflection output.
+//
+// encoding/json writes byte slices as base64 strings (or through MarshalText
+// when the slice type implements it), json.Number as a JSON number, and
+// json.RawMessage as arbitrary JSON. The default reflection schema would
+// describe bytes as an integer array, json.Number as a string, and
+// json.RawMessage as a byte array. Tool arguments are decoded with
+// encoding/json, so those schemas would reject values the decoder accepts.
+func jsonEncodingTypeSchemas(root reflect.Type) map[reflect.Type]*jsonschema.Schema {
+	schemas := make(map[reflect.Type]*jsonschema.Schema)
+	seen := make(map[reflect.Type]bool)
+
+	var walk func(reflect.Type)
+	walk = func(t reflect.Type) {
+		if t == nil || seen[t] {
+			return
+		}
+		seen[t] = true
+
+		if schema := jsonEncodingSchema(t); schema != nil {
+			schemas[t] = schema
+			return
+		}
+
+		switch t.Kind() {
+		case reflect.Pointer:
+			walk(t.Elem())
+		case reflect.Slice, reflect.Array:
+			walk(t.Elem())
+		case reflect.Map:
+			walk(t.Key())
+			walk(t.Elem())
+		case reflect.Struct:
+			for i := 0; i < t.NumField(); i++ {
+				field := t.Field(i)
+				info := fieldJSONTagInfo(field)
+				if info.omit {
+					continue
+				}
+				if field.Anonymous && !info.explicitName {
+					embedded := field.Type
+					if embedded.Kind() == reflect.Pointer {
+						embedded = embedded.Elem()
+					}
+					if embedded.Kind() == reflect.Struct {
+						walk(field.Type)
+						continue
+					}
+				}
+				if field.IsExported() {
+					walk(field.Type)
+				}
+			}
+		}
+	}
+
+	walk(root)
+	return schemas
+}
+
+func jsonEncodingSchema(t reflect.Type) *jsonschema.Schema {
+	nullable := t.Kind() == reflect.Pointer
+	base := t
+	if nullable {
+		base = t.Elem()
+	}
+
+	var schema *jsonschema.Schema
+	switch {
+	case base == jsonRawMessageType:
+		// RawMessage can hold any JSON value; an empty schema is the "true"
+		// schema, which already permits null.
+		return &jsonschema.Schema{}
+	case base == jsonNumberType:
+		schema = &jsonschema.Schema{Type: "number"}
+	case base.Kind() == reflect.Slice && base.Elem().Kind() == reflect.Uint8 &&
+		!base.Implements(jsonMarshalerType):
+		if base.Implements(textMarshalerType) {
+			// net.IP and similar byte slices encode through MarshalText.
+			schema = &jsonschema.Schema{Type: "string"}
+		} else {
+			// A nil byte slice is JSON null, while a non-nil one is a base64 string.
+			schema = &jsonschema.Schema{Types: []string{"null", "string"}, ContentEncoding: "base64"}
+		}
+	default:
+		return nil
+	}
+
+	if nullable {
+		if schema.Type != "" {
+			schema.Types = []string{"null", schema.Type}
+			schema.Type = ""
+		}
+	}
+	return schema
 }
 
 func isJSONSchemaTagOptionError(err error) bool {
