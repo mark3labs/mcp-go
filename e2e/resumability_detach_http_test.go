@@ -59,6 +59,14 @@ func startCtxAwareServer(t *testing.T, store server.EventStore) (*server.MCPServ
 						return nil, ctx.Err()
 					case <-disconnected:
 					}
+					// The connection is gone; for a resumable request the
+					// handler context must have survived it. If it was
+					// cancelled, the drop was treated as cancellation (the bug
+					// this guards against), so a later command could still
+					// succeed and mask the regression — surface it instead.
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
 				default:
 					if err := mcpServer.SendNotificationToClient(ctx, "notifications/message", map[string]any{"data": cmd}); err != nil {
 						return nil, fmt.Errorf("send notification: %w", err)
@@ -109,6 +117,12 @@ func startRoutedServer(t *testing.T, store server.EventStore) (*server.MCPServer
 					return mcp.NewToolResultText("done-" + tag), nil
 				case "await-disconnect":
 					<-server.ClientDisconnected(ctx)
+					// A resumable request's handler context must survive the
+					// drop; if it was cancelled, surface it so the reroute
+					// assertions cannot pass against a cancelled handler.
+					if err := ctx.Err(); err != nil {
+						return nil, err
+					}
 				default:
 					if err := mcpServer.SendNotificationToClient(ctx, "notifications/message", map[string]any{"data": cmd}); err != nil {
 						return nil, fmt.Errorf("send notification: %w", err)
