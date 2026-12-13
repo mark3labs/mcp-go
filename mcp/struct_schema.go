@@ -25,10 +25,7 @@ var (
 //   - jsonschema_description: property description
 //   - jsonschema: plain text description, or comma-separated options such as enum=value
 func schemaFor[T any]() (*jsonschema.Schema, error) {
-	opts := &jsonschema.ForOptions{
-		IgnoreInvalidTypes: true,
-		TypeSchemas:        jsonEncodingTypeSchemas(reflect.TypeFor[T]()),
-	}
+	opts := &jsonschema.ForOptions{IgnoreInvalidTypes: true}
 	state := schemaFallbackState{active: make(map[reflect.Type]bool)}
 
 	schema, err := jsonschema.For[T](opts)
@@ -47,104 +44,6 @@ func schemaFor[T any]() (*jsonschema.Schema, error) {
 	applyStructFieldTagsToType(reflect.TypeFor[T](), schema, applyStructFieldTags)
 	applyQuotedFieldTags(reflect.TypeFor[T](), schema, false)
 	return schema, nil
-}
-
-// jsonEncodingTypeSchemas returns overrides for Go types whose encoding/json
-// representation differs from jsonschema-go's default reflection output.
-//
-// encoding/json writes byte slices as base64 strings (or through MarshalText
-// when the slice type implements it), json.Number as a JSON number, and
-// json.RawMessage as arbitrary JSON. The default reflection schema would
-// describe bytes as an integer array, json.Number as a string, and
-// json.RawMessage as a byte array. Tool arguments are decoded with
-// encoding/json, so those schemas would reject values the decoder accepts.
-func jsonEncodingTypeSchemas(root reflect.Type) map[reflect.Type]*jsonschema.Schema {
-	schemas := make(map[reflect.Type]*jsonschema.Schema)
-	seen := make(map[reflect.Type]bool)
-
-	var walk func(reflect.Type)
-	walk = func(t reflect.Type) {
-		if t == nil || seen[t] {
-			return
-		}
-		seen[t] = true
-
-		if schema := jsonEncodingSchema(t); schema != nil {
-			schemas[t] = schema
-			return
-		}
-
-		switch t.Kind() {
-		case reflect.Pointer:
-			walk(t.Elem())
-		case reflect.Slice, reflect.Array:
-			walk(t.Elem())
-		case reflect.Map:
-			walk(t.Key())
-			walk(t.Elem())
-		case reflect.Struct:
-			for i := 0; i < t.NumField(); i++ {
-				field := t.Field(i)
-				info := fieldJSONTagInfo(field)
-				if info.omit {
-					continue
-				}
-				if field.Anonymous && !info.explicitName {
-					embedded := field.Type
-					if embedded.Kind() == reflect.Pointer {
-						embedded = embedded.Elem()
-					}
-					if embedded.Kind() == reflect.Struct {
-						walk(field.Type)
-						continue
-					}
-				}
-				if field.IsExported() {
-					walk(field.Type)
-				}
-			}
-		}
-	}
-
-	walk(root)
-	return schemas
-}
-
-func jsonEncodingSchema(t reflect.Type) *jsonschema.Schema {
-	nullable := t.Kind() == reflect.Pointer
-	base := t
-	if nullable {
-		base = t.Elem()
-	}
-
-	var schema *jsonschema.Schema
-	switch {
-	case base == jsonRawMessageType:
-		// RawMessage can hold any JSON value; an empty schema is the "true"
-		// schema, which already permits null.
-		return &jsonschema.Schema{}
-	case base == jsonNumberType:
-		schema = &jsonschema.Schema{Type: "number"}
-	case base.Kind() == reflect.Slice && base.Elem().Kind() == reflect.Uint8 &&
-		!base.Implements(jsonMarshalerType):
-		if base.Implements(textMarshalerType) {
-			// net.IP and similar byte slices encode through MarshalText.
-			schema = &jsonschema.Schema{Type: "string"}
-		} else {
-			// A nil byte slice is JSON null, while a non-nil one is a base64 string.
-			schema = &jsonschema.Schema{Types: []string{"null", "string"}, ContentEncoding: "base64"}
-		}
-	default:
-		return nil
-	}
-
-	if nullable {
-		if schema.Type != "" {
-			schema.Types = []string{"null", schema.Type}
-			schema.Type = ""
-		}
-	}
-	return schema
 }
 
 func isJSONSchemaTagOptionError(err error) bool {
@@ -321,15 +220,72 @@ func (s *schemaFallbackState) schemaForFieldType(
 	}
 }
 
-// reconcileNativeSchema preserves native leaf schemas and rebuilds struct
-// properties only when Go-name visibility disagrees with JSON field selection.
+// Apply encoding/json's wire types after inference. jsonschema-go strips
+// pointers before looking up overrides and would narrow an unrestricted
+// RawMessage override to null for pointer fields.
+func jsonEncodingSchema(t reflect.Type, native *jsonschema.Schema, addressable bool) *jsonschema.Schema {
+	base := t
+	for base.Kind() == reflect.Pointer {
+		base = base.Elem()
+	}
+
+	var typ string
+	switch {
+	case base == jsonRawMessageType:
+		return &jsonschema.Schema{}
+	case base == jsonNumberType:
+		typ = "number"
+	case base.Kind() == reflect.Slice && base.Elem().Kind() == reflect.Uint8:
+		ptr, elem := reflect.PointerTo(base), reflect.PointerTo(base.Elem())
+		pointerJSON := ptr.Implements(jsonMarshalerType)
+		if base.Implements(jsonMarshalerType) || (pointerJSON && (base != t || addressable)) {
+			return nil
+		}
+
+		var encoded *jsonschema.Schema
+		switch {
+		case ptr.Implements(textMarshalerType):
+			encoded = &jsonschema.Schema{Type: "string"}
+			if base != t || !base.Implements(textMarshalerType) {
+				encoded = &jsonschema.Schema{Types: []string{"null", "string"}}
+			}
+		case elem.Implements(jsonMarshalerType):
+			return nil
+		case elem.Implements(textMarshalerType):
+			encoded = &jsonschema.Schema{Types: []string{"null", "array"}, Items: &jsonschema.Schema{Type: "string"}}
+		default:
+			encoded = &jsonschema.Schema{Types: []string{"null", "string"}, ContentEncoding: "base64"}
+		}
+		if pointerJSON {
+			// Both encoding a value and encoding its address are valid.
+			return &jsonschema.Schema{AnyOf: []*jsonschema.Schema{native, encoded}}
+		}
+		return encoded
+	default:
+		return nil
+	}
+	if base != t {
+		return &jsonschema.Schema{Types: []string{"null", typ}}
+	}
+	return &jsonschema.Schema{Type: typ}
+}
+
+// reconcileNativeSchema adjusts JSON encodings and rebuilds struct properties
+// only when Go-name visibility disagrees with JSON field selection.
 func (s *schemaFallbackState) reconcileNativeSchema(
 	t reflect.Type,
 	schema *jsonschema.Schema,
 	opts *jsonschema.ForOptions,
 	addressable bool,
 ) (*jsonschema.Schema, error) {
-	if schema == nil || hasCustomJSONEncoding(t, addressable) {
+	if schema == nil {
+		return nil, nil
+	}
+	if encoded := jsonEncodingSchema(t, schema, addressable); encoded != nil {
+		encoded.Description = schema.Description
+		return encoded, nil
+	}
+	if hasCustomJSONEncoding(t, addressable) {
 		return schema, nil
 	}
 	var err error
