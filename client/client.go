@@ -175,21 +175,19 @@ func WithDiscoverTimeout(timeout time.Duration) ClientOption {
 
 // RequestIDGenerator produces the JSON-RPC ID for an outgoing request.
 //
-// It must return a value that is unique among the requests a server may see
-// at the same time, and it must be safe to call concurrently when the client
-// is used concurrently. Returning a string is the usual choice when IDs must
-// stay unique across clients or process restarts.
+// It must be safe for concurrent calls and return IDs that are unique among
+// outstanding requests to the same server. A multi round-trip retry must also
+// use an ID different from the request it retries, even if another client or
+// process resumes it. Scope the generator across processes or restarts if
+// requests can be resumed across those boundaries.
 type RequestIDGenerator func() string
 
 // WithRequestIDGenerator sets the generator used for outgoing JSON-RPC
 // request IDs. By default, clients share a monotonically increasing integer
 // sequence, which keeps IDs distinct across client instances in one process.
-// A custom generator lets callers make IDs unique across process restarts
-// too, for example with random strings. A nil generator is ignored.
-//
-// Protocol version 2026-07-28 requires a multi round-trip retry to use a
-// different ID from the request it retries, even when a different client
-// resumes the request from its requestState (SEP-2322).
+// To resume a request across processes or restarts, supply a custom generator
+// that meets the RequestIDGenerator contract across that scope.
+// A nil generator is ignored.
 func WithRequestIDGenerator(generator RequestIDGenerator) ClientOption {
 	return func(c *Client) {
 		if generator != nil {
