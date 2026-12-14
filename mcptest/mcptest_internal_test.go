@@ -14,21 +14,18 @@ func TestLogBufferConcurrentReadWrite(t *testing.T) {
 
 	var wg sync.WaitGroup
 	for range 4 {
-		wg.Add(2)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for range 200 {
 				_, _ = srv.logBuffer.Write([]byte("log line\n"))
 			}
-		}()
-		go func() {
-			defer wg.Done()
+		})
+		wg.Go(func() {
 			buf := make([]byte, 64)
 			for range 200 {
 				// EOF just means the buffer was momentarily empty.
 				_, _ = srv.logBuffer.Read(buf)
 			}
-		}()
+		})
 	}
 	wg.Wait()
 }

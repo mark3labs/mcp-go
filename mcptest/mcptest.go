@@ -285,9 +285,10 @@ func (s *Server) Close() {
 			s.cancel = nil
 		}
 
-		// Wait for server goroutine to finish
-		s.wg.Wait()
-
+		// Close the pipes before waiting: the server goroutine may be
+		// blocked writing its response to serverWriter (or reading from
+		// serverReader), and only closing the pipe releases it. Waiting
+		// first can deadlock a failed Start's cleanup.
 		if s.serverWriter != nil {
 			s.serverWriter.Close()
 		}
@@ -303,6 +304,9 @@ func (s *Server) Close() {
 			s.clientReader.Close()
 		}
 		s.clientReader, s.clientWriter = nil, nil
+
+		// Wait for server goroutine to finish
+		s.wg.Wait()
 	})
 }
 
