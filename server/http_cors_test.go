@@ -168,6 +168,13 @@ func TestStreamableHTTP_CORS_DefaultAllowedHeadersCoverMCPHeaders(t *testing.T) 
 			name:           "2026-07-28 request",
 			requestHeaders: []string{"content-type", "mcp-method", "mcp-name", "mcp-protocol-version"},
 		},
+		{
+			name: "2026-07-28 tools/call with x-mcp-header parameters",
+			requestHeaders: []string{
+				"content-type", "mcp-method", "mcp-name", "mcp-param-region", "mcp-param-tenant-id",
+				"mcp-protocol-version",
+			},
+		},
 	}
 
 	for _, tt := range tests {
@@ -193,6 +200,44 @@ func TestStreamableHTTP_CORS_DefaultAllowedHeadersCoverMCPHeaders(t *testing.T) 
 			}
 		})
 	}
+}
+
+func TestStreamableHTTP_CORS_ParamHeadersFollowConfiguredAllowedHeaders(t *testing.T) {
+	t.Parallel()
+
+	mcp := NewMCPServer("test", "1.0.0")
+	defaultSrv := httptest.NewServer(NewStreamableHTTPServer(mcp,
+		WithStreamableHTTPCORS(WithCORSAllowedOrigins("https://example.com")),
+	))
+	t.Cleanup(defaultSrv.Close)
+	explicitSrv := httptest.NewServer(NewStreamableHTTPServer(mcp,
+		WithStreamableHTTPCORS(
+			WithCORSAllowedOrigins("https://example.com"),
+			WithCORSAllowedHeaders("Content-Type"),
+		),
+	))
+	t.Cleanup(explicitSrv.Close)
+
+	preflight := func(url string) *http.Response {
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodOptions, url, nil)
+		require.NoError(t, err)
+		req.Header.Set("Origin", "https://example.com")
+		req.Header.Set("Access-Control-Request-Method", http.MethodPost)
+		req.Header.Set("Access-Control-Request-Headers", "content-type,mcp-param-region,x-other")
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = resp.Body.Close() })
+		return resp
+	}
+
+	resp := preflight(defaultSrv.URL)
+	allowed := strings.ToLower(resp.Header.Get("Access-Control-Allow-Headers"))
+	assert.Contains(t, allowed, "mcp-param-region")
+	assert.NotContains(t, allowed, "x-other")
+	assert.Contains(t, resp.Header.Values("Vary"), "Access-Control-Request-Headers")
+
+	resp = preflight(explicitSrv.URL)
+	assert.Equal(t, "Content-Type", resp.Header.Get("Access-Control-Allow-Headers"))
 }
 
 func TestStreamableHTTP_CORS_PreflightDisallowedOrigin(t *testing.T) {

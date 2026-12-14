@@ -30,7 +30,9 @@ type CORSConfig struct {
 	// AllowedHeaders is the list of headers a client may send with the
 	// actual request. When empty, a sensible MCP-aware default of
 	// Content-Type, Mcp-Session-Id, Mcp-Protocol-Version, Mcp-Method,
-	// Mcp-Name, Last-Event-ID and Authorization is advertised.
+	// Mcp-Name, Last-Event-ID and Authorization is advertised, plus every
+	// Mcp-Param-* header the preflight asks for, since tool parameters
+	// annotated with x-mcp-header travel in those headers.
 	AllowedHeaders []string
 
 	// ExposedHeaders is the list of response headers the browser is
@@ -184,6 +186,10 @@ func (c *CORSConfig) handlePreflight(w http.ResponseWriter, r *http.Request) boo
 			"Content-Type", HeaderKeySessionID, HeaderKeyProtocolVersion, mcp.HeaderMethod, mcp.HeaderName,
 			"Last-Event-ID", "Authorization",
 		}
+		// Mcp-Param-* names come from the tools' x-mcp-header annotations,
+		// so allow the ones this preflight asks for.
+		headers = append(headers, requestedParamHeaders(r)...)
+		h.Add("Vary", "Access-Control-Request-Headers")
 	}
 	h.Set("Access-Control-Allow-Headers", strings.Join(headers, ", "))
 
@@ -193,6 +199,22 @@ func (c *CORSConfig) handlePreflight(w http.ResponseWriter, r *http.Request) boo
 
 	w.WriteHeader(http.StatusNoContent)
 	return true
+}
+
+// requestedParamHeaders returns the Mcp-Param-* header names listed in the
+// preflight's Access-Control-Request-Headers.
+func requestedParamHeaders(r *http.Request) []string {
+	var params []string
+	for _, value := range r.Header.Values("Access-Control-Request-Headers") {
+		for name := range strings.SplitSeq(value, ",") {
+			name = strings.TrimSpace(name)
+			if len(name) > len(mcp.HeaderParamPrefix) &&
+				strings.EqualFold(name[:len(mcp.HeaderParamPrefix)], mcp.HeaderParamPrefix) {
+				params = append(params, name)
+			}
+		}
+	}
+	return params
 }
 
 // applySimple writes the headers for a non-preflight (simple) cross-origin
