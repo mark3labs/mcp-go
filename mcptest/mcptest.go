@@ -38,12 +38,34 @@ type Server struct {
 	clientReader *io.PipeReader
 	clientWriter *io.PipeWriter
 
-	logBuffer bytes.Buffer
+	logBuffer syncBuffer
 
 	transport transport.Interface
 	client    *client.Client
 
-	wg sync.WaitGroup
+	wg        sync.WaitGroup
+	closeOnce sync.Once
+}
+
+// syncBuffer is a bytes.Buffer guarded by a mutex. The server error
+// logger writes to it from the server goroutine while the client
+// transport exposes it as a stderr reader, so reads and writes can
+// happen concurrently.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) Read(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Read(p)
 }
 
 // NewServer starts a new MCP server with the provided tools and returns the server instance.
@@ -164,6 +186,9 @@ func (s *Server) SetRootsHandler(h client.RootsHandler) {
 
 // Start starts the server in a goroutine. Make sure to defer Close() after Start().
 // When using NewServer(), the returned server is already started.
+// If Start returns an error, it has already cleaned up after itself:
+// the server goroutine, transport, and pipes are shut down, and a
+// later Close() is a no-op.
 func (s *Server) Start(ctx context.Context) error {
 	s.wg.Add(1)
 
@@ -229,6 +254,7 @@ func (s *Server) Start(ctx context.Context) error {
 	// Use client.Start instead of transport.Start so that bidirectional request
 	// handlers (sampling, elicitation, roots) are registered before the Initialize handshake.
 	if err := s.client.Start(ctx); err != nil {
+		s.Close()
 		return fmt.Errorf("client.Start(): %w", err)
 	}
 
@@ -236,6 +262,7 @@ func (s *Server) Start(ctx context.Context) error {
 	initReq.Params.ProtocolVersion = mcp.LATEST_PROTOCOL_VERSION
 	initReq.Params.ClientInfo = s.clientInfo
 	if _, err := s.client.Initialize(ctx, initReq); err != nil {
+		s.Close()
 		return fmt.Errorf("client.Initialize(): %w", err)
 	}
 
@@ -243,28 +270,40 @@ func (s *Server) Start(ctx context.Context) error {
 }
 
 // Close stops the server and cleans up resources like temporary directories.
+// It is safe to call Close multiple times, including concurrently and
+// after a failed Start; only the first call does the cleanup.
 func (s *Server) Close() {
-	if s.transport != nil {
-		s.transport.Close()
-		s.transport = nil
-		s.client = nil
-	}
+	s.closeOnce.Do(func() {
+		if s.transport != nil {
+			s.transport.Close()
+			s.transport = nil
+			s.client = nil
+		}
 
-	if s.cancel != nil {
-		s.cancel()
-		s.cancel = nil
-	}
+		if s.cancel != nil {
+			s.cancel()
+			s.cancel = nil
+		}
 
-	// Wait for server goroutine to finish
-	s.wg.Wait()
+		// Wait for server goroutine to finish
+		s.wg.Wait()
 
-	s.serverWriter.Close()
-	s.serverReader.Close()
-	s.serverReader, s.serverWriter = nil, nil
+		if s.serverWriter != nil {
+			s.serverWriter.Close()
+		}
+		if s.serverReader != nil {
+			s.serverReader.Close()
+		}
+		s.serverReader, s.serverWriter = nil, nil
 
-	s.clientWriter.Close()
-	s.clientReader.Close()
-	s.clientReader, s.clientWriter = nil, nil
+		if s.clientWriter != nil {
+			s.clientWriter.Close()
+		}
+		if s.clientReader != nil {
+			s.clientReader.Close()
+		}
+		s.clientReader, s.clientWriter = nil, nil
+	})
 }
 
 // Client returns an MCP client connected to the server.
