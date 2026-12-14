@@ -33,7 +33,8 @@ type sseSession struct {
 	notificationChannel chan mcp.JSONRPCNotification
 	initialized         atomic.Bool
 	loggingLevel        atomic.Value
-	tools               sync.Map     // stores session-specific tools
+	toolsMu             sync.RWMutex // Protects tools.
+	tools               map[string]ServerTool
 	resourceMu          sync.RWMutex // Protects resources and resourceTemplates.
 	resources           map[string]ServerResource
 	resourceTemplates   map[string]ServerResourceTemplate
@@ -135,24 +136,15 @@ func (s *sseSession) updateSessionResourceTemplates(add map[string]ServerResourc
 }
 
 func (s *sseSession) GetSessionTools() map[string]ServerTool {
-	tools := make(map[string]ServerTool)
-	s.tools.Range(func(key, value any) bool {
-		if tool, ok := value.(ServerTool); ok {
-			tools[key.(string)] = tool
-		}
-		return true
-	})
-	return tools
+	s.toolsMu.RLock()
+	defer s.toolsMu.RUnlock()
+	return cloneSessionEntries(s.tools)
 }
 
 func (s *sseSession) SetSessionTools(tools map[string]ServerTool) {
-	// Clear existing tools
-	s.tools.Clear()
-
-	// Set new tools
-	for name, tool := range tools {
-		s.tools.Store(name, tool)
-	}
+	s.toolsMu.Lock()
+	defer s.toolsMu.Unlock()
+	s.tools = cloneSessionEntries(tools)
 }
 
 var (
