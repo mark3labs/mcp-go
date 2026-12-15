@@ -3,6 +3,8 @@ package mcp
 import (
 	"encoding/json"
 	"errors"
+	"net/url"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -105,6 +107,220 @@ func TestSkill_ValidateAndListSkipsInvalid(t *testing.T) {
 		var page ListSkillsResult
 		err := json.Unmarshal([]byte(raw), &page)
 		require.ErrorIs(t, err, ErrInvalidSkill)
+	}
+}
+
+func TestSkill_FrontmatterConstraints(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name        string
+		skillName   string
+		description string
+		valid       bool
+	}{
+		{
+			name:        "simple name",
+			skillName:   "pdf-processing",
+			description: "Fill PDF forms",
+			valid:       true,
+		},
+		{
+			name:        "minimum lengths",
+			skillName:   "a",
+			description: "x",
+			valid:       true,
+		},
+		{
+			name:        "maximum name length",
+			skillName:   strings.Repeat("a", 64),
+			description: "Fill PDF forms",
+			valid:       true,
+		},
+		{
+			name:        "maximum hyphenated name length",
+			skillName:   strings.Repeat("a-", 31) + "ab",
+			description: "Fill PDF forms",
+			valid:       true,
+		},
+		{
+			name:        "maximum description length",
+			skillName:   "pdf-processing",
+			description: strings.Repeat("d", 1024),
+			valid:       true,
+		},
+		{
+			name:        "unicode lowercase name",
+			skillName:   "café-résumé",
+			description: "Fill PDF forms",
+			valid:       true,
+		},
+		{
+			name:        "unicode digit in name",
+			skillName:   "skill-٣",
+			description: "Fill PDF forms",
+			valid:       true,
+		},
+		{
+			name:        "unicode name at 64 characters",
+			skillName:   strings.Repeat("é", 64),
+			description: "Fill PDF forms",
+			valid:       true,
+		},
+		{
+			name:        "unicode description at 1024 characters",
+			skillName:   "pdf-processing",
+			description: strings.Repeat("é", 1024),
+			valid:       true,
+		},
+		{
+			name:        "uppercase name",
+			skillName:   "PDF-Processing",
+			description: "Fill PDF forms",
+		},
+		{
+			name:        "consecutive hyphens",
+			skillName:   "pdf--processing",
+			description: "Fill PDF forms",
+		},
+		{
+			name:        "name too long",
+			skillName:   strings.Repeat("a", 65),
+			description: "Fill PDF forms",
+		},
+		{
+			name:        "description too long",
+			skillName:   "pdf-processing",
+			description: strings.Repeat("d", 1025),
+		},
+		{
+			name:        "empty name",
+			skillName:   "",
+			description: "Fill PDF forms",
+		},
+		{
+			name:        "empty description",
+			skillName:   "pdf-processing",
+			description: "",
+		},
+		{
+			name:        "leading hyphen",
+			skillName:   "-pdf",
+			description: "Fill PDF forms",
+		},
+		{
+			name:        "trailing hyphen",
+			skillName:   "pdf-",
+			description: "Fill PDF forms",
+		},
+		{
+			name:        "only hyphen",
+			skillName:   "-",
+			description: "Fill PDF forms",
+		},
+		{
+			name:        "name of 64 characters ending in hyphen",
+			skillName:   strings.Repeat("a", 63) + "-",
+			description: "Fill PDF forms",
+		},
+		{
+			name:        "name of 64 characters starting with hyphen",
+			skillName:   "-" + strings.Repeat("a", 63),
+			description: "Fill PDF forms",
+		},
+		{
+			name:        "underscore",
+			skillName:   "pdf_processing",
+			description: "Fill PDF forms",
+		},
+		{
+			name:        "dot",
+			skillName:   "pdf.processing",
+			description: "Fill PDF forms",
+		},
+		{
+			name:        "space",
+			skillName:   "pdf processing",
+			description: "Fill PDF forms",
+		},
+		{
+			name:        "unicode uppercase name",
+			skillName:   "CAFÉ",
+			description: "Fill PDF forms",
+		},
+		{
+			name:        "unicode name at 65 characters",
+			skillName:   strings.Repeat("é", 65),
+			description: "Fill PDF forms",
+		},
+		{
+			name:        "unicode description at 1025 characters",
+			skillName:   "pdf-processing",
+			description: strings.Repeat("é", 1025),
+		},
+	}
+
+	baseline := Skill{
+		URI:         "skill://skills/baseline/SKILL.md",
+		Frontmatter: map[string]any{"name": "baseline", "description": "Baseline skill"},
+		Resources:   SkillResources{Dynamic: true},
+	}
+	baselineJSON, err := json.Marshal(baseline)
+	require.NoError(t, err)
+
+	for _, tt := range tests {
+		for _, dynamic := range []bool{true, false} {
+			kind := "static"
+			if dynamic {
+				kind = "dynamic"
+			}
+			t.Run(tt.name+"/"+kind, func(t *testing.T) {
+				t.Parallel()
+
+				uriName := tt.skillName
+				if uriName == "" {
+					uriName = "missing"
+				}
+				uri := "skill://skills/" + url.PathEscape(uriName) + "/SKILL.md"
+				resources := SkillResources{Dynamic: true}
+				if !dynamic {
+					resources = SkillResources{Files: []SkillFile{{URI: uri, Digest: testSkillDigest, Size: 1}}}
+				}
+				entry := Skill{
+					URI:         uri,
+					Frontmatter: map[string]any{"name": tt.skillName, "description": tt.description},
+					Resources:   resources,
+				}
+
+				validateErr := entry.Validate()
+				raw, marshalErr := json.Marshal(entry)
+				require.NoError(t, marshalErr)
+
+				var listed ListSkillsResult
+				page := []byte(`{"skills":[` + string(baselineJSON) + `,` + string(raw) + `]}`)
+				require.NoError(t, json.Unmarshal(page, &listed))
+
+				var got GetSkillResult
+				getErr := json.Unmarshal([]byte(`{"skill":`+string(raw)+`}`), &got)
+
+				if tt.valid {
+					require.NoError(t, validateErr)
+					require.Len(t, listed.Skills, 2)
+					assert.Equal(t, "baseline", listed.Skills[0].Name())
+					assert.Equal(t, tt.skillName, listed.Skills[1].Name())
+					assert.Equal(t, tt.description, listed.Skills[1].Description())
+					assert.Equal(t, uri, listed.Skills[1].URI)
+					require.NoError(t, getErr)
+					assert.Equal(t, tt.skillName, got.Skill.Name())
+					assert.Equal(t, tt.description, got.Skill.Description())
+					return
+				}
+				require.ErrorIs(t, validateErr, ErrInvalidSkill)
+				require.Len(t, listed.Skills, 1)
+				assert.Equal(t, "baseline", listed.Skills[0].Name())
+				require.ErrorIs(t, getErr, ErrInvalidSkill)
+			})
+		}
 	}
 }
 

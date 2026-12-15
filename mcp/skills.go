@@ -9,6 +9,8 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
 // ExtensionSkills is the SEP-2640 extension identifier. A server that
@@ -25,6 +27,15 @@ const SkillResourcesDynamic = "dynamic"
 var ErrInvalidSkill = errors.New("invalid skill entry")
 
 var skillDigestPattern = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+
+const (
+	// maxSkillNameLength is the Agent Skills limit on frontmatter name
+	// length, counted in Unicode characters.
+	maxSkillNameLength = 64
+	// maxSkillDescriptionLength is the Agent Skills limit on frontmatter
+	// description length, counted in Unicode characters.
+	maxSkillDescriptionLength = 1024
+)
 
 // SkillFile is one file in a skill manifest.
 type SkillFile struct {
@@ -147,9 +158,12 @@ func (s Skill) File(uri string) (SkillFile, bool) {
 
 // Validate reports whether the entry can be loaded. Hosts must not load an
 // entry that fails: resources is missing or neither an array nor "dynamic",
-// a required field is absent, or the manifest disagrees with the skill URI.
-// Each resource URI must be that skill's SKILL.md or a file whose decoded
-// path stays inside the skill directory.
+// a required field is absent, the frontmatter violates the Agent Skills
+// constraints (name is 1-64 lowercase letters, digits, or hyphens with no
+// leading, trailing, or consecutive hyphens; description is 1-1024
+// characters), or the manifest disagrees with the skill URI. Each resource
+// URI must be that skill's SKILL.md or a file whose decoded path stays
+// inside the skill directory.
 func (s Skill) Validate() error {
 	if s.URI == "" {
 		return fmt.Errorf("%w: uri is empty", ErrInvalidSkill)
@@ -162,11 +176,15 @@ func (s Skill) Validate() error {
 		return fmt.Errorf("%w: frontmatter is missing", ErrInvalidSkill)
 	}
 	name := s.Name()
-	if name == "" {
-		return fmt.Errorf("%w: frontmatter name is missing", ErrInvalidSkill)
+	if err := validateSkillName(name); err != nil {
+		return err
 	}
-	if _, isString := s.Frontmatter["description"].(string); !isString || s.Description() == "" {
+	description, isString := s.Frontmatter["description"].(string)
+	if !isString || description == "" {
 		return fmt.Errorf("%w: frontmatter description is missing", ErrInvalidSkill)
+	}
+	if utf8.RuneCountInString(description) > maxSkillDescriptionLength {
+		return fmt.Errorf("%w: frontmatter description exceeds %d characters", ErrInvalidSkill, maxSkillDescriptionLength)
 	}
 	if name != nameFromURI {
 		return fmt.Errorf("%w: frontmatter name %q does not match uri %q", ErrInvalidSkill, name, s.URI)
@@ -208,6 +226,36 @@ func (s Skill) Validate() error {
 	}
 	if !hasSkill {
 		return fmt.Errorf("%w: resources does not include %q", ErrInvalidSkill, s.URI)
+	}
+	return nil
+}
+
+// validateSkillName enforces the Agent Skills naming rules: 1-64 Unicode
+// characters using lowercase letters, digits, or hyphens, with no leading,
+// trailing, or consecutive hyphens.
+func validateSkillName(name string) error {
+	if name == "" {
+		return fmt.Errorf("%w: frontmatter name is missing", ErrInvalidSkill)
+	}
+	if utf8.RuneCountInString(name) > maxSkillNameLength {
+		return fmt.Errorf("%w: frontmatter name %q exceeds %d characters", ErrInvalidSkill, name, maxSkillNameLength)
+	}
+	previousHyphen := true
+	for _, r := range name {
+		if r == '-' {
+			if previousHyphen {
+				return fmt.Errorf("%w: frontmatter name %q has a leading or consecutive hyphen", ErrInvalidSkill, name)
+			}
+			previousHyphen = true
+			continue
+		}
+		if !unicode.IsLower(r) && !unicode.IsDigit(r) {
+			return fmt.Errorf("%w: frontmatter name %q must contain only lowercase letters, digits, and hyphens", ErrInvalidSkill, name)
+		}
+		previousHyphen = false
+	}
+	if previousHyphen {
+		return fmt.Errorf("%w: frontmatter name %q has a trailing hyphen", ErrInvalidSkill, name)
 	}
 	return nil
 }
