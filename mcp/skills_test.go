@@ -156,6 +156,24 @@ func TestSkill_FrontmatterConstraints(t *testing.T) {
 			valid:       true,
 		},
 		{
+			name:        "unicode lowercase cyrillic name",
+			skillName:   "мой-навык",
+			description: "A skill with Russian name",
+			valid:       true,
+		},
+		{
+			name:        "unicode caseless name",
+			skillName:   "技能",
+			description: "A skill with Chinese name",
+			valid:       true,
+		},
+		{
+			name:        "unicode caseless name at 64 characters",
+			skillName:   strings.Repeat("技", 64),
+			description: "Fill PDF forms",
+			valid:       true,
+		},
+		{
 			name:        "unicode digit in name",
 			skillName:   "skill-٣",
 			description: "Fill PDF forms",
@@ -249,8 +267,18 @@ func TestSkill_FrontmatterConstraints(t *testing.T) {
 			description: "Fill PDF forms",
 		},
 		{
+			name:        "unicode uppercase cyrillic name",
+			skillName:   "НАВЫК",
+			description: "Fill PDF forms",
+		},
+		{
 			name:        "unicode name at 65 characters",
 			skillName:   strings.Repeat("é", 65),
+			description: "Fill PDF forms",
+		},
+		{
+			name:        "unicode caseless name at 65 characters",
+			skillName:   strings.Repeat("技", 65),
 			description: "Fill PDF forms",
 		},
 		{

@@ -159,11 +159,11 @@ func (s Skill) File(uri string) (SkillFile, bool) {
 // Validate reports whether the entry can be loaded. Hosts must not load an
 // entry that fails: resources is missing or neither an array nor "dynamic",
 // a required field is absent, the frontmatter violates the Agent Skills
-// constraints (name is 1-64 lowercase letters, digits, or hyphens with no
-// leading, trailing, or consecutive hyphens; description is 1-1024
-// characters), or the manifest disagrees with the skill URI. Each resource
-// URI must be that skill's SKILL.md or a file whose decoded path stays
-// inside the skill directory.
+// constraints (name is 1-64 characters with no uppercase characters, limited
+// to Unicode letters, numbers, and hyphens with no leading, trailing, or
+// consecutive hyphens; description is 1-1024 characters), or the manifest
+// disagrees with the skill URI. Each resource URI must be that skill's
+// SKILL.md or a file whose decoded path stays inside the skill directory.
 func (s Skill) Validate() error {
 	if s.URI == "" {
 		return fmt.Errorf("%w: uri is empty", ErrInvalidSkill)
@@ -231,8 +231,9 @@ func (s Skill) Validate() error {
 }
 
 // validateSkillName enforces the Agent Skills naming rules: 1-64 Unicode
-// characters using lowercase letters, digits, or hyphens, with no leading,
-// trailing, or consecutive hyphens.
+// characters using letters, numbers, or hyphens, with no uppercase
+// characters and no leading, trailing, or consecutive hyphens. Letters from
+// scripts without case, such as Chinese, are accepted.
 func validateSkillName(name string) error {
 	if name == "" {
 		return fmt.Errorf("%w: frontmatter name is missing", ErrInvalidSkill)
@@ -240,22 +241,19 @@ func validateSkillName(name string) error {
 	if utf8.RuneCountInString(name) > maxSkillNameLength {
 		return fmt.Errorf("%w: frontmatter name %q exceeds %d characters", ErrInvalidSkill, name, maxSkillNameLength)
 	}
-	previousHyphen := true
-	for _, r := range name {
-		if r == '-' {
-			if previousHyphen {
-				return fmt.Errorf("%w: frontmatter name %q has a leading or consecutive hyphen", ErrInvalidSkill, name)
-			}
-			previousHyphen = true
-			continue
-		}
-		if !unicode.IsLower(r) && !unicode.IsDigit(r) {
-			return fmt.Errorf("%w: frontmatter name %q must contain only lowercase letters, digits, and hyphens", ErrInvalidSkill, name)
-		}
-		previousHyphen = false
+	if name != strings.ToLower(name) {
+		return fmt.Errorf("%w: frontmatter name %q must be lowercase", ErrInvalidSkill, name)
 	}
-	if previousHyphen {
-		return fmt.Errorf("%w: frontmatter name %q has a trailing hyphen", ErrInvalidSkill, name)
+	if strings.HasPrefix(name, "-") || strings.HasSuffix(name, "-") {
+		return fmt.Errorf("%w: frontmatter name %q must not start or end with a hyphen", ErrInvalidSkill, name)
+	}
+	if strings.Contains(name, "--") {
+		return fmt.Errorf("%w: frontmatter name %q must not contain consecutive hyphens", ErrInvalidSkill, name)
+	}
+	for _, r := range name {
+		if r != '-' && !unicode.IsLetter(r) && !unicode.IsNumber(r) {
+			return fmt.Errorf("%w: frontmatter name %q must contain only lowercase letters, numbers, and hyphens", ErrInvalidSkill, name)
+		}
 	}
 	return nil
 }
