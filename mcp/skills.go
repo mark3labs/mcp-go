@@ -47,21 +47,28 @@ type SkillFile struct {
 	Size int64 `json:"size"`
 }
 
-// UnmarshalJSON requires uri, digest, and size. A missing size is not
-// treated as zero.
+// UnmarshalJSON requires uri, digest, and size. A missing or null member is
+// rejected, so an entry that decodes directly is one the manifest rules can
+// validate. An explicitly supplied zero size is accepted.
 func (f *SkillFile) UnmarshalJSON(data []byte) error {
 	var raw struct {
-		URI    string `json:"uri"`
-		Digest string `json:"digest"`
-		Size   *int64 `json:"size"`
+		URI    *string `json:"uri"`
+		Digest *string `json:"digest"`
+		Size   *int64  `json:"size"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
 	}
+	if raw.URI == nil {
+		return fmt.Errorf("%w: file uri is missing", ErrInvalidSkill)
+	}
+	if raw.Digest == nil {
+		return fmt.Errorf("%w: file digest is missing", ErrInvalidSkill)
+	}
 	if raw.Size == nil {
 		return fmt.Errorf("%w: file size is missing", ErrInvalidSkill)
 	}
-	*f = SkillFile{URI: raw.URI, Digest: raw.Digest, Size: *raw.Size}
+	*f = SkillFile{URI: *raw.URI, Digest: *raw.Digest, Size: *raw.Size}
 	return nil
 }
 
@@ -119,14 +126,48 @@ func (r *SkillResources) UnmarshalJSON(data []byte) error {
 }
 
 // Skill is one skills/list or skills/get entry: the SKILL.md URI, its
-// frontmatter, and the file manifest.
+// frontmatter, the file manifest, and entry-level metadata.
 type Skill struct {
 	// URI is the resource URI of the skill's SKILL.md.
 	URI string `json:"uri"`
-	// Frontmatter is the SKILL.md YAML frontmatter rendered as JSON.
+	// Frontmatter is the SKILL.md YAML frontmatter rendered as JSON. Numbers
+	// decode as [json.Number], so a verbatim frontmatter value survives
+	// decoding without the precision loss of float64.
 	Frontmatter map[string]any `json:"frontmatter"`
 	// Resources is the file manifest, or dynamic when digests cannot be published.
 	Resources SkillResources `json:"resources"`
+	// Meta is the entry-level _meta object, when the server sent one.
+	Meta *Meta `json:"_meta,omitempty"`
+}
+
+// UnmarshalJSON decodes a skill entry. Frontmatter numbers are decoded as
+// [json.Number] so list, get, and direct decoding agree and keep every
+// frontmatter value verbatim. name and description stay strings.
+func (s *Skill) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		URI         string          `json:"uri"`
+		Frontmatter json.RawMessage `json:"frontmatter"`
+		Resources   json.RawMessage `json:"resources"`
+		Meta        *Meta           `json:"_meta,omitempty"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	skill := Skill{URI: raw.URI, Meta: raw.Meta}
+	if frontmatter := bytes.TrimSpace(raw.Frontmatter); len(frontmatter) > 0 && !bytes.Equal(frontmatter, []byte("null")) {
+		decoder := json.NewDecoder(bytes.NewReader(frontmatter))
+		decoder.UseNumber()
+		if err := decoder.Decode(&skill.Frontmatter); err != nil {
+			return err
+		}
+	}
+	if resources := bytes.TrimSpace(raw.Resources); len(resources) > 0 {
+		if err := json.Unmarshal(resources, &skill.Resources); err != nil {
+			return err
+		}
+	}
+	*s = skill
+	return nil
 }
 
 // Name returns the frontmatter name, or an empty string when it is absent
@@ -164,9 +205,14 @@ func (s Skill) File(uri string) (SkillFile, bool) {
 // consecutive hyphens; description is 1-1024 characters), or the manifest
 // disagrees with the skill URI. Each resource URI must be that skill's
 // SKILL.md or a file whose decoded path stays inside the skill directory.
+// Skill and resource URIs follow the skill://<skill-path>/<file-path> form,
+// so a URI carrying a query or fragment is rejected.
 func (s Skill) Validate() error {
 	if s.URI == "" {
 		return fmt.Errorf("%w: uri is empty", ErrInvalidSkill)
+	}
+	if skillURIHasQueryOrFragment(s.URI) {
+		return fmt.Errorf("%w: uri %q must not carry a query or fragment", ErrInvalidSkill, s.URI)
 	}
 	nameFromURI, ok := skillNameFromURI(s.URI)
 	if !ok {
@@ -258,13 +304,23 @@ func validateSkillName(name string) error {
 	return nil
 }
 
+// skillURIHasQueryOrFragment reports whether uri carries a query or fragment
+// component. The Skills URI binding is <scheme>://<skill-path>/<file-path>,
+// so an unencoded "?" or "#" can only start such a component and a skill or
+// resource URI must not carry one.
+func skillURIHasQueryOrFragment(uri string) bool {
+	return strings.ContainsAny(uri, "?#")
+}
+
 // skillNameFromURI returns the final skill-path segment of a SKILL.md URI.
+// The URI must end in SKILL.md both verbatim and in its parsed path, and it
+// must not carry a query or fragment, so this agrees with skillDirectory.
 func skillNameFromURI(uri string) (string, bool) {
-	if !strings.HasSuffix(uri, "/SKILL.md") {
+	if !strings.HasSuffix(uri, "/SKILL.md") || skillURIHasQueryOrFragment(uri) {
 		return "", false
 	}
 	parsed, err := url.Parse(uri)
-	if err != nil || parsed.Scheme == "" {
+	if err != nil || parsed.Scheme == "" || parsed.Opaque != "" || !strings.HasSuffix(parsed.Path, "/SKILL.md") {
 		return "", false
 	}
 	path := strings.Trim(strings.TrimSuffix(parsed.Path, "/SKILL.md"), "/")
@@ -284,7 +340,8 @@ func skillNameFromURI(uri string) (string, bool) {
 
 // skillResourceInside reports whether fileURI is the skill's SKILL.md or
 // another file inside that skill directory. Path segments are checked after
-// percent-decoding; an empty, ".", or ".." segment cannot leave the directory.
+// percent-decoding; an empty, ".", or ".." segment cannot leave the directory,
+// and a resource URI carrying a query or fragment is rejected.
 func skillResourceInside(skillURI, fileURI string) error {
 	dir, err := skillDirectory(skillURI)
 	if err != nil {
@@ -293,6 +350,9 @@ func skillResourceInside(skillURI, fileURI string) error {
 	file, err := url.Parse(fileURI)
 	if err != nil || file.Scheme == "" || file.Opaque != "" {
 		return fmt.Errorf("%w: resource %q is outside %q", ErrInvalidSkill, fileURI, dir.prefix)
+	}
+	if skillURIHasQueryOrFragment(fileURI) {
+		return fmt.Errorf("%w: resource %q must not carry a query or fragment", ErrInvalidSkill, fileURI)
 	}
 	user := ""
 	if file.User != nil {
@@ -317,6 +377,12 @@ type skillDir struct {
 }
 
 func skillDirectory(skillURI string) (skillDir, error) {
+	if skillURIHasQueryOrFragment(skillURI) {
+		return skillDir{}, fmt.Errorf("%w: uri %q must not carry a query or fragment", ErrInvalidSkill, skillURI)
+	}
+	if !strings.HasSuffix(skillURI, "/SKILL.md") {
+		return skillDir{}, fmt.Errorf("%w: uri %q is not a SKILL.md resource", ErrInvalidSkill, skillURI)
+	}
 	parsed, err := url.Parse(skillURI)
 	if err != nil || parsed.Scheme == "" || parsed.Opaque != "" || !strings.HasSuffix(parsed.Path, "/SKILL.md") {
 		return skillDir{}, fmt.Errorf("%w: uri %q is not a SKILL.md resource", ErrInvalidSkill, skillURI)
@@ -382,18 +448,22 @@ type ListSkillsRequest struct {
 	Header http.Header `json:"-"`
 }
 
-// ListSkillsResult is a skills/list result. UnmarshalJSON drops individual
-// entries that are invalid and fails the page when skills is missing, null,
-// or not an array.
+// ListSkillsResult is a skills/list result. UnmarshalJSON fails the page for
+// an unsupported result type or when skills is missing, null, or not an
+// array, and drops individual entries that are invalid.
 type ListSkillsResult struct {
 	PaginatedResult
 	Skills []Skill `json:"skills"`
 }
 
 // UnmarshalJSON decodes a skills/list page. Invalid entries are omitted so
-// one bad skill does not discard the rest of the page. A page whose skills
-// member is missing, null, or not an array is an error.
+// one bad skill does not discard the rest of the page. A page whose result
+// type is not complete, or whose skills member is missing, null, or not an
+// array, is an error.
 func (r *ListSkillsResult) UnmarshalJSON(data []byte) error {
+	if err := checkSkillsResultType(data, "skills/list"); err != nil {
+		return err
+	}
 	var aux struct {
 		PaginatedResult
 		Skills json.RawMessage `json:"skills"`
@@ -427,6 +497,29 @@ func (r *ListSkillsResult) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
+// checkSkillsResultType rejects a skills result whose resultType is present
+// and not complete. Both skills methods define a complete result; an absent
+// resultType is complete for servers on earlier protocol versions. A payload
+// that is not a JSON object is left to the caller's own decoding, which
+// reports the envelope error.
+func checkSkillsResultType(data []byte, method string) error {
+	var probe struct {
+		ResultType json.RawMessage `json:"resultType"`
+	}
+	if err := json.Unmarshal(data, &probe); err != nil {
+		return nil
+	}
+	trimmed := bytes.TrimSpace(probe.ResultType)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	var resultType ResultType
+	if err := json.Unmarshal(trimmed, &resultType); err != nil || !resultType.IsComplete() {
+		return fmt.Errorf("%w: %s result type %s is not supported", ErrInvalidSkill, method, trimmed)
+	}
+	return nil
+}
+
 // GetSkillRequest is a skills/get request.
 type GetSkillRequest struct {
 	Request
@@ -443,17 +536,24 @@ type GetSkillParams struct {
 }
 
 // GetSkillResult is a skills/get result. The skill entry matches one
-// skills/list entry. UnmarshalJSON fails when that entry is invalid.
+// skills/list entry, and the result carries the base protocol's caching
+// hints. UnmarshalJSON fails when the result type is unsupported or that
+// entry is invalid.
 type GetSkillResult struct {
-	Result
+	CacheableResult
 	Skill Skill `json:"skill"`
 }
 
 // UnmarshalJSON decodes a skills/get result and rejects an invalid entry.
-// Unlike skills/list, a single invalid skill fails the call.
+// Unlike skills/list, a single invalid skill fails the call. An entry that
+// cannot decode reports [ErrInvalidSkill] and keeps the underlying JSON
+// error, while an error decoding the response envelope stays separate.
 func (r *GetSkillResult) UnmarshalJSON(data []byte) error {
+	if err := checkSkillsResultType(data, "skills/get"); err != nil {
+		return err
+	}
 	var aux struct {
-		Result
+		CacheableResult
 		Skill json.RawMessage `json:"skill"`
 	}
 	if err := json.Unmarshal(data, &aux); err != nil {
@@ -465,11 +565,11 @@ func (r *GetSkillResult) UnmarshalJSON(data []byte) error {
 	}
 	var skill Skill
 	if err := json.Unmarshal(trimmed, &skill); err != nil {
-		return fmt.Errorf("skills/get skill: %w", err)
+		return fmt.Errorf("%w: skills/get skill: %w", ErrInvalidSkill, err)
 	}
 	if err := skill.Validate(); err != nil {
 		return fmt.Errorf("skills/get skill: %w", err)
 	}
-	*r = GetSkillResult{Result: aux.Result, Skill: skill}
+	*r = GetSkillResult{CacheableResult: aux.CacheableResult, Skill: skill}
 	return nil
 }

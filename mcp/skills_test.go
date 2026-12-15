@@ -528,3 +528,336 @@ func TestNewSkillResults(t *testing.T) {
 func skillEntryJSON(uri, name, description, resources string) string {
 	return `{"uri":"` + uri + `","frontmatter":{"name":"` + name + `","description":"` + description + `"},"resources":` + resources + `}`
 }
+
+func TestSkillFile_RequiresMembers(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		raw  string
+		ok   bool
+	}{
+		{
+			name: "complete",
+			raw:  `{"uri":"skill://git-workflow/SKILL.md","digest":"` + testSkillDigest + `","size":1}`,
+			ok:   true,
+		},
+		{
+			name: "explicit zero size",
+			raw:  `{"uri":"skill://git-workflow/SKILL.md","digest":"` + testSkillDigest + `","size":0}`,
+			ok:   true,
+		},
+		{
+			name: "missing uri",
+			raw:  `{"digest":"` + testSkillDigest + `","size":1}`,
+		},
+		{
+			name: "null uri",
+			raw:  `{"uri":null,"digest":"` + testSkillDigest + `","size":1}`,
+		},
+		{
+			name: "missing digest",
+			raw:  `{"uri":"skill://git-workflow/SKILL.md","size":1}`,
+		},
+		{
+			name: "null digest",
+			raw:  `{"uri":"skill://git-workflow/SKILL.md","digest":null,"size":1}`,
+		},
+		{
+			name: "missing size",
+			raw:  `{"uri":"skill://git-workflow/SKILL.md","digest":"` + testSkillDigest + `"}`,
+		},
+		{
+			name: "null size",
+			raw:  `{"uri":"skill://git-workflow/SKILL.md","digest":"` + testSkillDigest + `","size":null}`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var file SkillFile
+			err := json.Unmarshal([]byte(tt.raw), &file)
+			if tt.ok {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorIs(t, err, ErrInvalidSkill)
+			assert.Equal(t, SkillFile{}, file)
+		})
+	}
+
+	entry := `{"uri":"skill://git-workflow/SKILL.md","frontmatter":{"name":"git-workflow","description":"rules"},"resources":[{"uri":"skill://git-workflow/SKILL.md","size":1}]}`
+
+	var listed ListSkillsResult
+	require.NoError(t, json.Unmarshal([]byte(`{"skills":[`+entry+`]}`), &listed))
+	assert.Empty(t, listed.Skills)
+
+	var got GetSkillResult
+	require.ErrorIs(t, json.Unmarshal([]byte(`{"skill":`+entry+`}`), &got), ErrInvalidSkill)
+}
+
+func TestSkill_KeepsEntryMeta(t *testing.T) {
+	t.Parallel()
+
+	entry := `{
+		"uri":"skill://git-workflow/SKILL.md",
+		"frontmatter":{"name":"git-workflow","description":"rules"},
+		"resources":"dynamic",
+		"_meta":{"io.modelcontextprotocol.skills/source":"registry"}
+	}`
+
+	var skill Skill
+	require.NoError(t, json.Unmarshal([]byte(entry), &skill))
+	require.NotNil(t, skill.Meta)
+	assert.Equal(t, "registry", skill.Meta.AdditionalFields["io.modelcontextprotocol.skills/source"])
+
+	var listed ListSkillsResult
+	require.NoError(t, json.Unmarshal([]byte(`{"skills":[`+entry+`]}`), &listed))
+	require.Len(t, listed.Skills, 1)
+	require.NotNil(t, listed.Skills[0].Meta)
+	assert.Equal(t, "registry", listed.Skills[0].Meta.AdditionalFields["io.modelcontextprotocol.skills/source"])
+
+	var got GetSkillResult
+	require.NoError(t, json.Unmarshal([]byte(`{"skill":`+entry+`}`), &got))
+	require.NotNil(t, got.Skill.Meta)
+	assert.Equal(t, "registry", got.Skill.Meta.AdditionalFields["io.modelcontextprotocol.skills/source"])
+
+	encoded, err := json.Marshal(skill)
+	require.NoError(t, err)
+	assert.Contains(t, string(encoded), `"_meta"`)
+
+	without := skillEntryJSON("skill://git-workflow/SKILL.md", "git-workflow", "rules", `"dynamic"`)
+	var plain Skill
+	require.NoError(t, json.Unmarshal([]byte(without), &plain))
+	assert.Nil(t, plain.Meta)
+}
+
+func TestSkill_RejectsQueryAndFragmentURIs(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		skill    string
+		skillURI string
+		fileURI  string
+		dynamic  bool
+		valid    bool
+	}{
+		{
+			name:     "skill uri with query",
+			skill:    "pdf",
+			skillURI: "https://host/skills/pdf/SKILL.md?ref=main",
+			dynamic:  true,
+		},
+		{
+			name:     "skill uri with query holding the suffix",
+			skill:    "pdf",
+			skillURI: "https://host/skills/pdf/SKILL.md?ref=/SKILL.md",
+			dynamic:  true,
+		},
+		{
+			name:     "skill uri with query that only looks like SKILL.md",
+			skill:    "refunds",
+			skillURI: "skill://acme/refunds?x=/SKILL.md",
+			dynamic:  true,
+		},
+		{
+			name:     "skill uri with fragment",
+			skill:    "pdf",
+			skillURI: "skill://pdf/SKILL.md#top",
+			dynamic:  true,
+		},
+		{
+			name:     "resource uri with query",
+			skill:    "pdf",
+			skillURI: "skill://pdf/SKILL.md",
+			fileURI:  "skill://pdf/reference.md?v=2",
+		},
+		{
+			name:     "resource uri with fragment",
+			skill:    "pdf",
+			skillURI: "skill://pdf/SKILL.md",
+			fileURI:  "skill://pdf/reference.md#top",
+		},
+		{
+			name:     "plain uris",
+			skill:    "pdf",
+			skillURI: "skill://pdf/SKILL.md",
+			fileURI:  "skill://pdf/reference.md",
+			valid:    true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			resources := `"dynamic"`
+			if !tt.dynamic {
+				resources = `[
+					{"uri":"` + tt.skillURI + `","digest":"` + testSkillDigest + `","size":1},
+					{"uri":"` + tt.fileURI + `","digest":"` + testSkillDigest + `","size":1}
+				]`
+			}
+			entry := skillEntryJSON(tt.skillURI, tt.skill, "Skill files", resources)
+
+			var skill Skill
+			require.NoError(t, json.Unmarshal([]byte(entry), &skill))
+			err := skill.Validate()
+
+			var listed ListSkillsResult
+			require.NoError(t, json.Unmarshal([]byte(`{"skills":[`+entry+`]}`), &listed))
+
+			var got GetSkillResult
+			getErr := json.Unmarshal([]byte(`{"skill":`+entry+`}`), &got)
+
+			_, nameOK := skillNameFromURI(tt.skillURI)
+			assert.Equal(t, !skillURIHasQueryOrFragment(tt.skillURI), nameOK)
+
+			if tt.valid {
+				require.NoError(t, err)
+				require.Len(t, listed.Skills, 1)
+				require.NoError(t, getErr)
+				return
+			}
+			require.ErrorIs(t, err, ErrInvalidSkill)
+			assert.ErrorContains(t, err, "query or fragment")
+			assert.Empty(t, listed.Skills)
+			require.ErrorIs(t, getErr, ErrInvalidSkill)
+		})
+	}
+}
+
+func TestSkillResults_RejectUnsupportedResultType(t *testing.T) {
+	t.Parallel()
+
+	entry := skillEntryJSON("skill://git-workflow/SKILL.md", "git-workflow", "rules", `"dynamic"`)
+
+	tests := []struct {
+		name       string
+		resultType string
+		ok         bool
+	}{
+		{name: "absent", ok: true},
+		{name: "complete", resultType: `"complete"`, ok: true},
+		{name: "unknown", resultType: `"unknown-kind"`},
+		{name: "input required", resultType: `"input_required"`},
+		{name: "not a string", resultType: `123`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			envelope := ""
+			if tt.resultType != "" {
+				envelope = `"resultType":` + tt.resultType + `,`
+			}
+
+			var listed ListSkillsResult
+			listErr := json.Unmarshal([]byte(`{`+envelope+`"skills":[`+entry+`]}`), &listed)
+
+			var got GetSkillResult
+			getErr := json.Unmarshal([]byte(`{`+envelope+`"skill":`+entry+`}`), &got)
+
+			if tt.ok {
+				require.NoError(t, listErr)
+				require.Len(t, listed.Skills, 1)
+				require.NoError(t, getErr)
+				assert.Equal(t, "git-workflow", got.Skill.Name())
+				return
+			}
+			require.ErrorIs(t, listErr, ErrInvalidSkill)
+			assert.Empty(t, listed.Skills)
+			require.ErrorIs(t, getErr, ErrInvalidSkill)
+		})
+	}
+
+	var page ListSkillsResult
+	require.ErrorIs(t, json.Unmarshal([]byte(`{"resultType":"unknown-kind","skills":[]}`), &page), ErrInvalidSkill)
+}
+
+func TestSkill_PreservesFrontmatterNumbers(t *testing.T) {
+	t.Parallel()
+
+	entry := `{
+		"uri":"skill://git-workflow/SKILL.md",
+		"frontmatter":{
+			"name":"git-workflow",
+			"description":"rules",
+			"metadata":{"build":9007199254740993,"exact":9007199254740992,"ratio":0.10}
+		},
+		"resources":"dynamic"
+	}`
+
+	assertNumbers := func(t *testing.T, frontmatter map[string]any) {
+		t.Helper()
+
+		assert.Equal(t, "git-workflow", frontmatter["name"])
+		assert.Equal(t, "rules", frontmatter["description"])
+		metadata, ok := frontmatter["metadata"].(map[string]any)
+		require.True(t, ok)
+		assert.Equal(t, json.Number("9007199254740993"), metadata["build"])
+		assert.Equal(t, json.Number("9007199254740992"), metadata["exact"])
+		assert.Equal(t, json.Number("0.10"), metadata["ratio"])
+	}
+
+	var skill Skill
+	require.NoError(t, json.Unmarshal([]byte(entry), &skill))
+	assertNumbers(t, skill.Frontmatter)
+
+	var listed ListSkillsResult
+	require.NoError(t, json.Unmarshal([]byte(`{"skills":[`+entry+`]}`), &listed))
+	require.Len(t, listed.Skills, 1)
+	assertNumbers(t, listed.Skills[0].Frontmatter)
+
+	var got GetSkillResult
+	require.NoError(t, json.Unmarshal([]byte(`{"skill":`+entry+`}`), &got))
+	assertNumbers(t, got.Skill.Frontmatter)
+
+	encoded, err := json.Marshal(skill)
+	require.NoError(t, err)
+	assert.Contains(t, string(encoded), "9007199254740993")
+	assert.Contains(t, string(encoded), "0.10")
+}
+
+func TestGetSkillResult_KeepsCacheHints(t *testing.T) {
+	t.Parallel()
+
+	entry := skillEntryJSON("skill://git-workflow/SKILL.md", "git-workflow", "rules", `"dynamic"`)
+
+	var got GetSkillResult
+	require.NoError(t, json.Unmarshal([]byte(`{"resultType":"complete","ttlMs":300000,"cacheScope":"public","skill":`+entry+`}`), &got))
+	require.NotNil(t, got.TTLMs)
+	assert.Equal(t, int64(300000), *got.TTLMs)
+	assert.Equal(t, CacheScopePublic, got.CacheScope)
+	assert.Equal(t, ResultTypeComplete, got.ResultType)
+	assert.Equal(t, "git-workflow", got.Skill.Name())
+	ttl, ok := got.TTL()
+	assert.True(t, ok)
+	assert.Equal(t, int64(300000), ttl)
+
+	var legacy GetSkillResult
+	require.NoError(t, json.Unmarshal([]byte(`{"skill":`+entry+`}`), &legacy))
+	assert.Nil(t, legacy.TTLMs)
+	assert.Empty(t, legacy.CacheScope)
+}
+
+func TestGetSkillResult_EntryTypeErrorsMatchErrInvalidSkill(t *testing.T) {
+	t.Parallel()
+
+	entry := `{"uri":"skill://git-workflow/SKILL.md","frontmatter":[],"resources":"dynamic"}`
+
+	var got GetSkillResult
+	err := json.Unmarshal([]byte(`{"skill":`+entry+`}`), &got)
+	require.ErrorIs(t, err, ErrInvalidSkill)
+	var typeErr *json.UnmarshalTypeError
+	assert.ErrorAs(t, err, &typeErr)
+
+	var listed ListSkillsResult
+	require.NoError(t, json.Unmarshal([]byte(`{"skills":[`+entry+`]}`), &listed))
+	assert.Empty(t, listed.Skills)
+
+	err = json.Unmarshal([]byte(`[]`), &got)
+	require.Error(t, err)
+	assert.NotErrorIs(t, err, ErrInvalidSkill)
+}

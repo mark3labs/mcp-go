@@ -301,3 +301,56 @@ func (t *skillReadTransport) SendRequest(_ context.Context, request transport.JS
 		Result:  json.RawMessage(body),
 	}, nil
 }
+
+func TestClient_GetSkillRejectsEntryTypeErrorAndResultType(t *testing.T) {
+	t.Parallel()
+
+	rejected := []struct {
+		name string
+		body string
+	}{
+		{
+			name: "entry type error",
+			body: `{"skill":{"uri":"skill://git-workflow/SKILL.md","frontmatter":[],"resources":"dynamic"}}`,
+		},
+		{
+			name: "unsupported result type",
+			body: `{"resultType":"unknown-kind","skill":{"uri":"skill://git-workflow/SKILL.md","frontmatter":{"name":"git-workflow","description":"rules"},"resources":"dynamic"}}`,
+		},
+	}
+	for _, tt := range rejected {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			tr := &staticResultTransport{method: "skills/get", body: tt.body}
+			c := NewClient(tr, WithSession())
+			_, err := c.GetSkill(t.Context(), mcp.GetSkillRequest{
+				Params: mcp.GetSkillParams{URI: "skill://git-workflow/SKILL.md"},
+			})
+			require.ErrorIs(t, err, mcp.ErrInvalidSkill)
+		})
+	}
+
+	tr := &staticResultTransport{method: "skills/get", body: `{"ttlMs":300000,"cacheScope":"public","skill":{"uri":"skill://git-workflow/SKILL.md","frontmatter":{"name":"git-workflow","description":"rules"},"resources":"dynamic"}}`}
+	c := NewClient(tr, WithSession())
+	got, err := c.GetSkill(t.Context(), mcp.GetSkillRequest{
+		Params: mcp.GetSkillParams{URI: "skill://git-workflow/SKILL.md"},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, got.TTLMs)
+	assert.Equal(t, int64(300000), *got.TTLMs)
+	assert.Equal(t, mcp.CacheScopePublic, got.CacheScope)
+}
+
+func TestClient_ListSkillsRejectsUnsupportedResultType(t *testing.T) {
+	t.Parallel()
+
+	tr := &scriptedPageTransport{
+		method: "skills/list",
+		pages:  []json.RawMessage{json.RawMessage(`{"resultType":"unknown-kind","skills":[]}`)},
+	}
+	c := NewClient(tr, WithSession())
+
+	_, err := c.ListSkills(t.Context(), mcp.ListSkillsRequest{})
+	require.ErrorIs(t, err, mcp.ErrInvalidSkill)
+}
