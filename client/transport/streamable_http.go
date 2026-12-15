@@ -193,6 +193,9 @@ type StreamableHTTP struct {
 
 	initialized     chan struct{}
 	initializedOnce sync.Once
+	// listenStarted ensures repeated Start calls before initialize spawn a
+	// single continuous listener instead of one per call.
+	listenStarted atomic.Bool
 
 	notificationHandler func(mcp.JSONRPCNotification)
 	notifyMu            sync.RWMutex
@@ -276,7 +279,7 @@ func (c *StreamableHTTP) Start(ctx context.Context) error {
 	}
 
 	// For Streamable HTTP, we don't need to establish a persistent connection by default
-	if c.getListeningEnabled {
+	if c.getListeningEnabled && c.listenStarted.CompareAndSwap(false, true) {
 		go func() {
 			defer func() {
 				if r := recover(); r != nil {
