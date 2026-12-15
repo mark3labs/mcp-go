@@ -277,6 +277,9 @@ type MCPServer struct {
 	// schema. Keyed like tools and taskTools and kept in step with them under
 	// toolsMu; session tools are not cached here.
 	toolHeaderBindings map[string][]mcp.ParamHeaderBinding
+	// toolNames is the sorted union of tools and taskTools, built lazily and
+	// invalidated under toolsMu. Session tools and filter results are never cached.
+	toolNames []toolName
 	// allowServerInitiatedRequests keeps RequestSampling, RequestElicitation,
 	// and RequestRoots usable against clients speaking protocol version
 	// 2026-07-28 or later. See WithLegacyServerInitiatedRequests.
@@ -1187,6 +1190,7 @@ func (s *MCPServer) AddTools(tools ...ServerTool) {
 		staged[name] = entry
 	}
 	maps.Copy(s.tools, staged)
+	s.toolNames = nil
 	for name, entry := range staged {
 		s.toolHeaderBindings[name] = mcp.ExtractParamHeaderBindings(&entry.Tool)
 	}
@@ -1220,6 +1224,7 @@ func (s *MCPServer) AddTaskTools(taskTools ...ServerTaskTool) {
 		staged[name] = entry
 	}
 	maps.Copy(s.taskTools, staged)
+	s.toolNames = nil
 	for name, entry := range staged {
 		s.toolHeaderBindings[name] = mcp.ExtractParamHeaderBindings(&entry.Tool)
 	}
@@ -1256,6 +1261,7 @@ func (s *MCPServer) SetTools(tools ...ServerTool) {
 		delete(s.toolHeaderBindings, name)
 	}
 	s.tools = newTools
+	s.toolNames = nil
 	for name, entry := range newTools {
 		s.toolHeaderBindings[name] = mcp.ExtractParamHeaderBindings(&entry.Tool)
 	}
@@ -1304,6 +1310,7 @@ func (s *MCPServer) DeleteTools(names ...string) {
 	for _, name := range names {
 		if _, ok := s.tools[name]; ok {
 			delete(s.tools, name)
+			s.toolNames = nil
 			delete(s.toolHeaderBindings, name)
 			exists = true
 		}
@@ -2161,85 +2168,91 @@ func (s *MCPServer) handleGetPrompt(
 	return result, nil
 }
 
-// filteredTools builds the full tool candidate set (global + task + session)
-// and applies all registered tool filters. This is the single source of truth
-// for which tools are visible in a given context, used by both handleListTools
-// and handleToolCall to guarantee consistent behavior.
-func (s *MCPServer) filteredTools(ctx context.Context) []mcp.Tool {
-	// Get the base tools from the server (both regular and task tools)
+// toolName lets listByPagination select names before copying tool definitions.
+type toolName string
+
+func (n toolName) GetName() string { return string(n) }
+
+// globalTools reads the index and definitions under the same lock so a registry
+// change cannot leave a page pointing at a missing tool.
+func (s *MCPServer) globalTools(ctx context.Context, cursor mcp.Cursor, paginate bool) ([]mcp.Tool, mcp.Cursor, error) {
 	s.toolsMu.RLock()
-	tools := make([]mcp.Tool, 0, len(s.tools)+len(s.taskTools))
-
-	// Get all tool names for consistent ordering
-	toolNames := make([]string, 0, len(s.tools)+len(s.taskTools))
-	for name := range s.tools {
-		toolNames = append(toolNames, name)
-	}
-	for name := range s.taskTools {
-		toolNames = append(toolNames, name)
-	}
-
-	// Sort the tool names for consistent ordering
-	sort.Strings(toolNames)
-
-	// Add tools in sorted order
-	for _, name := range toolNames {
-		if tool, ok := s.tools[name]; ok {
-			tools = append(tools, tool.Tool)
-		} else if taskTool, ok := s.taskTools[name]; ok {
-			tools = append(tools, taskTool.Tool)
-		}
-	}
-	s.toolsMu.RUnlock()
-
-	// Check if there are session-specific tools
-	session := ClientSessionFromContext(ctx)
-	if session != nil {
-		if sessionWithTools, ok := session.(SessionWithTools); ok {
-			if sessionTools := sessionWithTools.GetSessionTools(); sessionTools != nil {
-				// Override or add session-specific tools
-				// We need to create a map first to merge the tools properly
-				toolMap := make(map[string]mcp.Tool)
-
-				// Add global tools first
-				for _, tool := range tools {
-					toolMap[tool.Name] = tool
-				}
-
-				// Then override with session-specific tools
-				for name, serverTool := range sessionTools {
-					toolMap[name] = serverTool.Tool
-				}
-
-				// Convert back to slice
-				tools = make([]mcp.Tool, 0, len(toolMap))
-				for _, tool := range toolMap {
-					tools = append(tools, tool)
-				}
-
-				// Sort again to maintain consistent ordering
-				sort.Slice(tools, func(i, j int) bool {
-					return tools[i].Name < tools[j].Name
-				})
+	if s.toolNames != nil {
+		defer s.toolsMu.RUnlock()
+	} else {
+		s.toolsMu.RUnlock()
+		s.toolsMu.Lock()
+		defer s.toolsMu.Unlock()
+		if s.toolNames == nil {
+			names := make([]toolName, 0, len(s.tools)+len(s.taskTools))
+			for name := range s.tools {
+				names = append(names, toolName(name))
 			}
+			for name := range s.taskTools {
+				names = append(names, toolName(name))
+			}
+			slices.Sort(names)
+			s.toolNames = names
 		}
 	}
 
-	// Apply tool filters if any are defined
+	names := s.toolNames
+	var next mcp.Cursor
+	if paginate {
+		var err error
+		names, next, err = listByPagination(ctx, s, cursor, names)
+		if err != nil {
+			return nil, "", err
+		}
+	}
+	tools := make([]mcp.Tool, len(names))
+	for i, name := range names {
+		if entry, ok := s.tools[string(name)]; ok {
+			tools[i] = entry.Tool
+		} else {
+			tools[i] = s.taskTools[string(name)].Tool
+		}
+	}
+	return tools, next, nil
+}
+
+func (s *MCPServer) listToolsPage(ctx context.Context, cursor mcp.Cursor) ([]mcp.Tool, mcp.Cursor, error) {
+	var overrides map[string]ServerTool
+	if session, ok := ClientSessionFromContext(ctx).(SessionWithTools); ok {
+		overrides = session.GetSessionTools()
+	}
 	s.toolFiltersMu.RLock()
-	if len(s.toolFilters) > 0 {
-		for _, filter := range s.toolFilters {
+	filters := slices.Clone(s.toolFilters)
+	s.toolFiltersMu.RUnlock()
+
+	// Session overrides and filters can change page boundaries. In that case
+	// filters must still see the full, sorted set before pagination.
+	direct := len(overrides) == 0 && len(filters) == 0
+	tools, next, err := s.globalTools(ctx, cursor, direct)
+	if direct || err != nil {
+		return tools, next, err
+	}
+
+	byName := func(a, b mcp.Tool) int { return cmp.Compare(a.Name, b.Name) }
+	if len(overrides) > 0 {
+		merged := make(map[string]mcp.Tool, len(tools)+len(overrides))
+		for _, tool := range tools {
+			merged[tool.Name] = tool
+		}
+		for name, entry := range overrides {
+			merged[name] = entry.Tool
+		}
+		tools = slices.AppendSeq(tools[:0], maps.Values(merged))
+		slices.SortFunc(tools, byName)
+	}
+	if len(filters) > 0 {
+		for _, filter := range filters {
 			tools = filter(ctx, tools)
 		}
+		// Filters may reorder their input. Cursor lookup uses binary search.
+		slices.SortFunc(tools, byName)
 	}
-	s.toolFiltersMu.RUnlock()
-	// Filters may reorder their inputs, but list pagination uses binary search
-	// over tools sorted by name.
-	sort.Slice(tools, func(i, j int) bool {
-		return tools[i].Name < tools[j].Name
-	})
-
-	return tools
+	return listByPagination(ctx, s, cursor, tools)
 }
 
 func (s *MCPServer) passesToolFilters(ctx context.Context, tool mcp.Tool) bool {
@@ -2270,15 +2283,7 @@ func (s *MCPServer) handleListTools(
 	id any,
 	request mcp.ListToolsRequest,
 ) (*mcp.ListToolsResult, *requestError) {
-	tools := s.filteredTools(ctx)
-
-	// Apply pagination
-	toolsToReturn, nextCursor, err := listByPagination(
-		ctx,
-		s,
-		request.Params.Cursor,
-		tools,
-	)
+	toolsToReturn, nextCursor, err := s.listToolsPage(ctx, request.Params.Cursor)
 	if err != nil {
 		return nil, &requestError{
 			id:   id,
