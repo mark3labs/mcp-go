@@ -355,8 +355,8 @@ func (m *serverMetrics) recordRequest(ctx context.Context, message any, method m
 }
 
 // recordTool emits the tool counter and duration. The timer is cleared before
-// the empty-name guard so a parsed call that never resolves to a tool cannot
-// leave an entry behind in the in-flight map.
+// the empty-name guard so an empty name can never leave an entry behind in the
+// in-flight map.
 func (m *serverMetrics) recordTool(ctx context.Context, message any, name, outcome string) {
 	elapsed, timed := m.stop(inflightTool, message)
 	if name == "" {

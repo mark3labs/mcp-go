@@ -105,7 +105,10 @@ Request metrics come from the server hooks, so they cover every dispatched
 method, including requests rejected before a handler runs. Tool metrics come
 from the `OnBeforeCallTool` / `OnAfterCallTool` hooks plus the error path, so
 they cover every `tools/call` request, including native task tools that call
-their handler directly. A task-augmented call is recorded as `ok` when the task
+their handler directly. Durations are recorded only when the matching start
+hook ran: a request rejected before dispatch records its counter without a
+histogram observation, and the same holds for a `tools/call` rejected before
+`OnBeforeCallTool`. A task-augmented call is recorded as `ok` when the task
 is created; the task's later outcome is observable through
 `notifications/tasks/status`. Register `WithServerMetrics` after any `WithHooks`
 option: a later `WithHooks` replaces the hook set and stops the instruments from

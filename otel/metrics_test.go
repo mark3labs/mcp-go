@@ -164,6 +164,64 @@ func TestServerMetrics_ToolErrorRecordsErrorOutcome(t *testing.T) {
 	assert.Equal(t, "error", outcome)
 }
 
+func TestServerMetrics_ToolErrorResultRecordsErrorOutcome(t *testing.T) {
+	reader, meter := newManualMeter(t)
+	s := server.NewMCPServer("metrics-srv", "1.0", otelmcp.WithServerMetrics(meter))
+	s.AddTool(mcp.Tool{Name: "invalid"}, func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return mcp.NewToolResultError("invalid arguments"), nil
+	})
+	dispatchInitialized(t, s)
+
+	callTool(t, s, "invalid")
+	rm := collectMetrics(t, reader)
+
+	toolCalls, ok := findInt64Sum(t, rm, "mcp.tool.calls")
+	require.True(t, ok, "missing mcp.tool.calls")
+	require.Len(t, toolCalls.DataPoints, 1)
+
+	name, ok := attrString(toolCalls.DataPoints[0].Attributes, attrGenAIToolName)
+	require.True(t, ok, "missing %s", attrGenAIToolName)
+	assert.Equal(t, "invalid", name, "a resolved tool keeps its name when the result carries IsError")
+
+	outcome, ok := attrString(toolCalls.DataPoints[0].Attributes, attrOutcome)
+	require.True(t, ok, "missing %s", attrOutcome)
+	assert.Equal(t, "error", outcome)
+
+	toolDuration, ok := findFloat64Histogram(t, rm, "mcp.tool.duration")
+	require.True(t, ok, "missing mcp.tool.duration")
+	require.Len(t, toolDuration.DataPoints, 1)
+	durationOutcome, ok := attrString(toolDuration.DataPoints[0].Attributes, attrOutcome)
+	require.True(t, ok, "missing %s", attrOutcome)
+	assert.Equal(t, "error", durationOutcome)
+}
+
+func TestServerMetrics_RecoveredPanicRecordsToolError(t *testing.T) {
+	reader, meter := newManualMeter(t)
+	s := server.NewMCPServer("metrics-srv", "1.0",
+		server.WithRecovery(),
+		otelmcp.WithServerMetrics(meter),
+	)
+	s.AddTool(mcp.Tool{Name: "panics"}, func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		panic("boom")
+	})
+	dispatchInitialized(t, s)
+
+	callTool(t, s, "panics")
+	rm := collectMetrics(t, reader)
+
+	toolCalls, ok := findInt64Sum(t, rm, "mcp.tool.calls")
+	require.True(t, ok, "missing mcp.tool.calls")
+	require.Len(t, toolCalls.DataPoints, 1)
+
+	name, ok := attrString(toolCalls.DataPoints[0].Attributes, attrGenAIToolName)
+	require.True(t, ok, "missing %s", attrGenAIToolName)
+	assert.Equal(t, "panics", name, "a recovered panic keeps the resolved tool name")
+
+	outcome, ok := attrString(toolCalls.DataPoints[0].Attributes, attrOutcome)
+	require.True(t, ok, "missing %s", attrOutcome)
+	assert.Equal(t, "error", outcome)
+}
+
 func TestServerMetrics_RequestDurationRecordedPerMethod(t *testing.T) {
 	reader, meter := newManualMeter(t)
 	s := server.NewMCPServer("metrics-srv", "1.0", otelmcp.WithServerMetrics(meter))
@@ -235,6 +293,36 @@ func TestServerMetrics_NativeTaskToolCallIsRecorded(t *testing.T) {
 	name, ok := attrString(toolCalls.DataPoints[0].Attributes, attrGenAIToolName)
 	require.True(t, ok, "missing %s", attrGenAIToolName)
 	assert.Equal(t, "slow", name)
+}
+
+func TestServerMetrics_FailedTaskToolCallIsBounded(t *testing.T) {
+	reader, meter := newManualMeter(t)
+	s := server.NewMCPServer("metrics-srv", "1.0", otelmcp.WithServerMetrics(meter))
+	s.AddTaskTool(mcp.Tool{
+		Name:      "slow",
+		Execution: &mcp.ToolExecution{TaskSupport: mcp.TaskSupportRequired},
+	}, func(context.Context, mcp.CallToolRequest) (*mcp.CreateTaskResult, error) {
+		return &mcp.CreateTaskResult{}, nil
+	})
+	dispatchInitialized(t, s)
+
+	// TaskSupportRequired rejects a call without task params before the handler
+	// runs. A task-tool-only name has no exported accessor, so the failed call
+	// collapses into the bounded value instead of keeping "slow".
+	callTool(t, s, "slow")
+	rm := collectMetrics(t, reader)
+
+	toolCalls, ok := findInt64Sum(t, rm, "mcp.tool.calls")
+	require.True(t, ok, "missing mcp.tool.calls")
+	require.Len(t, toolCalls.DataPoints, 1)
+
+	name, ok := attrString(toolCalls.DataPoints[0].Attributes, attrGenAIToolName)
+	require.True(t, ok, "missing %s", attrGenAIToolName)
+	assert.Equal(t, "unknown", name, "a task-tool-only failure must stay bounded")
+
+	outcome, ok := attrString(toolCalls.DataPoints[0].Attributes, attrOutcome)
+	require.True(t, ok, "missing %s", attrOutcome)
+	assert.Equal(t, "error", outcome)
 }
 
 func TestServerMetrics_RequestIDReuseAcrossSessions(t *testing.T) {
@@ -418,6 +506,31 @@ func TestWithServerMetrics_NilMeterIsNoop(t *testing.T) {
 	assert.Nil(t, s.GetHooks())
 }
 
+func TestServerMetrics_PreservesExistingHooks(t *testing.T) {
+	reader, meter := newManualMeter(t)
+	var beforeCallTool atomic.Bool
+	hooks := &server.Hooks{}
+	hooks.AddBeforeCallTool(func(context.Context, any, *mcp.CallToolRequest) {
+		beforeCallTool.Store(true)
+	})
+	s := server.NewMCPServer("metrics-srv", "1.0",
+		server.WithHooks(hooks),
+		otelmcp.WithServerMetrics(meter),
+	)
+	s.AddTool(mcp.Tool{Name: "echo"}, func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return mcp.NewToolResultText("ok"), nil
+	})
+	dispatchInitialized(t, s)
+
+	callTool(t, s, "echo")
+	assert.True(t, beforeCallTool.Load(), "WithServerMetrics must append to, not replace, existing hooks")
+
+	rm := collectMetrics(t, reader)
+	toolCalls, ok := findInt64Sum(t, rm, "mcp.tool.calls")
+	require.True(t, ok, "missing mcp.tool.calls")
+	require.Len(t, toolCalls.DataPoints, 1)
+}
+
 func TestServerMetrics_SessionIDIsOptIn(t *testing.T) {
 	reader, meter := newManualMeter(t)
 	s := server.NewMCPServer("metrics-srv", "1.0", otelmcp.WithServerMetrics(meter))
@@ -501,6 +614,9 @@ func TestServerMetrics_MalformedToolCallArgsRecordUnknownName(t *testing.T) {
 	outcome, ok := attrString(toolCalls.DataPoints[0].Attributes, attrOutcome)
 	require.True(t, ok, "missing %s", attrOutcome)
 	assert.Equal(t, "error", outcome)
+
+	_, hasDuration := findFloat64Histogram(t, rm, "mcp.tool.duration")
+	assert.False(t, hasDuration, "a call rejected before dispatch must not record a tool duration")
 }
 
 func TestServerMetrics_HandlerToolNotFoundKeepsToolName(t *testing.T) {
