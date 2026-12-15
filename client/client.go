@@ -23,7 +23,7 @@ type Client struct {
 	initialized        atomic.Bool
 	notifications      []func(mcp.JSONRPCNotification)
 	notifyMu           sync.RWMutex
-	requestID          atomic.Int64
+	requestIDGenerator RequestIDGenerator
 	clientCapabilities mcp.ClientCapabilities
 	serverCapabilities mcp.ServerCapabilities
 	protocolVersion    string
@@ -173,6 +173,42 @@ func WithDiscoverTimeout(timeout time.Duration) ClientOption {
 	}
 }
 
+// RequestIDGenerator produces the JSON-RPC ID for an outgoing request.
+//
+// It must be safe for concurrent calls and return IDs that are unique among
+// outstanding requests to the same server. A multi round-trip retry must also
+// use an ID different from the request it retries, even if another client or
+// process resumes it. Scope the generator across processes or restarts if
+// requests can be resumed across those boundaries.
+type RequestIDGenerator func() string
+
+// WithRequestIDGenerator sets the generator used for outgoing JSON-RPC
+// request IDs. By default, clients share a monotonically increasing integer
+// sequence, which keeps IDs distinct across client instances in one process.
+// To resume a request across processes or restarts, supply a custom generator
+// that meets the RequestIDGenerator contract across that scope.
+// A nil generator is ignored.
+func WithRequestIDGenerator(generator RequestIDGenerator) ClientOption {
+	return func(c *Client) {
+		if generator != nil {
+			c.requestIDGenerator = generator
+		}
+	}
+}
+
+// defaultRequestIDCounter keeps default request IDs distinct across client
+// instances, so a retry made by a new client does not reuse the ID of the
+// request it retries.
+var defaultRequestIDCounter atomic.Int64
+
+// nextRequestID returns the ID for an outgoing request.
+func (c *Client) nextRequestID() any {
+	if c.requestIDGenerator != nil {
+		return c.requestIDGenerator()
+	}
+	return defaultRequestIDCounter.Add(1)
+}
+
 // NewClient creates a new MCP client with the given transport.
 // Usage:
 //
@@ -276,7 +312,7 @@ func (c *Client) sendRequest(
 	params = c.applyRequestMeta(ctx, params)
 	header = c.applyStandardHeaders(header, method, params)
 
-	id := c.requestID.Add(1)
+	id := c.nextRequestID()
 
 	ctx, header, span := c.startSendSpan(ctx, method, header, toolName)
 
