@@ -467,17 +467,30 @@ func TestResumability_InterruptedRequestCaptured(t *testing.T) {
 
 	// Kill the connection mid-request, then let the handler finish its work.
 	cancelPost()
-	cmds <- "p2"
-	cmds <- "p3"
-	cmds <- "return"
-	store.waitTotalStored(t, 4) // p1, p2, p3, response
+	// Exceed the POST notification buffer so the forwarder must continue
+	// recording after disconnect, even before the handler returns.
+	const notifications = 128
+	deadline := time.After(waitTimeout)
+	for i := 2; i <= notifications; i++ {
+		select {
+		case cmds <- fmt.Sprintf("p%d", i):
+		case <-deadline:
+			t.Fatal("emitter stopped consuming commands after disconnect")
+		}
+	}
+	select {
+	case cmds <- "return":
+	case <-deadline:
+		t.Fatal("emitter did not finish after disconnect")
+	}
+	store.waitTotalStored(t, notifications+1)
 
 	resp2, _ := openGET(t, ts, sid, evP1.id)
 	br2 := bufio.NewReader(resp2.Body)
-	evP2 := requireEvent(t, br2)
-	assert.Equal(t, "p2", notificationData(t, evP2.data))
-	evP3 := requireEvent(t, br2)
-	assert.Equal(t, "p3", notificationData(t, evP3.data))
+	for i := 2; i <= notifications; i++ {
+		ev := requireEvent(t, br2)
+		require.Equal(t, fmt.Sprintf("p%d", i), notificationData(t, ev.data))
+	}
 	evR := requireEvent(t, br2)
 	id, text := toolResponse(t, evR.data)
 	assert.Equal(t, 42, id)

@@ -431,6 +431,11 @@ type StreamableHTTPServer struct {
 	// session's requests to the instance that created it.
 	sessionOwners *sessionOwnerStore
 
+	// tasksCtx ends when Shutdown runs, which cancels the tasks started
+	// through this server.
+	tasksCtx    context.Context
+	cancelTasks context.CancelFunc
+
 	// protectedResourceMetadata, when non-nil, is served as RFC 9728 OAuth
 	// 2.0 Protected Resource Metadata. The well-known path is derived from
 	// the configured Resource via ProtectedResourceMetadataPath.
@@ -463,6 +468,7 @@ func NewStreamableHTTPServer(server *MCPServer, opts ...StreamableHTTPOption) *S
 		sessionOwners:            newSessionOwnerStore(),
 	}
 	s.pendingRequests = newPendingRequestTable(s.sessionOwners)
+	s.tasksCtx, s.cancelTasks = context.WithCancel(context.Background())
 
 	// Apply all options
 	for _, opt := range opts {
@@ -655,11 +661,13 @@ func (s *StreamableHTTPServer) Start(addr string) error {
 }
 
 // Shutdown gracefully stops the server, closing all active sessions
-// and shutting down the HTTP server.
+// and shutting down the HTTP server. Tasks started through this server are
+// cancelled, including any a request starts after Shutdown.
 func (s *StreamableHTTPServer) Shutdown(ctx context.Context) error {
 	if s.sweeperCancel != nil {
 		s.sweeperCancel()
 	}
+	s.cancelTasks()
 
 	s.CloseSessions(ctx)
 
@@ -977,6 +985,7 @@ func (s *StreamableHTTPServer) handlePost(w HTTPResponseWriter, r *HTTPRequest) 
 	// Set the client context before handling the message
 	ctx := s.server.WithContext(r.ctx(), session)
 	ctx = WithSupportedProtocolVersions(ctx, s.supportedProtocolVersions())
+	ctx = withTaskLifetime(ctx, s.tasksCtx)
 	if s.contextFunc != nil {
 		ctx = s.contextFunc(ctx, r.asHTTPRequest())
 	}
@@ -1069,6 +1078,7 @@ func (s *StreamableHTTPServer) handlePost(w HTTPResponseWriter, r *HTTPRequest) 
 	// GET stream after the response it belongs to.
 	var scopedRequests chan scopedRequest
 	var scopedNotifications chan mcp.JSONRPCNotification
+	forwarderCancelled := ctx.Done()
 	closeDone := func() { close(done) }
 	if canStream && !era.modern {
 		scopedRequests = make(chan scopedRequest, 8)
@@ -1082,6 +1092,12 @@ func (s *StreamableHTTPServer) handlePost(w HTTPResponseWriter, r *HTTPRequest) 
 			requests:      scopedRequests,
 			notifications: scopedNotifications,
 			done:          done,
+		}
+		if resumable {
+			// A disconnected POST can still produce events for replay until
+			// HandleMessage returns. Keep consuming its queue until closeDone.
+			scoped.disconnected = r.ctx().Done()
+			forwarderCancelled = nil
 		}
 		closeDone = scoped.close
 		ctx = context.WithValue(ctx, requestScopedSSEKey{}, scoped)
@@ -1177,7 +1193,7 @@ func (s *StreamableHTTPServer) handlePost(w HTTPResponseWriter, r *HTTPRequest) 
 				}()
 			case <-done:
 				return
-			case <-ctx.Done():
+			case <-forwarderCancelled:
 				return
 			}
 		}
@@ -2390,6 +2406,10 @@ type requestScopedSSE struct {
 	notifications chan<- mcp.JSONRPCNotification
 	done          chan struct{}
 
+	// disconnected signals loss of a resumable POST connection. Its event
+	// store can still receive notifications until done closes.
+	disconnected <-chan struct{}
+
 	// sendMu orders sends against close: once close returns, every send that
 	// reported success is queued, and every later send sees done closed, so
 	// nothing is queued once the POST has drained its channels.
@@ -2455,7 +2475,17 @@ func (r *requestScopedSSE) trySend(ctx context.Context, request mcp.JSONRPCReque
 func (r *requestScopedSSE) trySendNotification(ctx context.Context, notification mcp.JSONRPCNotification) bool {
 	r.sendMu.Lock()
 	defer r.sendMu.Unlock()
-	return sendWhileOpen(ctx, r.done, r.notifications, notification)
+	if sendWhileOpen(ctx, r.done, r.notifications, notification) {
+		return true
+	}
+	select {
+	case <-r.disconnected:
+		// Keep successive notifications on one queue so replay preserves
+		// their order even when the original connection is gone.
+		return sendWhileOpen(context.WithoutCancel(ctx), r.done, r.notifications, notification)
+	default:
+		return false
+	}
 }
 
 // sendWhileOpen sends v on ch unless done is closed or ctx ends first, and
