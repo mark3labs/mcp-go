@@ -246,7 +246,7 @@ func (s *MCPServer) handleMessage(
 				code: mcp.METHOD_NOT_FOUND,
 				err:  fmt.Errorf("%q %w", baseMessage.Method, ErrRequiresModernProtocol),
 			}
-		} else {{ end }}{{ if .Group }}if s.capabilities.{{.Group}} == nil {
+		} else {{ end }}{{ if .Group }}if {{ if eq .Group "events" }}!s.eventsEnabled(){{ else }}s.capabilities.{{.Group}} == nil{{ end }} {
 			err = &requestError{
 				id:   baseMessage.ID,
 				code: mcp.METHOD_NOT_FOUND,

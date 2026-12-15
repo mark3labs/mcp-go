@@ -92,6 +92,10 @@ func (c *Client) ListEvents(
 // (events/poll). A nil cursor starts from now: the result has no events and
 // the cursor to poll with next.
 //
+// On Streamable HTTP with protocol version 2026-07-28 or later, use
+// [Client.ListEvents] first to cache the descriptor for any event type with
+// x-mcp-header annotations. PollEvents uses it to send the required headers.
+//
 // Errors defined by SEP-3415, such as NOT_FOUND or FORBIDDEN, are returned
 // as *mcp.EventsError.
 func (c *Client) PollEvents(

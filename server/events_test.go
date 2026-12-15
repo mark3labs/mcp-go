@@ -155,14 +155,18 @@ func TestEvents_ListIsPagedAndDescribesPollDelivery(t *testing.T) {
 
 func TestEvents_AddEventRejectsInvalidDefinitions(t *testing.T) {
 	srv := NewMCPServer("events", "1.0.0")
-	for name, event := range map[string]ServerEvent{
-		"no name":      {},
-		"bad schema":   {Event: mcp.EventDescriptor{Name: "x", InputSchema: json.RawMessage(`{`)}},
-		"match+check":  {Event: mcp.EventDescriptor{Name: "x"}, Check: (&counterCheck{}).check, Match: func(EventContext, EventInput, map[string]any) bool { return true }},
-		"empty header": {Event: mcp.EventDescriptor{Name: "x", InputSchema: json.RawMessage(`{"type":"object","properties":{"r":{"type":"string","x-mcp-header":""}}}`)}},
-	} {
-		t.Run(name, func(t *testing.T) {
-			assert.Panics(t, func() { srv.AddEvent(event) })
+	tests := []struct {
+		name  string
+		event ServerEvent
+	}{
+		{name: "no name"},
+		{name: "bad schema", event: ServerEvent{Event: mcp.EventDescriptor{Name: "x", InputSchema: json.RawMessage(`{`)}}},
+		{name: "match+check", event: ServerEvent{Event: mcp.EventDescriptor{Name: "x"}, Check: (&counterCheck{}).check, Match: func(EventContext, EventInput, map[string]any) bool { return true }}},
+		{name: "empty header", event: ServerEvent{Event: mcp.EventDescriptor{Name: "x", InputSchema: json.RawMessage(`{"type":"object","properties":{"r":{"type":"string","x-mcp-header":""}}}`)}}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Panics(t, func() { srv.AddEvent(tt.event) })
 		})
 	}
 }
@@ -292,7 +296,8 @@ func TestEvents_EmitOnlyTypesArePolledFromTheBuffer(t *testing.T) {
 		},
 		Transform: func(_ EventContext, event EventInput, arguments map[string]any) EventInput {
 			if arguments["redact"] == true {
-				event.Data = map[string]any{"severity": event.Data["severity"]}
+				delete(event.Data, "reporter")
+				event.Meta.SetMetaField("redacted", true)
 			}
 			return event
 		},
@@ -306,6 +311,7 @@ func TestEvents_EmitOnlyTypesArePolledFromTheBuffer(t *testing.T) {
 		require.NoError(t, srv.EmitEvent(t.Context(), "incident", EventInput{
 			EventID: "inc_" + strconv.Itoa(i),
 			Data:    map[string]any{"severity": severity, "reporter": "someone"},
+			Meta:    mcp.NewMetaFromMap(map[string]any{"redacted": false}),
 		}))
 	}
 
@@ -313,6 +319,7 @@ func TestEvents_EmitOnlyTypesArePolledFromTheBuffer(t *testing.T) {
 	require.Len(t, page.Events, 2)
 	assert.Equal(t, "inc_0", page.Events[0].EventID)
 	assert.Equal(t, map[string]any{"severity": "P1"}, page.Events[0].Data)
+	assert.Equal(t, true, page.Events[0].Meta.GetMetaField("redacted"))
 	assert.True(t, page.HasMore)
 
 	rest := poll(t, srv, map[string]any{"name": "incident", "arguments": map[string]any{"redact": true}, "cursor": *page.Cursor})
@@ -323,6 +330,7 @@ func TestEvents_EmitOnlyTypesArePolledFromTheBuffer(t *testing.T) {
 	p1 := poll(t, srv, map[string]any{"name": "incident", "arguments": map[string]any{"severity": "P1"}, "cursor": *start.Cursor})
 	require.Len(t, p1.Events, 3)
 	assert.Equal(t, "someone", p1.Events[0].Data["reporter"])
+	assert.Equal(t, false, p1.Events[0].Meta.GetMetaField("redacted"))
 	assert.Equal(t, *rest.Cursor, *p1.Cursor, "a cursor advances past events the subscription does not match")
 
 	foreign := poll(t, srv, map[string]any{"name": "incident", "cursor": "another-process-7"})
@@ -352,6 +360,76 @@ func TestEvents_EmitEventErrors(t *testing.T) {
 
 	assert.ErrorIs(t, srv.EmitEvent(t.Context(), "tick", EventInput{}), ErrEventNotEmitOnly)
 	assert.Error(t, srv.EmitEvent(t.Context(), "missing", EventInput{}))
+}
+
+func TestEvents_EmitBufferReplayAgeUsesOccurrenceTimestamp(t *testing.T) {
+	srv := NewMCPServer("events", "1.0.0")
+	srv.AddEvent(ServerEvent{Event: mcp.EventDescriptor{Name: "tick"}})
+	start := poll(t, srv, map[string]any{"name": "tick"})
+	require.NoError(t, srv.EmitEvent(t.Context(), "tick", EventInput{
+		EventID: "old", Timestamp: time.Now().Add(-2 * time.Hour).Format(time.RFC3339Nano),
+	}))
+	require.NoError(t, srv.EmitEvent(t.Context(), "tick", EventInput{EventID: "recent"}))
+
+	bounded := poll(t, srv, map[string]any{"name": "tick", "cursor": start.Cursor, "maxAgeMs": time.Hour.Milliseconds()})
+	require.Len(t, bounded.Events, 1)
+	assert.Equal(t, "recent", bounded.Events[0].EventID)
+	assert.True(t, bounded.Truncated)
+
+	saturated := poll(t, srv, map[string]any{"name": "tick", "cursor": start.Cursor, "maxAgeMs": int64(18446744073710)})
+	require.Len(t, saturated.Events, 2)
+	assert.False(t, saturated.Truncated)
+	assert.Equal(t, bounded.Cursor, saturated.Cursor)
+}
+
+func TestEvents_EmitBufferFullyExpiredIsAGap(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		srv := NewMCPServer("events", "1.0.0", WithEvents(EventsOptions{EmitBufferMaxAge: time.Second}))
+		srv.AddEvent(ServerEvent{Event: mcp.EventDescriptor{Name: "tick"}})
+		start := poll(t, srv, map[string]any{"name": "tick"})
+		require.NoError(t, srv.EmitEvent(t.Context(), "tick", EventInput{}))
+		time.Sleep(2 * time.Second)
+
+		gap := poll(t, srv, map[string]any{"name": "tick", "cursor": start.Cursor})
+		assert.Empty(t, gap.Events)
+		assert.True(t, gap.Truncated)
+		assert.NotEqual(t, start.Cursor, gap.Cursor)
+		next := poll(t, srv, map[string]any{"name": "tick", "cursor": gap.Cursor})
+		assert.False(t, next.Truncated)
+		assert.Equal(t, gap.Cursor, next.Cursor)
+	})
+}
+
+func TestEvents_EmitBufferCallbacksCanEmitForTheNextPoll(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		srv := NewMCPServer("events", "1.0.0")
+		srv.AddEvent(ServerEvent{
+			Event: mcp.EventDescriptor{Name: "tick"},
+			Match: func(_ EventContext, event EventInput, _ map[string]any) bool {
+				if event.EventID == "first" {
+					require.NoError(t, srv.EmitEvent(t.Context(), "tick", EventInput{EventID: "from_match"}))
+				}
+				return true
+			},
+			Transform: func(_ EventContext, event EventInput, _ map[string]any) EventInput {
+				if event.EventID == "first" {
+					require.NoError(t, srv.EmitEvent(t.Context(), "tick", EventInput{EventID: "from_transform"}))
+				}
+				return event
+			},
+		})
+		start := poll(t, srv, map[string]any{"name": "tick"})
+		require.NoError(t, srv.EmitEvent(t.Context(), "tick", EventInput{EventID: "first"}))
+		first := poll(t, srv, map[string]any{"name": "tick", "cursor": start.Cursor})
+		require.Len(t, first.Events, 1)
+		assert.Equal(t, "first", first.Events[0].EventID)
+		assert.False(t, first.HasMore)
+
+		next := poll(t, srv, map[string]any{"name": "tick", "cursor": first.Cursor})
+		require.Len(t, next.Events, 2)
+		assert.Equal(t, "from_match", next.Events[0].EventID)
+		assert.Equal(t, "from_transform", next.Events[1].EventID)
+	})
 }
 
 func TestEvents_PollLeasesDriveSubscribeHooks(t *testing.T) {
@@ -421,6 +499,53 @@ func TestEvents_RefusedSubscriptionKeepsNoLease(t *testing.T) {
 	assert.Equal(t, 2, attempts, "a refused subscription is asked again on the next poll")
 }
 
+func TestEvents_DeleteFromOnSubscribeEndsTheLease(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		srv := NewMCPServer("events", "1.0.0")
+		var subscribed, unsubscribed string
+		srv.AddEvent(ServerEvent{
+			Event: mcp.EventDescriptor{Name: "tick"},
+			OnSubscribe: func(_ context.Context, event EventContext, _ map[string]any) error {
+				subscribed = event.SubscriptionID
+				srv.DeleteEvents("tick")
+				assert.Empty(t, unsubscribed)
+				return nil
+			},
+			OnUnsubscribe: func(_ context.Context, event EventContext, _ map[string]any) {
+				assert.Empty(t, unsubscribed)
+				unsubscribed = event.SubscriptionID
+			},
+		})
+		assert.Equal(t, mcp.NOT_FOUND, pollError(t, srv, map[string]any{"name": "tick"}).Code)
+		require.NotEmpty(t, subscribed)
+		assert.Equal(t, subscribed, unsubscribed)
+		assert.Equal(t, mcp.NOT_FOUND, pollError(t, srv, map[string]any{"name": "tick"}).Code)
+	})
+}
+
+func TestEvents_PollCannotSubscribeToADeletedEntry(t *testing.T) {
+	var srv *MCPServer
+	var replace sync.Once
+	srv = NewMCPServer("events", "1.0.0", WithEvents(EventsOptions{
+		GetPrincipal: func(context.Context) (string, bool) {
+			replace.Do(func() {
+				srv.DeleteEvents("tick")
+				srv.AddEvent(ServerEvent{Event: mcp.EventDescriptor{Name: "tick"}})
+			})
+			return "alice", true
+		},
+	}))
+	srv.AddEvent(ServerEvent{
+		Event: mcp.EventDescriptor{Name: "tick"},
+		OnSubscribe: func(context.Context, EventContext, map[string]any) error {
+			t.Error("poll subscribed to a deleted event")
+			return nil
+		},
+	})
+	assert.Equal(t, mcp.NOT_FOUND, pollError(t, srv, map[string]any{"name": "tick"}).Code)
+	assert.NotNil(t, poll(t, srv, map[string]any{"name": "tick"}).Cursor)
+}
+
 func TestEvents_ListChangedGoesToStreamsThatOptedIn(t *testing.T) {
 	srv := NewMCPServer("events", "1.0.0", WithEvents(EventsOptions{ListChanged: true}))
 	session := newListenSession()
@@ -448,17 +573,21 @@ func TestEvents_ListChangedGoesToStreamsThatOptedIn(t *testing.T) {
 }
 
 func TestEvents_ListChangedSkipsSessionsThatDidNotOptIn(t *testing.T) {
-	for name, filter := range map[string]*mcp.SubscriptionFilter{
-		"legacy session without a stream": nil,
-		"stream for tool changes only":    {ToolsListChanged: true},
-	} {
-		t.Run(name, func(t *testing.T) {
+	tests := []struct {
+		name   string
+		filter *mcp.SubscriptionFilter
+	}{
+		{name: "legacy session without a stream"},
+		{name: "stream for tool changes only", filter: &mcp.SubscriptionFilter{ToolsListChanged: true}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
 			srv := NewMCPServer("events", "1.0.0", WithEvents(EventsOptions{ListChanged: true}), WithToolCapabilities(true))
 			session := newListenSession()
-			if filter == nil {
+			if tt.filter == nil {
 				require.NoError(t, srv.RegisterSession(t.Context(), session))
 			} else {
-				stop := listen(t, srv, session, *filter)
+				stop := listen(t, srv, session, *tt.filter)
 				defer stop()
 			}
 

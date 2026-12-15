@@ -222,6 +222,82 @@ func TestClient_SubscribeToEventChoosesADeliveryMode(t *testing.T) {
 	require.ErrorIs(t, err, ErrNoCompatibleDeliveryMode)
 }
 
+func TestClient_SubscribeToEventStopsOnPermanentPollErrors(t *testing.T) {
+	tests := []struct {
+		name        string
+		stop        func(t *testing.T, srv *server.MCPServer, c *Client)
+		assertError func(t *testing.T, err error)
+	}{
+		{
+			name: "header mismatch",
+			stop: func(_ *testing.T, srv *server.MCPServer, _ *Client) {
+				descriptor := regionEvent()
+				descriptor.InputSchema = json.RawMessage(`{"type":"object","properties":{"region":{"type":"string","x-mcp-header":"Zone"}}}`)
+				srv.AddEvent(server.ServerEvent{Event: descriptor})
+			},
+			assertError: func(t *testing.T, err error) {
+				var mismatch mcp.HeaderMismatchError
+				require.ErrorAs(t, err, &mismatch)
+				assert.Contains(t, mismatch.Reason, "Mcp-Param-Zone")
+			},
+		},
+		{
+			name: "closed transport",
+			stop: func(t *testing.T, _ *server.MCPServer, c *Client) {
+				require.NoError(t, c.Close())
+			},
+			assertError: func(t *testing.T, err error) {
+				require.ErrorIs(t, err, transport.ErrTransportClosed)
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := server.NewMCPServer("events", "1.0.0", server.WithEvents(server.EventsOptions{DefaultNextPoll: 10 * time.Millisecond}))
+			descriptor := regionEvent()
+			srv.AddEvent(server.ServerEvent{Event: descriptor})
+			c := newEventsClient(t, srv)
+			sub, err := c.SubscribeToEvent(t.Context(), EventSubscriptionOptions{
+				Name: descriptor.Name, Arguments: map[string]any{"region": "eu"}, PollFloor: 10 * time.Millisecond,
+			})
+			require.NoError(t, err)
+			defer sub.Close()
+			require.Eventually(t, func() bool { return sub.Cursor() != nil }, 2*time.Second, 5*time.Millisecond)
+			tt.stop(t, srv, c)
+
+			select {
+			case _, open := <-sub.Events():
+				require.False(t, open)
+			case <-time.After(2 * time.Second):
+				t.Fatal("the subscription did not end")
+			}
+			tt.assertError(t, sub.Err())
+		})
+	}
+}
+
+func TestClient_SubscribeToEventCanCancelFromOnGap(t *testing.T) {
+	srv := server.NewMCPServer("events", "1.0.0")
+	srv.AddEvent(server.ServerEvent{Event: mcp.EventDescriptor{Name: "tick"}})
+	c := newEventsClient(t, srv)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	cursor := "old-buffer-0"
+	sub, err := c.SubscribeToEvent(ctx, EventSubscriptionOptions{
+		Name: "tick", Cursor: &cursor, OnGap: func(*string) { cancel() },
+	})
+	require.NoError(t, err)
+	defer sub.Close()
+
+	select {
+	case _, open := <-sub.Events():
+		require.False(t, open)
+	case <-time.After(2 * time.Second):
+		t.Fatal("the subscription did not end")
+	}
+	require.NoError(t, sub.Err())
+}
+
 func TestEventDedupeForgetsTheOldestIDs(t *testing.T) {
 	d := newEventDedupe(2)
 	assert.False(t, d.seenBefore("a"))

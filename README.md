@@ -1174,8 +1174,13 @@ if err != nil {
 }
 defer sub.Close()
 for event := range sub.Events() {
-    // Persist sub.Cursor() to resume after a restart.
-    handle(event)
+    if err := handle(event); err != nil {
+        return err
+    }
+    // Persist sub.Cursor() after successful handling to resume after a restart.
+}
+if err := sub.Err(); err != nil {
+    return err
 }
 ```
 

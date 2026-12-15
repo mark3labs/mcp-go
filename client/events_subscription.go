@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/mark3labs/mcp-go/client/transport"
 	"github.com/mark3labs/mcp-go/mcp"
 )
 
@@ -40,7 +41,9 @@ type EventSubscriptionOptions struct {
 	// suggests. It defaults to one second.
 	PollFloor time.Duration
 	// OnGap is called when the server reports skipped events (truncated),
-	// with the fresh cursor delivery continues from.
+	// with the fresh cursor delivery continues from. To stop from OnGap,
+	// cancel the context passed to SubscribeToEvent. Close waits for OnGap
+	// to return and must be called outside the callback.
 	OnGap func(cursor *string)
 }
 
@@ -69,8 +72,10 @@ func (s *EventSubscription) DeliveryMode() mcp.DeliveryMode {
 }
 
 // Cursor returns the latest position of the subscription, to persist and
-// resume from with [EventSubscriptionOptions.Cursor]. Nil means the event
-// type has no replay, or no position is known yet.
+// resume from with [EventSubscriptionOptions.Cursor]. It advances after
+// delivery of a batch. When processing events sequentially, persist it only
+// after processing the current event successfully. Nil means the event type
+// has no replay, or no position is known yet.
 func (s *EventSubscription) Cursor() *string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -101,6 +106,7 @@ func (s *EventSubscription) setCursor(cursor *string) {
 }
 
 func (s *EventSubscription) finish(err error) {
+	s.cancel()
 	s.mu.Lock()
 	s.err = err
 	s.mu.Unlock()
@@ -213,6 +219,10 @@ func (c *Client) runPollSubscription(ctx context.Context, sub *EventSubscription
 
 		if result.Truncated && options.OnGap != nil {
 			options.OnGap(result.Cursor)
+			if ctx.Err() != nil {
+				sub.finish(nil)
+				return
+			}
 		}
 		for _, event := range result.Events {
 			if seen.seenBefore(event.EventID) {
@@ -240,13 +250,14 @@ func (c *Client) runPollSubscription(ctx context.Context, sub *EventSubscription
 }
 
 // terminalPollError reports whether a poll error ends the subscription
-// rather than being retried: an error the server returned for the request
-// itself, as opposed to a transport failure.
+// rather than being retried.
 func terminalPollError(err error) bool {
 	var eventsErr *mcp.EventsError
 	return errors.As(err, &eventsErr) ||
+		mcp.IsHeaderMismatch(err) ||
 		errors.Is(err, mcp.ErrInvalidParams) ||
 		errors.Is(err, mcp.ErrMethodNotFound) ||
+		errors.Is(err, transport.ErrTransportClosed) ||
 		errors.Is(err, ErrEventsUnsupported)
 }
 

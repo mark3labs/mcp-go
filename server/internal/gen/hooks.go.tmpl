@@ -75,7 +75,11 @@ type OnRequestInitializationFunc func(ctx context.Context, id any, message any) 
 
 
 {{range .}}
+{{if eq .Group "events"}}// OnBefore{{.HookName}}Func is called before the server handles {{.ParamType}}.
+{{end -}}
 type OnBefore{{.HookName}}Func func(ctx context.Context, id any, message *mcp.{{.ParamType}})
+{{if eq .Group "events"}}// OnAfter{{.HookName}}Func is called after the server successfully handles {{.ParamType}}.
+{{end -}}
 {{ if .ResultIsAny }}type OnAfter{{.HookName}}Func func(ctx context.Context, id any, message *mcp.{{.ParamType}}, result any){{ else }}type OnAfter{{.HookName}}Func func(ctx context.Context, id any, message *mcp.{{.ParamType}}, result *mcp.{{.ResultType}}){{ end }}
 {{end}}
 
@@ -267,10 +271,14 @@ func (c *Hooks) onRequestInitialization(ctx context.Context, id any, message any
 }
 
 {{- range .}}
+{{if eq .Group "events"}}// AddBefore{{.HookName}} registers a hook that runs before {{.ParamType}} is handled.
+{{end -}}
 func (c *Hooks) AddBefore{{.HookName}}(hook OnBefore{{.HookName}}Func) {
 	c.OnBefore{{.HookName}} = append(c.OnBefore{{.HookName}}, hook)
 }
 
+{{if eq .Group "events"}}// AddAfter{{.HookName}} registers a hook that runs after {{.ParamType}} is handled successfully.
+{{end -}}
 func (c *Hooks) AddAfter{{.HookName}}(hook OnAfter{{.HookName}}Func) {
 	c.OnAfter{{.HookName}} = append(c.OnAfter{{.HookName}}, hook)
 }

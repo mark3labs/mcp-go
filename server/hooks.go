@@ -128,10 +128,16 @@ type OnAfterCancelTaskFunc func(ctx context.Context, id any, message *mcp.Cancel
 type OnBeforeCompleteFunc func(ctx context.Context, id any, message *mcp.CompleteRequest)
 type OnAfterCompleteFunc func(ctx context.Context, id any, message *mcp.CompleteRequest, result *mcp.CompleteResult)
 
+// OnBeforeListEventsFunc is called before the server handles ListEventsRequest.
 type OnBeforeListEventsFunc func(ctx context.Context, id any, message *mcp.ListEventsRequest)
+
+// OnAfterListEventsFunc is called after the server successfully handles ListEventsRequest.
 type OnAfterListEventsFunc func(ctx context.Context, id any, message *mcp.ListEventsRequest, result *mcp.ListEventsResult)
 
+// OnBeforePollEventsFunc is called before the server handles PollEventsRequest.
 type OnBeforePollEventsFunc func(ctx context.Context, id any, message *mcp.PollEventsRequest)
+
+// OnAfterPollEventsFunc is called after the server successfully handles PollEventsRequest.
 type OnAfterPollEventsFunc func(ctx context.Context, id any, message *mcp.PollEventsRequest, result *mcp.PollEventsResult)
 
 // Hooks is the registry of callbacks that fire around request handling.
@@ -872,10 +878,13 @@ func (c *Hooks) afterComplete(ctx context.Context, id any, message *mcp.Complete
 		hook(ctx, id, message, result)
 	}
 }
+
+// AddBeforeListEvents registers a hook that runs before ListEventsRequest is handled.
 func (c *Hooks) AddBeforeListEvents(hook OnBeforeListEventsFunc) {
 	c.OnBeforeListEvents = append(c.OnBeforeListEvents, hook)
 }
 
+// AddAfterListEvents registers a hook that runs after ListEventsRequest is handled successfully.
 func (c *Hooks) AddAfterListEvents(hook OnAfterListEventsFunc) {
 	c.OnAfterListEvents = append(c.OnAfterListEvents, hook)
 }
@@ -899,10 +908,13 @@ func (c *Hooks) afterListEvents(ctx context.Context, id any, message *mcp.ListEv
 		hook(ctx, id, message, result)
 	}
 }
+
+// AddBeforePollEvents registers a hook that runs before PollEventsRequest is handled.
 func (c *Hooks) AddBeforePollEvents(hook OnBeforePollEventsFunc) {
 	c.OnBeforePollEvents = append(c.OnBeforePollEvents, hook)
 }
 
+// AddAfterPollEvents registers a hook that runs after PollEventsRequest is handled successfully.
 func (c *Hooks) AddAfterPollEvents(hook OnAfterPollEventsFunc) {
 	c.OnAfterPollEvents = append(c.OnAfterPollEvents, hook)
 }
