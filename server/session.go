@@ -291,7 +291,7 @@ func (s *MCPServer) sendNotificationToSpecificClient(session ClientSession, noti
 	// Only list changes belong to the subscription stream. Acknowledgements
 	// and request-scoped notifications keep their existing delivery path.
 	switch notification.Method {
-	case mcp.MethodNotificationToolsListChanged, mcp.MethodNotificationPromptsListChanged, mcp.MethodNotificationResourcesListChanged:
+	case mcp.MethodNotificationToolsListChanged, mcp.MethodNotificationPromptsListChanged, mcp.MethodNotificationResourcesListChanged, mcp.MethodNotificationEventsListChanged:
 		var allowed bool
 		notification, allowed = prepareSubscriptionNotification(session, notification)
 		if !allowed {

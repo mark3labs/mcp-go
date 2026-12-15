@@ -1,0 +1,246 @@
+package client
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http/httptest"
+	"strconv"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/mark3labs/mcp-go/client/transport"
+	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/mark3labs/mcp-go/server"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// newEventsClient connects a client over Streamable HTTP to srv with
+// protocol version 2026-07-28.
+func newEventsClient(t *testing.T, srv *server.MCPServer) *Client {
+	t.Helper()
+	httpServer := httptest.NewServer(server.NewStreamableHTTPServer(srv))
+	t.Cleanup(httpServer.Close)
+	tr, err := transport.NewStreamableHTTP(httpServer.URL)
+	require.NoError(t, err)
+	c := NewClient(tr)
+	t.Cleanup(func() { _ = c.Close() })
+	require.NoError(t, c.Start(t.Context()))
+	_, err = c.Initialize(t.Context(), mcp.InitializeRequest{Params: mcp.InitializeParams{
+		ClientInfo: mcp.Implementation{Name: "events-client", Version: "1.0.0"},
+	}})
+	require.NoError(t, err)
+	require.Equal(t, mcp.ProtocolVersion20260728, c.ProtocolVersion())
+	return c
+}
+
+func regionEvent() mcp.EventDescriptor {
+	return mcp.EventDescriptor{
+		Name:        "incident.created",
+		Description: "A new incident",
+		InputSchema: json.RawMessage(`{"type":"object","properties":{"region":{"type":"string","x-mcp-header":"Region"},"severity":{"type":"string"}}}`),
+	}
+}
+
+func TestClient_EventsNeedTheServerToAdvertiseThem(t *testing.T) {
+	c := newEventsClient(t, server.NewMCPServer("plain", "1.0.0", server.WithToolCapabilities(true)))
+
+	_, ok := c.EventsCapability()
+	assert.False(t, ok)
+	_, err := c.ListEvents(t.Context(), mcp.ListEventsRequest{})
+	require.ErrorIs(t, err, ErrEventsUnsupported)
+	_, err = c.PollEvents(t.Context(), mcp.PollEventsRequest{Params: mcp.PollEventsParams{Name: "x"}})
+	require.ErrorIs(t, err, ErrEventsUnsupported)
+}
+
+func TestClient_ListAndPollEvents(t *testing.T) {
+	srv := server.NewMCPServer("events", "1.0.0", server.WithEvents(server.EventsOptions{ListChanged: true}))
+	srv.AddEvent(server.ServerEvent{Event: regionEvent()})
+	c := newEventsClient(t, srv)
+
+	capability, ok := c.EventsCapability()
+	require.True(t, ok)
+	assert.True(t, capability.ListChanged)
+
+	listed, err := c.ListEvents(t.Context(), mcp.ListEventsRequest{})
+	require.NoError(t, err)
+	require.Len(t, listed.Events, 1)
+	assert.Equal(t, []mcp.DeliveryMode{mcp.DeliveryModePoll}, listed.Events[0].Delivery)
+
+	// The server checks Mcp-Param-Region against arguments.region, so these
+	// polls succeed only because the client mirrors the annotated argument.
+	params := mcp.PollEventsParams{Name: "incident.created", Arguments: map[string]any{"region": "eu-west", "severity": "P1"}}
+	start, err := c.PollEvents(t.Context(), mcp.PollEventsRequest{Params: params})
+	require.NoError(t, err)
+	assert.Empty(t, start.Events)
+	require.NotNil(t, start.Cursor)
+
+	require.NoError(t, srv.EmitEvent(t.Context(), "incident.created", server.EventInput{EventID: "inc_1", Data: map[string]any{"id": "INC-1"}}))
+
+	params.Cursor = start.Cursor
+	result, err := c.PollEvents(t.Context(), mcp.PollEventsRequest{Params: params})
+	require.NoError(t, err)
+	require.Len(t, result.Events, 1)
+	assert.Equal(t, "inc_1", result.Events[0].EventID)
+	assert.Equal(t, "incident.created", result.Events[0].Name)
+	assert.Equal(t, map[string]any{"id": "INC-1"}, result.Events[0].Data)
+}
+
+func TestClient_PollWithoutListingCannotMirrorHeaders(t *testing.T) {
+	srv := server.NewMCPServer("events", "1.0.0", server.WithEvents(server.EventsOptions{}))
+	srv.AddEvent(server.ServerEvent{Event: regionEvent()})
+	c := newEventsClient(t, srv)
+
+	_, err := c.PollEvents(t.Context(), mcp.PollEventsRequest{Params: mcp.PollEventsParams{
+		Name: "incident.created", Arguments: map[string]any{"region": "eu-west"},
+	}})
+	require.Error(t, err)
+	assert.True(t, mcp.IsHeaderMismatch(err), "got %v", err)
+}
+
+func TestClient_PollEventsReturnsEventsErrors(t *testing.T) {
+	srv := server.NewMCPServer("events", "1.0.0", server.WithEvents(server.EventsOptions{}))
+	srv.AddEvent(server.ServerEvent{
+		Event: mcp.EventDescriptor{Name: "private", Description: "Private"},
+		OnSubscribe: func(context.Context, server.EventContext, map[string]any) error {
+			return server.NewHandlerError(mcp.NewEventsError(mcp.FORBIDDEN, "Forbidden", map[string]any{"reason": "no access"}))
+		},
+	})
+	c := newEventsClient(t, srv)
+
+	_, err := c.PollEvents(t.Context(), mcp.PollEventsRequest{Params: mcp.PollEventsParams{Name: "missing"}})
+	var eventsErr *mcp.EventsError
+	require.ErrorAs(t, err, &eventsErr)
+	assert.Equal(t, mcp.NOT_FOUND, eventsErr.Code)
+	assert.Equal(t, "event", eventsErr.Data["kind"])
+
+	_, err = c.PollEvents(t.Context(), mcp.PollEventsRequest{Params: mcp.PollEventsParams{Name: "private"}})
+	require.ErrorAs(t, err, &eventsErr)
+	assert.Equal(t, mcp.FORBIDDEN, eventsErr.Code)
+	assert.Equal(t, "no access", eventsErr.Data["reason"])
+}
+
+func TestClient_ListEventsExcludesInvalidHeaderAnnotations(t *testing.T) {
+	tr := &scriptedPageTransport{
+		method: string(mcp.MethodEventsList),
+		pages: []json.RawMessage{json.RawMessage(`{"events":[
+			{"name":"ok","description":"ok","delivery":["poll"],"inputSchema":{"type":"object"},"payloadSchema":{"type":"object"}},
+			{"name":"bad","description":"bad","delivery":["poll"],"inputSchema":{"type":"object","properties":{"n":{"type":"object","x-mcp-header":"N"}}},"payloadSchema":{"type":"object"}}
+		]}`)},
+	}
+	c := NewClient(httpPageTransport{tr}, WithSession())
+	c.protocolVersion = mcp.ProtocolVersion20260728
+	c.serverCapabilities.Extensions = map[string]any{mcp.ExtensionEvents: map[string]any{}}
+
+	listed, err := c.ListEvents(t.Context(), mcp.ListEventsRequest{})
+	require.NoError(t, err)
+	require.Len(t, listed.Events, 1)
+	assert.Equal(t, "ok", listed.Events[0].Name)
+}
+
+func TestClient_SubscribeToEventDeliversPolledEvents(t *testing.T) {
+	srv := server.NewMCPServer("events", "1.0.0", server.WithEvents(server.EventsOptions{DefaultNextPoll: 10 * time.Millisecond}))
+	srv.AddEvent(server.ServerEvent{Event: mcp.EventDescriptor{Name: "tick", Description: "Tick"}})
+	c := newEventsClient(t, srv)
+
+	sub, err := c.SubscribeToEvent(t.Context(), EventSubscriptionOptions{Name: "tick", PollFloor: 10 * time.Millisecond})
+	require.NoError(t, err)
+	assert.Equal(t, mcp.DeliveryModePoll, sub.DeliveryMode())
+	require.Eventually(t, func() bool { return sub.Cursor() != nil }, 2*time.Second, 5*time.Millisecond,
+		"the first poll starts the subscription from now")
+
+	for i := range 3 {
+		require.NoError(t, srv.EmitEvent(t.Context(), "tick", server.EventInput{EventID: "evt_" + strconv.Itoa(i)}))
+	}
+	for i := range 3 {
+		select {
+		case event := <-sub.Events():
+			assert.Equal(t, "evt_"+strconv.Itoa(i), event.EventID)
+		case <-time.After(2 * time.Second):
+			t.Fatalf("event %d did not arrive", i)
+		}
+	}
+
+	sub.Close()
+	_, open := <-sub.Events()
+	assert.False(t, open)
+	assert.NoError(t, sub.Err())
+}
+
+func TestClient_SubscribeToEventEndsWhenTheServerRefuses(t *testing.T) {
+	var mu sync.Mutex
+	allowed := true
+	srv := server.NewMCPServer("events", "1.0.0", server.WithEvents(server.EventsOptions{DefaultNextPoll: 10 * time.Millisecond}))
+	srv.AddEvent(server.ServerEvent{
+		Event: mcp.EventDescriptor{Name: "tick", Description: "Tick"},
+		Check: func(context.Context, server.EventCheckRequest) (*server.EventResult, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			if !allowed {
+				return nil, server.NewHandlerError(mcp.NewEventsError(mcp.FORBIDDEN, "Forbidden", nil))
+			}
+			return &server.EventResult{Cursor: new(string)}, nil
+		},
+	})
+	c := newEventsClient(t, srv)
+
+	sub, err := c.SubscribeToEvent(t.Context(), EventSubscriptionOptions{Name: "tick", PollFloor: 10 * time.Millisecond})
+	require.NoError(t, err)
+	require.Eventually(t, func() bool { return sub.Cursor() != nil }, 2*time.Second, 5*time.Millisecond)
+
+	mu.Lock()
+	allowed = false
+	mu.Unlock()
+
+	select {
+	case _, open := <-sub.Events():
+		require.False(t, open)
+	case <-time.After(2 * time.Second):
+		t.Fatal("the subscription did not end")
+	}
+	var eventsErr *mcp.EventsError
+	require.ErrorAs(t, sub.Err(), &eventsErr)
+	assert.Equal(t, mcp.FORBIDDEN, eventsErr.Code)
+}
+
+func TestClient_SubscribeToEventChoosesADeliveryMode(t *testing.T) {
+	srv := server.NewMCPServer("events", "1.0.0", server.WithEvents(server.EventsOptions{}))
+	srv.AddEvent(server.ServerEvent{Event: mcp.EventDescriptor{Name: "tick", Description: "Tick"}})
+	c := newEventsClient(t, srv)
+
+	_, err := c.SubscribeToEvent(t.Context(), EventSubscriptionOptions{Name: "tick", Delivery: mcp.DeliveryModeWebhook})
+	require.ErrorIs(t, err, ErrNoCompatibleDeliveryMode)
+
+	_, err = c.SubscribeToEvent(t.Context(), EventSubscriptionOptions{Name: "missing"})
+	var eventsErr *mcp.EventsError
+	require.ErrorAs(t, err, &eventsErr)
+	assert.Equal(t, mcp.NOT_FOUND, eventsErr.Code)
+
+	_, err = chooseDeliveryMode(mcp.EventDescriptor{Name: "x", Delivery: []mcp.DeliveryMode{mcp.DeliveryModeWebhook}}, "")
+	require.ErrorIs(t, err, ErrNoCompatibleDeliveryMode)
+}
+
+func TestEventDedupeForgetsTheOldestIDs(t *testing.T) {
+	d := newEventDedupe(2)
+	assert.False(t, d.seenBefore("a"))
+	assert.True(t, d.seenBefore("a"))
+	assert.False(t, d.seenBefore("b"))
+	assert.False(t, d.seenBefore("c"))
+	assert.False(t, d.seenBefore("a"), "a fell out of the window")
+}
+
+func TestTerminalPollError(t *testing.T) {
+	assert.True(t, terminalPollError(mcp.NewEventsError(mcp.FORBIDDEN, "Forbidden", nil)))
+	assert.True(t, terminalPollError(mcp.ErrInvalidParams))
+	assert.False(t, terminalPollError(errors.New("connection reset")))
+}
+
+// httpPageTransport is a scriptedPageTransport that reports itself as an
+// HTTP connection, where header annotations apply.
+type httpPageTransport struct {
+	*scriptedPageTransport
+}
+
+func (httpPageTransport) SetProtocolVersion(string) {}

@@ -52,6 +52,9 @@ type SubscriptionFilter struct {
 	// ResourceSubscriptions opts in to notifications/resources/updated for the
 	// listed resource URIs. It replaces the resources/subscribe RPC.
 	ResourceSubscriptions []string `json:"resourceSubscriptions,omitempty"`
+	// EventsListChanged opts in to notifications/events/list_changed. It is
+	// added by the SEP-3415 events extension ([ExtensionEvents]).
+	EventsListChanged bool `json:"eventsListChanged,omitempty"`
 }
 
 // IsEmpty reports whether the filter opts in to nothing.
@@ -59,7 +62,8 @@ func (f SubscriptionFilter) IsEmpty() bool {
 	return !f.ToolsListChanged &&
 		!f.PromptsListChanged &&
 		!f.ResourcesListChanged &&
-		len(f.ResourceSubscriptions) == 0
+		len(f.ResourceSubscriptions) == 0 &&
+		!f.EventsListChanged
 }
 
 // SubscriptionsListenRequest opens a long-lived stream for receiving

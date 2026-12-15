@@ -128,6 +128,12 @@ type OnAfterCancelTaskFunc func(ctx context.Context, id any, message *mcp.Cancel
 type OnBeforeCompleteFunc func(ctx context.Context, id any, message *mcp.CompleteRequest)
 type OnAfterCompleteFunc func(ctx context.Context, id any, message *mcp.CompleteRequest, result *mcp.CompleteResult)
 
+type OnBeforeListEventsFunc func(ctx context.Context, id any, message *mcp.ListEventsRequest)
+type OnAfterListEventsFunc func(ctx context.Context, id any, message *mcp.ListEventsRequest, result *mcp.ListEventsResult)
+
+type OnBeforePollEventsFunc func(ctx context.Context, id any, message *mcp.PollEventsRequest)
+type OnAfterPollEventsFunc func(ctx context.Context, id any, message *mcp.PollEventsRequest, result *mcp.PollEventsResult)
+
 // Hooks is the registry of callbacks that fire around request handling.
 //
 // # Pairing contract
@@ -207,6 +213,10 @@ type Hooks struct {
 	OnAfterCancelTask             []OnAfterCancelTaskFunc
 	OnBeforeComplete              []OnBeforeCompleteFunc
 	OnAfterComplete               []OnAfterCompleteFunc
+	OnBeforeListEvents            []OnBeforeListEventsFunc
+	OnAfterListEvents             []OnAfterListEventsFunc
+	OnBeforePollEvents            []OnBeforePollEventsFunc
+	OnAfterPollEvents             []OnAfterPollEventsFunc
 }
 
 func (c *Hooks) AddBeforeAny(hook BeforeAnyHookFunc) {
@@ -859,6 +869,60 @@ func (c *Hooks) afterComplete(ctx context.Context, id any, message *mcp.Complete
 		return
 	}
 	for _, hook := range c.OnAfterComplete {
+		hook(ctx, id, message, result)
+	}
+}
+func (c *Hooks) AddBeforeListEvents(hook OnBeforeListEventsFunc) {
+	c.OnBeforeListEvents = append(c.OnBeforeListEvents, hook)
+}
+
+func (c *Hooks) AddAfterListEvents(hook OnAfterListEventsFunc) {
+	c.OnAfterListEvents = append(c.OnAfterListEvents, hook)
+}
+
+func (c *Hooks) beforeListEvents(ctx context.Context, id any, message *mcp.ListEventsRequest) {
+	c.beforeAny(ctx, id, mcp.MethodEventsList, message)
+	if c == nil {
+		return
+	}
+	for _, hook := range c.OnBeforeListEvents {
+		hook(ctx, id, message)
+	}
+}
+
+func (c *Hooks) afterListEvents(ctx context.Context, id any, message *mcp.ListEventsRequest, result *mcp.ListEventsResult) {
+	c.onSuccess(ctx, id, mcp.MethodEventsList, message, result)
+	if c == nil {
+		return
+	}
+	for _, hook := range c.OnAfterListEvents {
+		hook(ctx, id, message, result)
+	}
+}
+func (c *Hooks) AddBeforePollEvents(hook OnBeforePollEventsFunc) {
+	c.OnBeforePollEvents = append(c.OnBeforePollEvents, hook)
+}
+
+func (c *Hooks) AddAfterPollEvents(hook OnAfterPollEventsFunc) {
+	c.OnAfterPollEvents = append(c.OnAfterPollEvents, hook)
+}
+
+func (c *Hooks) beforePollEvents(ctx context.Context, id any, message *mcp.PollEventsRequest) {
+	c.beforeAny(ctx, id, mcp.MethodEventsPoll, message)
+	if c == nil {
+		return
+	}
+	for _, hook := range c.OnBeforePollEvents {
+		hook(ctx, id, message)
+	}
+}
+
+func (c *Hooks) afterPollEvents(ctx context.Context, id any, message *mcp.PollEventsRequest, result *mcp.PollEventsResult) {
+	c.onSuccess(ctx, id, mcp.MethodEventsPoll, message, result)
+	if c == nil {
+		return
+	}
+	for _, hook := range c.OnAfterPollEvents {
 		hook(ctx, id, message, result)
 	}
 }

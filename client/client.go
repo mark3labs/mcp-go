@@ -58,6 +58,11 @@ type Client struct {
 	knownTools map[string]mcp.Tool
 	toolsMu    sync.RWMutex
 
+	// knownEvents caches event type descriptors so that events/poll requests
+	// can mirror x-mcp-header annotated arguments into HTTP headers.
+	knownEvents map[string]mcp.EventDescriptor
+	eventsMu    sync.RWMutex
+
 	// maxInputRoundTrips bounds the multi round-trip retry loop.
 	maxInputRoundTrips int
 

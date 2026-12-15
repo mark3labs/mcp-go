@@ -105,6 +105,7 @@ MCP Go handles all the complex protocol details and server management, so you ca
   - [Request Hooks](#request-hooks)
   - [Tool Handler Middleware](#tool-handler-middleware)
   - [Regenerating Server Code](#regenerating-server-code)
+  - [Events](#events)
 
 ## Installation
 
@@ -1135,3 +1136,47 @@ When returning completion results:
 - Maximum 100 items per response
 - Use `Total` to indicate the total number of available matches
 - Use `HasMore` to signal if additional results exist beyond the returned values
+
+### Events
+
+mcp-go supports the [Events extension](https://github.com/modelcontextprotocol/ext-events/blob/main/specification/beta/events/events.mdx) (SEP-3415, `io.modelcontextprotocol/events`) for clients and servers speaking protocol version 2026-07-28. A server lists event types with `events/list`, and a client reads their occurrences with `events/poll`. Push and webhook delivery are not implemented yet.
+
+An event type either reads its events from the upstream since a cursor (`Check`), or is emit-only and fed with `EmitEvent`, in which case poll clients read a bounded in-memory buffer:
+
+```go
+s := server.NewMCPServer("inbox", "1.0.0", server.WithEvents(server.EventsOptions{ListChanged: true}))
+
+s.AddEvent(server.ServerEvent{
+    Event: mcp.EventDescriptor{
+        Name:        "email.received",
+        Description: "Fires when a new email arrives",
+        InputSchema: json.RawMessage(`{"type":"object","properties":{"from":{"type":"string"}}}`),
+    },
+    Check: func(ctx context.Context, req server.EventCheckRequest) (*server.EventResult, error) {
+        // Return the events since req.Cursor and the cursor to resume from.
+        return &server.EventResult{Cursor: &historyID}, nil
+    },
+})
+
+s.AddEvent(server.ServerEvent{Event: mcp.EventDescriptor{Name: "incident.created", Description: "A new incident"}})
+_ = s.EmitEvent(ctx, "incident.created", server.EventInput{Data: map[string]any{"id": "INC-1"}})
+```
+
+On the client, `SubscribeToEvent` picks the delivery mode, runs the poll loop at the interval the server suggests, tracks the cursor and drops duplicates:
+
+```go
+sub, err := c.SubscribeToEvent(ctx, client.EventSubscriptionOptions{
+    Name:      "incident.created",
+    Arguments: map[string]any{"severity": "P1"},
+})
+if err != nil {
+    return err
+}
+defer sub.Close()
+for event := range sub.Events() {
+    // Persist sub.Cursor() to resume after a restart.
+    handle(event)
+}
+```
+
+`ListEvents` and `PollEvents` give access to the requests themselves.

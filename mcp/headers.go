@@ -69,7 +69,7 @@ func RequiresStandardHeaders(protocolVersion string) bool {
 // the given method.
 func MethodRequiresNameHeader(method MCPMethod) bool {
 	switch method {
-	case MethodToolsCall, MethodResourcesRead, MethodPromptsGet:
+	case MethodToolsCall, MethodResourcesRead, MethodPromptsGet, MethodEventsPoll:
 		return true
 	default:
 		return false
@@ -78,8 +78,8 @@ func MethodRequiresNameHeader(method MCPMethod) bool {
 
 // ExtractHeaderName returns the value that belongs in the Mcp-Name header for
 // the given method and raw params: params.name for tools/call and prompts/get,
-// params.uri for resources/read. It reports false when the method does not
-// carry a name.
+// params.uri for resources/read, and the event name for events/poll. It
+// reports false when the method does not carry a name.
 func ExtractHeaderName(method MCPMethod, params json.RawMessage) (string, bool) {
 	switch method {
 	case MethodToolsCall:
@@ -89,7 +89,7 @@ func ExtractHeaderName(method MCPMethod, params json.RawMessage) (string, bool) 
 		if json.Unmarshal(params, &p) == nil {
 			return p.Name, true
 		}
-	case MethodPromptsGet:
+	case MethodPromptsGet, MethodEventsPoll:
 		var p struct {
 			Name string `json:"name"`
 		}
@@ -377,7 +377,15 @@ func ExtractParamHeaderBindings(tool *Tool) []ParamHeaderBinding {
 	if tool == nil {
 		return nil
 	}
-	props, err := schemaHeaderProperties(toolInputSchema(tool))
+	return ExtractSchemaParamHeaderBindings(toolInputSchema(tool))
+}
+
+// ExtractSchemaParamHeaderBindings is [ExtractParamHeaderBindings] for an
+// input schema that does not belong to a tool, such as an event type's
+// inputSchema. schema is a typed schema, a map[string]any or a
+// json.RawMessage.
+func ExtractSchemaParamHeaderBindings(schema any) []ParamHeaderBinding {
+	props, err := schemaHeaderProperties(schema)
 	if err != nil || len(props) == 0 {
 		return nil
 	}
@@ -415,7 +423,14 @@ func ValidateParamHeaderAnnotations(tool *Tool) error {
 	if tool == nil {
 		return nil
 	}
-	props, err := schemaHeaderProperties(toolInputSchema(tool))
+	return ValidateSchemaParamHeaderAnnotations(toolInputSchema(tool))
+}
+
+// ValidateSchemaParamHeaderAnnotations is [ValidateParamHeaderAnnotations]
+// for an input schema that does not belong to a tool, such as an event
+// type's inputSchema.
+func ValidateSchemaParamHeaderAnnotations(schema any) error {
+	props, err := schemaHeaderProperties(schema)
 	if err != nil {
 		// A structurally unreadable schema is tolerated rather than rejected,
 		// matching this package's existing policy for schemas that fail to
@@ -536,7 +551,14 @@ func lookupArgument(args map[string]json.RawMessage, path []string) (json.RawMes
 // onto a tools/call request, derived from the tool's x-mcp-header annotations
 // and the raw params of the call.
 func GenerateParamHeaders(tool *Tool, params json.RawMessage) map[string]string {
-	bindings := ExtractParamHeaderBindings(tool)
+	return GenerateParamHeadersWithBindings(ExtractParamHeaderBindings(tool), params)
+}
+
+// GenerateParamHeadersWithBindings is [GenerateParamHeaders] for bindings
+// already extracted, such as from an event type's inputSchema with
+// [ExtractSchemaParamHeaderBindings]. params is the request's raw params,
+// whose arguments member holds the bound values.
+func GenerateParamHeadersWithBindings(bindings []ParamHeaderBinding, params json.RawMessage) map[string]string {
 	if len(bindings) == 0 {
 		return nil
 	}
