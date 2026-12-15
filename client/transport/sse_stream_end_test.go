@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -214,4 +215,45 @@ func TestSSEStreamEndingRightAfterEndpointFailsFast(t *testing.T) {
 	defer cancel()
 	_, err = tr.SendRequest(ctx, JSONRPCRequest{JSONRPC: mcp.JSONRPC_VERSION, ID: mcp.NewRequestId(int64(1)), Method: "ping"})
 	require.ErrorIs(t, err, ErrSSEStreamClosed)
+}
+
+func TestSSESendRequestAfterStreamEOFIssuesNoPost(t *testing.T) {
+	var posts atomic.Int64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			posts.Add(1)
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "event: endpoint\ndata: /messages\n\n")
+		w.(http.Flusher).Flush()
+	}))
+	t.Cleanup(srv.Close)
+
+	tr, err := NewSSE(srv.URL, WithEndpointTimeout(time.Second))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = tr.Close() })
+	require.NoError(t, tr.Start(t.Context()))
+
+	tr.mu.RLock()
+	streamCtx := tr.streamCtx
+	tr.mu.RUnlock()
+	select {
+	case <-streamCtx.Done():
+	case <-time.After(5 * time.Second):
+		t.Fatal("stream end was not recorded")
+	}
+	require.True(t, tr.streamEnded.Load())
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	_, err = tr.SendRequest(ctx, JSONRPCRequest{JSONRPC: mcp.JSONRPC_VERSION, ID: mcp.NewRequestId(int64(1)), Method: "ping"})
+	require.ErrorIs(t, err, ErrSSEStreamClosed)
+	require.ErrorIs(t, err, io.EOF)
+	require.ErrorIs(t, err, context.Cause(streamCtx))
+	assert.Zero(t, posts.Load())
+	tr.mu.RLock()
+	assert.Empty(t, tr.responses)
+	tr.mu.RUnlock()
 }

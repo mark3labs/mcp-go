@@ -675,8 +675,12 @@ func (c *SSE) SendRequest(
 	// Register response channel
 	responseChan := make(chan *JSONRPCResponse, 1)
 	c.mu.Lock()
-	c.responses[idKey] = responseChan
 	streamCtx := c.streamCtx
+	if c.streamEnded.Load() && !c.closed.Load() {
+		c.mu.Unlock()
+		return nil, streamEndErr(streamCtx)
+	}
+	c.responses[idKey] = responseChan
 	c.mu.Unlock()
 
 	postCtx, cancelPost := context.WithCancelCause(ctx)
