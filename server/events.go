@@ -29,6 +29,8 @@ const (
 	defaultNextPoll            = 30 * time.Second
 	defaultPollMaxEvents       = 100
 	maxPollMaxEvents           = 1000
+	// emitPollWindow bounds the buffered entries a poll copies at a time.
+	emitPollWindow = 128
 )
 
 // defaultEventSchema is the inputSchema and payloadSchema of an event type
@@ -871,51 +873,87 @@ func (b *emitBuffer) poll(
 	maxEvents int,
 	maxAge time.Duration,
 ) *mcp.PollEventsResult {
-	entries, last, truncated := b.snapshot(now, cursor)
 	result := &mcp.PollEventsResult{Events: []mcp.EventOccurrence{}}
-	result.Truncated = truncated
+	last, ok := b.start(cursor)
+	result.Truncated = !ok
+	if cursor == nil || !ok {
+		result.Cursor = b.cursor(last)
+		return result
+	}
 
-	for _, buffered := range entries {
+scan:
+	for {
+		entries, head, gap, more := b.window(now, last, emitPollWindow)
+		result.Truncated = result.Truncated || gap
+		if len(entries) == 0 {
+			last = head
+			break
+		}
+		for _, buffered := range entries {
+			if len(result.Events) == maxEvents {
+				result.HasMore = true
+				break scan
+			}
+			last = buffered.seq
+			if tooOld(buffered.event.Timestamp, now, maxAge) {
+				result.Truncated = true
+				continue
+			}
+			input := buffered.event
+			if event.Match != nil && !event.Match(lease.ec, input, lease.arguments) {
+				continue
+			}
+			if event.Transform != nil {
+				input.Data = maps.Clone(input.Data)
+				if input.Meta != nil {
+					meta := *input.Meta
+					meta.AdditionalFields = maps.Clone(meta.AdditionalFields)
+					input.Meta = &meta
+				}
+				input = event.Transform(lease.ec, input, lease.arguments)
+			}
+			result.Events = append(result.Events, occurrenceFromInput(event.Event.Name, input, buffered.at))
+		}
+		if !more {
+			break
+		}
 		if len(result.Events) == maxEvents {
 			result.HasMore = true
 			break
 		}
-		last = buffered.seq
-		if tooOld(buffered.event.Timestamp, now, maxAge) {
-			result.Truncated = true
-			continue
-		}
-		input := buffered.event
-		if event.Match != nil && !event.Match(lease.ec, input, lease.arguments) {
-			continue
-		}
-		if event.Transform != nil {
-			input.Data = maps.Clone(input.Data)
-			if input.Meta != nil {
-				meta := *input.Meta
-				meta.AdditionalFields = maps.Clone(meta.AdditionalFields)
-				input.Meta = &meta
-			}
-			input = event.Transform(lease.ec, input, lease.arguments)
-		}
-		result.Events = append(result.Events, occurrenceFromInput(event.Event.Name, input, buffered.at))
 	}
 	result.Cursor = b.cursor(last)
 	return result
 }
 
-func (b *emitBuffer) snapshot(now time.Time, cursor *string) ([]bufferedEvent, uint64, bool) {
+// start reads the position a poll resumes from. A nil cursor starts at the
+// head. It reports false for a cursor this buffer cannot resume, which then
+// starts at the head.
+func (b *emitBuffer) start(cursor *string) (uint64, bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if cursor == nil {
+		return b.head, true
+	}
+	position, ok := b.position(*cursor)
+	if !ok {
+		return b.head, false
+	}
+	return position, true
+}
+
+// window copies at most limit entries after seq, so callers run Match and
+// Transform without holding b.mu. It returns the head, whether entries after
+// seq were dropped, and whether entries remain past the window.
+func (b *emitBuffer) window(now time.Time, after uint64, limit int) ([]bufferedEvent, uint64, bool, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.prune(now)
 
-	if cursor == nil {
-		return nil, b.head, false
+	if len(b.entries) == 0 {
+		return nil, b.head, after < b.head, false
 	}
-	start, ok := b.position(*cursor)
-	if !ok || len(b.entries) == 0 {
-		return nil, b.head, !ok || start < b.head
-	}
-	first := sort.Search(len(b.entries), func(i int) bool { return b.entries[i].seq > start })
-	return slices.Clone(b.entries[first:]), start, start < b.entries[0].seq-1
+	first := sort.Search(len(b.entries), func(i int) bool { return b.entries[i].seq > after })
+	end := min(first+limit, len(b.entries))
+	return slices.Clone(b.entries[first:end]), b.head, after < b.entries[0].seq-1, end < len(b.entries)
 }

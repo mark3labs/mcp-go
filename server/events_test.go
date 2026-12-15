@@ -286,6 +286,42 @@ func TestEvents_PollErrors(t *testing.T) {
 	assert.Equal(t, mcp.INTERNAL_ERROR, rpcErr.Code)
 }
 
+func TestEvents_BufferPollsPageAcrossCopyWindows(t *testing.T) {
+	srv := NewMCPServer("events", "1.0.0", WithEvents(EventsOptions{}))
+	srv.AddEvent(ServerEvent{
+		Event: mcp.EventDescriptor{Name: "tick", Description: "Tick"},
+		Match: func(_ EventContext, event EventInput, arguments map[string]any) bool {
+			return arguments["even"] != true || event.Data["n"].(int)%2 == 0
+		},
+	})
+	start := poll(t, srv, map[string]any{"name": "tick"})
+	require.NotNil(t, start.Cursor)
+
+	total := 3*emitPollWindow + 7
+	for i := range total {
+		require.NoError(t, srv.EmitEvent(t.Context(), "tick", EventInput{EventID: "t" + strconv.Itoa(i), Data: map[string]any{"n": i}}))
+	}
+
+	all := poll(t, srv, map[string]any{"name": "tick", "cursor": *start.Cursor, "maxEvents": maxPollMaxEvents})
+	require.Len(t, all.Events, total)
+	assert.False(t, all.HasMore)
+	assert.False(t, all.Truncated)
+
+	even := poll(t, srv, map[string]any{"name": "tick", "arguments": map[string]any{"even": true}, "cursor": *start.Cursor, "maxEvents": emitPollWindow})
+	require.Len(t, even.Events, emitPollWindow)
+	assert.Equal(t, "t"+strconv.Itoa(2*(emitPollWindow-1)), even.Events[emitPollWindow-1].EventID)
+	assert.True(t, even.HasMore)
+
+	rest := poll(t, srv, map[string]any{"name": "tick", "arguments": map[string]any{"even": true}, "cursor": *even.Cursor, "maxEvents": maxPollMaxEvents})
+	require.Len(t, rest.Events, (total+1)/2-emitPollWindow)
+	assert.False(t, rest.HasMore)
+	assert.Equal(t, *all.Cursor, *rest.Cursor)
+
+	one := poll(t, srv, map[string]any{"name": "tick", "cursor": *start.Cursor, "maxEvents": 1})
+	require.Len(t, one.Events, 1)
+	assert.True(t, one.HasMore)
+}
+
 func TestEvents_EmitOnlyTypesArePolledFromTheBuffer(t *testing.T) {
 	srv := NewMCPServer("events", "1.0.0", WithEvents(EventsOptions{}))
 	srv.AddEvent(ServerEvent{
