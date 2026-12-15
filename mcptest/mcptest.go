@@ -197,6 +197,11 @@ func (s *Server) Start(ctx context.Context) error {
 	// Handler setters must be called before Start, so there is no data race.
 	samplingHandler := s.samplingHandler
 
+	// Capture the pipes before launching the goroutine: a failed Start
+	// calls Close, which clears the pipe fields, and the goroutine must
+	// not race with that when it evaluates the Listen arguments.
+	serverReader, serverWriter := s.serverReader, s.serverWriter
+
 	// Start the MCP server in a goroutine
 	go func() {
 		defer s.wg.Done()
@@ -230,7 +235,7 @@ func (s *Server) Start(ctx context.Context) error {
 		stdioServer := server.NewStdioServer(mcpServer)
 		stdioServer.SetErrorLogger(logger)
 
-		if err := stdioServer.Listen(ctx, s.serverReader, s.serverWriter); err != nil {
+		if err := stdioServer.Listen(ctx, serverReader, serverWriter); err != nil {
 			logger.Println("StdioServer.Listen failed:", err)
 		}
 	}()
@@ -295,18 +300,20 @@ func (s *Server) Close() {
 		if s.serverReader != nil {
 			s.serverReader.Close()
 		}
-		s.serverReader, s.serverWriter = nil, nil
-
 		if s.clientWriter != nil {
 			s.clientWriter.Close()
 		}
 		if s.clientReader != nil {
 			s.clientReader.Close()
 		}
-		s.clientReader, s.clientWriter = nil, nil
 
 		// Wait for server goroutine to finish
 		s.wg.Wait()
+
+		// Clear the pipe fields only after the goroutine is done, so
+		// the assignments cannot race with it.
+		s.serverReader, s.serverWriter = nil, nil
+		s.clientReader, s.clientWriter = nil, nil
 	})
 }
 
