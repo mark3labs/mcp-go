@@ -477,6 +477,11 @@ func (s *StdioServer) SetContextFunc(fn StdioContextFunc) {
 func (s *StdioServer) handleNotifications(ctx context.Context, stdout io.Writer) {
 	for {
 		select {
+		case <-ctx.Done():
+			return
+		default:
+		}
+		select {
 		case notification := <-stdioSessionInstance.notifications:
 			if err := s.writeResponse(notification, stdout); err != nil {
 				s.errLogger.Printf("Error writing notification: %v", err)
@@ -647,7 +652,9 @@ func (s *StdioServer) Listen(
 	}
 
 	// Start notification handler
-	go s.handleNotifications(ctx, stdout)
+	s.requestWg.Go(func() {
+		s.handleNotifications(ctx, stdout)
+	})
 
 	// Process input stream
 	err := s.processInputStream(ctx, reader, stdout)
