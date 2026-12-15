@@ -693,6 +693,15 @@ func ParseContent(contentMap map[string]any) (Content, error) {
 				c.Size = &size
 			}
 		}
+		if icons := contentMap["icons"]; icons != nil {
+			raw, err := json.Marshal(icons)
+			if err != nil {
+				return nil, fmt.Errorf("encoding resource_link icons: %w", err)
+			}
+			if err := json.Unmarshal(raw, &c.Icons); err != nil {
+				return nil, fmt.Errorf("decoding resource_link icons: %w", err)
+			}
+		}
 		c.Annotations = annotations
 		c.Meta = meta
 		return c, nil
