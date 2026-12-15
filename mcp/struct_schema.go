@@ -429,6 +429,22 @@ func applyStructFieldTags(t reflect.Type, schema *jsonschema.Schema) {
 				prop.Description = description
 			}
 			if len(enums) > 0 {
+				numberType := fieldType
+				for numberType.Kind() == reflect.Pointer {
+					numberType = numberType.Elem()
+				}
+				if numberType == jsonNumberType && !info.settings["string"] {
+					for i, value := range enums {
+						number := json.Number(strings.TrimSpace(value.(string)))
+						// The zero value of json.Number marshals as 0, but an
+						// empty enum tag does not specify zero.
+						if number != "" {
+							if _, err := json.Marshal(number); err == nil {
+								enums[i] = number
+							}
+						}
+					}
+				}
 				prop.Enum = enums
 			}
 			applyStructFieldTagsToType(fieldType, prop, applyStructFieldTags)
