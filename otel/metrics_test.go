@@ -14,6 +14,7 @@ import (
 	"go.opentelemetry.io/otel/metric"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
+	"golang.org/x/time/rate"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	otelmcp "github.com/mark3labs/mcp-go/otel"
@@ -597,4 +598,184 @@ func TestServerMetrics_HandlerProvidedInvalidParamsKeepsToolName(t *testing.T) {
 	outcome, ok := attrString(toolCalls.DataPoints[0].Attributes, attrOutcome)
 	require.True(t, ok, "missing %s", attrOutcome)
 	assert.Equal(t, "error", outcome)
+}
+
+// rateLimitedServer returns a server whose limiter admits the first tools/call
+// and denies every later one: the bucket holds one token and refills far too
+// slowly to matter during a test, so a denial is deterministic.
+func rateLimitedServer(t *testing.T, meter metric.Meter) *server.MCPServer {
+	t.Helper()
+
+	s := server.NewMCPServer("metrics-srv", "1.0",
+		server.WithRateLimit(server.RateLimitOpts{
+			PerSessionRPS:   rate.Limit(0.001),
+			PerSessionBurst: 1,
+		}),
+		otelmcp.WithServerMetrics(meter),
+	)
+	t.Cleanup(func() { _ = s.Close() })
+	return s
+}
+
+// TestServerMetrics_RateLimitedUnknownToolNamesAreBounded covers a denial that
+// happens before the server resolves the tool name. OnBeforeCallTool runs
+// before handleToolCall admits the call through the limiter, so the requested
+// name reaches the error path unverified and must not become a metric label.
+func TestServerMetrics_RateLimitedUnknownToolNamesAreBounded(t *testing.T) {
+	reader, meter := newManualMeter(t)
+	s := rateLimitedServer(t, meter)
+	s.AddTool(mcp.Tool{Name: "echo"}, func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return mcp.NewToolResultText("ok"), nil
+	})
+	dispatchInitialized(t, s)
+
+	names := []string{"unknown-1", "unknown-2", "unknown-3", "unknown-4"}
+	for _, name := range names {
+		callTool(t, s, name)
+	}
+
+	rm := collectMetrics(t, reader)
+	toolCalls, ok := findInt64Sum(t, rm, "mcp.tool.calls")
+	require.True(t, ok, "missing mcp.tool.calls")
+	require.Len(t, toolCalls.DataPoints, 1,
+		"distinct client-supplied names must not create separate metric series")
+
+	name, ok := attrString(toolCalls.DataPoints[0].Attributes, attrGenAIToolName)
+	require.True(t, ok, "missing %s", attrGenAIToolName)
+	assert.Equal(t, "unknown", name)
+	assert.EqualValues(t, len(names), toolCalls.DataPoints[0].Value)
+
+	toolDuration, ok := findFloat64Histogram(t, rm, "mcp.tool.duration")
+	require.True(t, ok, "missing mcp.tool.duration")
+	require.Len(t, toolDuration.DataPoints, 1,
+		"durations must collapse into the same bounded series")
+}
+
+// TestServerMetrics_RateLimitedRegisteredToolKeepsName pins the other side of
+// the bound: a name the server has registered is not client-controlled, so a
+// denial keeps it instead of hiding which tool was throttled.
+func TestServerMetrics_RateLimitedRegisteredToolKeepsName(t *testing.T) {
+	reader, meter := newManualMeter(t)
+	s := rateLimitedServer(t, meter)
+	s.AddTool(mcp.Tool{Name: "echo"}, func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return mcp.NewToolResultText("ok"), nil
+	})
+	dispatchInitialized(t, s)
+
+	for range 3 {
+		callTool(t, s, "echo")
+	}
+
+	rm := collectMetrics(t, reader)
+	toolCalls, ok := findInt64Sum(t, rm, "mcp.tool.calls")
+	require.True(t, ok, "missing mcp.tool.calls")
+
+	var admitted, denied int64
+	for _, dp := range toolCalls.DataPoints {
+		name, present := attrString(dp.Attributes, attrGenAIToolName)
+		require.True(t, present, "missing %s", attrGenAIToolName)
+		assert.Equal(t, "echo", name, "a registered name is bounded and must survive a denial")
+
+		outcome, _ := attrString(dp.Attributes, attrOutcome)
+		switch outcome {
+		case "ok":
+			admitted += dp.Value
+		case "error":
+			denied += dp.Value
+		default:
+			t.Fatalf("unexpected outcome %q", outcome)
+		}
+	}
+	assert.EqualValues(t, 1, admitted, "the first call spends the only token")
+	assert.EqualValues(t, 2, denied, "the limiter denies the calls after it")
+}
+
+// toolsSession is a ClientSession that also carries session-specific tools.
+type toolsSession struct {
+	*testSession
+
+	mu    sync.RWMutex
+	tools map[string]server.ServerTool
+}
+
+func newToolsSession(id string) *toolsSession {
+	return &toolsSession{testSession: newTestSession(id)}
+}
+
+func (s *toolsSession) GetSessionTools() map[string]server.ServerTool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.tools
+}
+
+func (s *toolsSession) SetSessionTools(tools map[string]server.ServerTool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.tools = tools
+}
+
+// TestServerMetrics_SessionToolHandlerErrorKeepsName covers the second
+// registry handleToolCall consults: a tool that exists only on the calling
+// session is verified through it, so its handler error keeps the name.
+func TestServerMetrics_SessionToolHandlerErrorKeepsName(t *testing.T) {
+	reader, meter := newManualMeter(t)
+	s := server.NewMCPServer("metrics-srv", "1.0", otelmcp.WithServerMetrics(meter))
+	dispatchInitialized(t, s)
+
+	session := newToolsSession("session-a")
+	require.NoError(t, s.RegisterSession(t.Context(), session))
+	require.NoError(t, s.AddSessionTool("session-a", mcp.Tool{Name: "session-tool"},
+		func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			return nil, errors.New("boom")
+		}))
+
+	ctx := s.WithContext(t.Context(), session)
+	body := []byte(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"session-tool","arguments":{}}}`)
+	require.NotNil(t, s.HandleMessage(ctx, body))
+
+	rm := collectMetrics(t, reader)
+	toolCalls, ok := findInt64Sum(t, rm, "mcp.tool.calls")
+	require.True(t, ok, "missing mcp.tool.calls")
+	require.Len(t, toolCalls.DataPoints, 1)
+
+	name, ok := attrString(toolCalls.DataPoints[0].Attributes, attrGenAIToolName)
+	require.True(t, ok, "missing %s", attrGenAIToolName)
+	assert.Equal(t, "session-tool", name, "a session tool's handler error must keep its name")
+
+	outcome, ok := attrString(toolCalls.DataPoints[0].Attributes, attrOutcome)
+	require.True(t, ok, "missing %s", attrOutcome)
+	assert.Equal(t, "error", outcome)
+}
+
+// TestServerMetrics_UnregisteredNameWithSessionToolsIsBounded keeps the bound
+// when the calling session has tools of its own: a name in neither registry is
+// still client-supplied and must collapse.
+func TestServerMetrics_UnregisteredNameWithSessionToolsIsBounded(t *testing.T) {
+	reader, meter := newManualMeter(t)
+	s := rateLimitedServer(t, meter)
+	dispatchInitialized(t, s)
+
+	session := newToolsSession("session-a")
+	require.NoError(t, s.RegisterSession(t.Context(), session))
+	require.NoError(t, s.AddSessionTool("session-a", mcp.Tool{Name: "session-tool"},
+		func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			return mcp.NewToolResultText("ok"), nil
+		}))
+
+	ctx := s.WithContext(t.Context(), session)
+	for _, name := range []string{"unknown-1", "unknown-2", "unknown-3"} {
+		body := []byte(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"` + name + `","arguments":{}}}`)
+		require.NotNil(t, s.HandleMessage(ctx, body))
+	}
+
+	rm := collectMetrics(t, reader)
+	toolCalls, ok := findInt64Sum(t, rm, "mcp.tool.calls")
+	require.True(t, ok, "missing mcp.tool.calls")
+	require.Len(t, toolCalls.DataPoints, 1,
+		"names in neither registry must collapse into one series")
+
+	name, ok := attrString(toolCalls.DataPoints[0].Attributes, attrGenAIToolName)
+	require.True(t, ok, "missing %s", attrGenAIToolName)
+	assert.Equal(t, "unknown", name)
+	assert.EqualValues(t, 3, toolCalls.DataPoints[0].Value)
 }

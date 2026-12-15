@@ -1,6 +1,7 @@
 package otel
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"testing"
@@ -71,10 +72,24 @@ func attrValue(attrs []attribute.KeyValue, key string) string {
 }
 
 func TestToolNameForError(t *testing.T) {
+	srv := server.NewMCPServer("metrics-srv", "1.0")
+	srv.AddTool(mcp.Tool{Name: "echo"}, func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return mcp.NewToolResultText("ok"), nil
+	})
+
+	// The default denial from server.WithRateLimit, as the dispatcher reports
+	// it: a handler-exposed JSON-RPC error that is not a lookup rejection.
+	rateLimitDenial := stubRequestError{
+		code: server.RateLimitExceededCode,
+		err:  server.NewHandlerError(server.RateLimitExceededError{}),
+	}
+
 	tests := []struct {
 		name string
 		// dispatch records an in-flight entry, as OnBeforeCallTool would.
 		dispatch bool
+		// toolName defaults to the registered "echo".
+		toolName string
 		err      error
 		want     string
 	}{
@@ -108,20 +123,53 @@ func TestToolNameForError(t *testing.T) {
 			err:      fmt.Errorf("tool not found: %w", server.ErrToolNotFound),
 			want:     toolNameUnknown,
 		},
+		{
+			name:     "rate-limit denial keeps a registered name",
+			dispatch: true,
+			err:      rateLimitDenial,
+			want:     "echo",
+		},
+		{
+			name:     "rate-limit denial bounds an unregistered name",
+			dispatch: true,
+			toolName: "unknown-1",
+			err:      rateLimitDenial,
+			want:     toolNameUnknown,
+		},
+		{
+			name:     "handler-like error bounds an unregistered name",
+			dispatch: true,
+			toolName: "unknown-2",
+			err:      stubRequestError{code: mcp.INTERNAL_ERROR, err: errors.New("boom")},
+			want:     toolNameUnknown,
+		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			m := &serverMetrics{inflight: make(map[inflightKey]time.Time)}
+			m := &serverMetrics{server: srv, inflight: make(map[inflightKey]time.Time)}
 			request := &mcp.CallToolRequest{}
 			request.Params.Name = "echo"
+			if tc.toolName != "" {
+				request.Params.Name = tc.toolName
+			}
 			if tc.dispatch {
 				m.start(inflightTool, request)
 			}
 
-			assert.Equal(t, tc.want, m.toolNameForError(request, tc.err))
+			assert.Equal(t, tc.want, m.toolNameForError(t.Context(), request, tc.err))
 		})
 	}
+}
+
+func TestToolNameForErrorWithoutServerIsBounded(t *testing.T) {
+	m := &serverMetrics{inflight: make(map[inflightKey]time.Time)}
+	request := &mcp.CallToolRequest{}
+	request.Params.Name = "echo"
+	m.start(inflightTool, request)
+
+	assert.Equal(t, toolNameUnknown, m.toolNameForError(t.Context(), request, errors.New("boom")),
+		"a name that cannot be verified must collapse into the bounded value")
 }
 
 func TestNewInflightKeyRejectsUntrackedMessages(t *testing.T) {

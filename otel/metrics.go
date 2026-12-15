@@ -80,6 +80,11 @@ type serverMetrics struct {
 	toolCalls       metric.Int64Counter
 	toolDuration    metric.Float64Histogram
 
+	// server resolves a caller-supplied tool name against the tools this
+	// server would dispatch. It is nil only when the instruments were built
+	// without a server, in which case no name can be verified.
+	server *server.MCPServer
+
 	includeSessionID bool
 
 	mu       sync.Mutex
@@ -130,6 +135,7 @@ func WithServerMetrics(meter metric.Meter, opts ...ServerMetricsOption) server.S
 		if err != nil {
 			return
 		}
+		m.server = s
 		config := &serverMetricsConfig{}
 		for _, opt := range opts {
 			if opt != nil {
@@ -210,37 +216,74 @@ func (m *serverMetrics) onError(ctx context.Context, _ any, method mcp.MCPMethod
 	if !ok {
 		return
 	}
-	m.recordTool(ctx, request, m.toolNameForError(request, err), outcomeError)
+	m.recordTool(ctx, request, m.toolNameForError(ctx, request, err), outcomeError)
 }
 
 // toolNameForError bounds the tool-name dimension for a failed tools/call.
 //
-// A client controls request.Params.Name, so the name is recorded only when the
-// call reached dispatch and did not fail the tool lookup. Three cases collapse
-// to toolNameUnknown:
+// A client controls request.Params.Name, and a failed call can be rejected
+// before the server resolves that name at all: OnBeforeCallTool runs before
+// handleToolCall admits the call through the rate limiter and before it looks
+// the tool up, so a rate-limit denial reaches onError with an in-flight entry
+// and an error that is not a lookup rejection. Recording the requested name
+// there would let a client create one series per name it sends.
 //
-//   - the request never reached dispatch, because its params failed to decode
-//     or the server has no tools capability. OnBeforeCallTool never ran, so no
-//     in-flight entry exists for this request.
-//   - the lookup rejected the name, because the tool is unregistered or
-//     filtered out. Both surface as server.ErrToolNotFound reported as
-//     INVALID_PARAMS.
-//   - the error carries no readable JSON-RPC code, where the bounded value is
-//     the safe default.
+// The name is therefore recorded only when all three hold:
+//
+//   - OnBeforeCallTool ran for this request, so params decoded and the server
+//     has the tools capability;
+//   - the error is not a lookup rejection, which covers both unregistered and
+//     filtered-out tools;
+//   - the name resolves to a tool this server would dispatch, either a
+//     globally registered tool or a tool on the calling session.
+//
+// Everything else collapses to toolNameUnknown. A tool registered only as a
+// task tool has no exported accessor, so a failed call for one is recorded as
+// unknown; a successful call keeps its name because OnAfterCallTool runs only
+// after the server resolved the tool.
 //
 // An error a registered handler returned keeps the tool's name. Such an error
 // reaches onError through the server's handler-error path, which reports
 // INTERNAL_ERROR or the code the handler exposed, so it stays distinguishable
 // from a lookup rejection even when the handler itself returned
 // server.ErrToolNotFound.
-func (m *serverMetrics) toolNameForError(request *mcp.CallToolRequest, err error) string {
+func (m *serverMetrics) toolNameForError(ctx context.Context, request *mcp.CallToolRequest, err error) string {
 	if !m.dispatched(request) {
 		return toolNameUnknown
 	}
 	if lookupRejected(err) {
 		return toolNameUnknown
 	}
-	return request.Params.Name
+	name := request.Params.Name
+	if !m.toolRegistered(ctx, name) {
+		return toolNameUnknown
+	}
+	return name
+}
+
+// toolRegistered reports whether name resolves to a tool this server would
+// dispatch for the calling session.
+//
+// Global tools are read through MCPServer.GetTool and session tools through
+// server.SessionWithTools, the two registries handleToolCall consults. The
+// check runs when the call is recorded, so a tool removed while the call was
+// in flight reads as unregistered and collapses into the bounded value rather
+// than keeping a name the server no longer has.
+func (m *serverMetrics) toolRegistered(ctx context.Context, name string) bool {
+	if m.server == nil || name == "" {
+		return false
+	}
+	if m.server.GetTool(name) != nil {
+		return true
+	}
+	if session := server.ClientSessionFromContext(ctx); session != nil {
+		if withTools, ok := session.(server.SessionWithTools); ok {
+			if _, ok := withTools.GetSessionTools()[name]; ok {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // jsonRPCError is implemented by the server's request errors. It is the only

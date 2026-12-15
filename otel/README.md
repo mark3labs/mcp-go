@@ -86,10 +86,17 @@ Two attribute values are bounded so a client cannot create unbounded series
 from values it controls:
 
 - `gen_ai.tool.name` is `unknown` when the call never reached dispatch (for
-  example when `params` failed to decode) and when the lookup rejected the
-  name, which covers both unregistered and filtered-out tools. An error a
-  registered handler returned keeps the tool's own name, even when that handler
-  returns `server.ErrToolNotFound`.
+  example when `params` failed to decode), when the lookup rejected the name,
+  which covers both unregistered and filtered-out tools, and when a failed call
+  carries a name this server would not dispatch. That last case covers
+  rejections that happen before the lookup, such as a `server.WithRateLimit`
+  denial: the hooks run before the limiter admits the call, so an unverified
+  client-supplied name would otherwise reach the instrument. A failed call keeps
+  the tool's own name only when the name resolves to a globally registered tool
+  or a tool on the calling session, and an error a registered handler returned
+  keeps it even when that handler returns `server.ErrToolNotFound`. A tool
+  registered only as a task tool has no exported accessor, so a failed call for
+  one is recorded as `unknown`; a successful call keeps its name.
 - `mcp.protocol.version` is `unknown` for a version this SDK does not know. A
   sessionless request can declare any string in `_meta`, and the dispatcher
   retains a malformed version as legacy rather than rejecting it.
