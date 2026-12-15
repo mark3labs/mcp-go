@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/google/jsonschema-go/jsonschema"
@@ -365,7 +367,7 @@ func applyStructFieldTags(t reflect.Type, schema *jsonschema.Schema) {
 				prop.Description = description
 			}
 			if len(enums) > 0 {
-				prop.Enum = enums
+				prop.Enum = typedEnumValues(fieldType, prop, enums)
 			}
 			applyStructFieldTagsToType(fieldType, prop, applyStructFieldTags)
 		}
@@ -598,6 +600,56 @@ func parseJSONSchemaTag(tag string) (string, []any) {
 	}
 
 	return strings.Join(textParts, ", "), enums
+}
+
+// typedEnumValues converts enum tag values to the field's JSON type. Tag
+// values arrive as strings; emitting them unchanged for a non-string field
+// produces a schema no value can satisfy, e.g.
+// {"type":"integer","enum":["1","2"]}. Values that do not parse as the field
+// type are left as strings. A nullable schema also gets a null entry, since
+// the field may legitimately be absent/null.
+func typedEnumValues(fieldType reflect.Type, schema *jsonschema.Schema, enums []any) []any {
+	t := fieldType
+	for t.Kind() == reflect.Pointer {
+		t = t.Elem()
+	}
+
+	converted := make([]any, len(enums))
+	for i, value := range enums {
+		text, ok := value.(string)
+		if !ok {
+			converted[i] = value
+			continue
+		}
+		converted[i] = parseEnumValue(t.Kind(), text)
+	}
+
+	if schema.Type == "null" || slices.Contains(schema.Types, "null") {
+		converted = append(converted, nil)
+	}
+	return converted
+}
+
+func parseEnumValue(kind reflect.Kind, text string) any {
+	switch kind {
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		if n, err := strconv.ParseInt(text, 10, 64); err == nil {
+			return n
+		}
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		if n, err := strconv.ParseUint(text, 10, 64); err == nil {
+			return n
+		}
+	case reflect.Float32, reflect.Float64:
+		if f, err := strconv.ParseFloat(text, 64); err == nil {
+			return f
+		}
+	case reflect.Bool:
+		if b, err := strconv.ParseBool(text); err == nil {
+			return b
+		}
+	}
+	return text
 }
 
 type jsonFieldInfo struct {

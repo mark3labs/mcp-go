@@ -1,0 +1,57 @@
+package mcp
+
+import (
+	"encoding/json"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+// Enum tag values must be emitted with the field's JSON type. Emitting them
+// as strings for a non-string field produces a schema no value can satisfy,
+// e.g. {"type":"integer","enum":["1","2"]}.
+func TestSchemaFor_EnumTagValueTypes(t *testing.T) {
+	type request struct {
+		Count   int     `json:"count" jsonschema:"enum=1,enum=2"`
+		Offset  int64   `json:"offset" jsonschema:"enum=-1,enum=0"`
+		Size    uint    `json:"size" jsonschema:"enum=10,enum=20"`
+		Ratio   float64 `json:"ratio" jsonschema:"enum=0.5,enum=1.5"`
+		Enabled bool    `json:"enabled" jsonschema:"enum=true,enum=false"`
+		Level   *int    `json:"level" jsonschema:"enum=1,enum=2"`
+		Mode    string  `json:"mode" jsonschema:"enum=fast,enum=safe"`
+		Maybe   *string `json:"maybe" jsonschema:"enum=fast,enum=safe"`
+	}
+
+	raw, err := SchemaForRaw[request]()
+	require.NoError(t, err)
+
+	var schema struct {
+		Properties map[string]struct {
+			Type any   `json:"type"`
+			Enum []any `json:"enum"`
+		} `json:"properties"`
+	}
+	require.NoError(t, json.Unmarshal(raw, &schema))
+
+	tests := []struct {
+		name string
+		want []any
+	}{
+		{name: "count", want: []any{float64(1), float64(2)}},
+		{name: "offset", want: []any{float64(-1), float64(0)}},
+		{name: "size", want: []any{float64(10), float64(20)}},
+		{name: "ratio", want: []any{0.5, 1.5}},
+		{name: "enabled", want: []any{true, false}},
+		{name: "level", want: []any{float64(1), float64(2), nil}},
+		{name: "mode", want: []any{"fast", "safe"}},
+		{name: "maybe", want: []any{"fast", "safe", nil}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			prop, ok := schema.Properties[tt.name]
+			require.True(t, ok, "missing property %q in %s", tt.name, raw)
+			assert.Equal(t, tt.want, prop.Enum)
+		})
+	}
+}
