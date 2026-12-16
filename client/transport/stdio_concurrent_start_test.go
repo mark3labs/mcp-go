@@ -22,6 +22,14 @@ func gatedStdio(t *testing.T) (stdio *Stdio, entered <-chan struct{}, release ch
 	t.Helper()
 	mockServerPath := filepath.Join(t.TempDir(), "mockstdio_server.exe")
 	require.NoError(t, compileTestServer(mockServerPath))
+	return gatedStdioCommand(t, mockServerPath)
+}
+
+// gatedStdioCommand is gatedStdio with an explicit command, for tests that
+// never send a request and so do not need the compiled mock server (each
+// compileTestServer call builds with a fresh cache, which is expensive).
+func gatedStdioCommand(t *testing.T, command string) (stdio *Stdio, entered <-chan struct{}, release chan struct{}) {
+	t.Helper()
 
 	enteredCh := make(chan struct{}, 1)
 	release = make(chan struct{})
@@ -32,7 +40,7 @@ func gatedStdio(t *testing.T) (stdio *Stdio, entered <-chan struct{}, release ch
 		cmd.Env = append(os.Environ(), env...)
 		return cmd, nil
 	}
-	return NewStdioWithOptions(mockServerPath, nil, nil, WithCommandFunc(cmdFunc)), enteredCh, release
+	return NewStdioWithOptions(command, nil, nil, WithCommandFunc(cmdFunc)), enteredCh, release
 }
 
 // TestStdio_ConcurrentStartBlocksUntilSpawned verifies that a Start issued
@@ -73,7 +81,9 @@ func TestStdio_ConcurrentStartBlocksUntilSpawned(t *testing.T) {
 // TestStdio_ConcurrentStartContextCancel verifies that a Start waiting on a
 // concurrent Start honors its own context cancellation.
 func TestStdio_ConcurrentStartContextCancel(t *testing.T) {
-	stdio, entered, release := gatedStdio(t)
+	// No request is sent, so any command that can be spawned works; the
+	// test binary itself exits immediately, which is fine here.
+	stdio, entered, release := gatedStdioCommand(t, os.Args[0])
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 
@@ -107,7 +117,9 @@ func TestStdio_ConcurrentStartContextCancel(t *testing.T) {
 // closed, instead of staying blocked until the concurrent Start's command
 // factory returns.
 func TestStdio_ConcurrentStartCloseWhileWaiting(t *testing.T) {
-	stdio, entered, release := gatedStdio(t)
+	// Close lands before the factory is released, so the command is
+	// never spawned and its value does not matter.
+	stdio, entered, release := gatedStdioCommand(t, "unused-command")
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
 
