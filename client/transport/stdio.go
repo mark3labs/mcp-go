@@ -263,7 +263,7 @@ func (c *Stdio) Start(ctx context.Context) error {
 		}
 		// A concurrent Start is still spawning the subprocess: wait for
 		// it instead of returning before the transport is usable, and
-		// honor our own context while waiting.
+		// honor our own context and Close while waiting.
 		if c.starting {
 			startDone := c.startDone
 			c.startedMu.Unlock()
@@ -278,6 +278,8 @@ func (c *Stdio) Start(ctx context.Context) error {
 				continue
 			case <-ctx.Done():
 				return ctx.Err()
+			case <-c.done:
+				return ErrTransportClosed
 			}
 		}
 		c.starting = true

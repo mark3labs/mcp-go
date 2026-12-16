@@ -102,6 +102,51 @@ func TestStdio_ConcurrentStartContextCancel(t *testing.T) {
 	defer stdio.Close()
 }
 
+// TestStdio_ConcurrentStartCloseWhileWaiting verifies that a Start waiting
+// on a concurrent Start returns ErrTransportClosed when the transport is
+// closed, instead of staying blocked until the concurrent Start's command
+// factory returns.
+func TestStdio_ConcurrentStartCloseWhileWaiting(t *testing.T) {
+	stdio, entered, release := gatedStdio(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	var releaseOnce sync.Once
+	releaseFactory := func() { releaseOnce.Do(func() { close(release) }) }
+	defer releaseFactory()
+
+	firstErr := make(chan error, 1)
+	go func() { firstErr <- stdio.Start(ctx) }()
+	<-entered // first Start is now blocked inside the command factory
+
+	secondErr := make(chan error, 1)
+	go func() { secondErr <- stdio.Start(ctx) }()
+
+	// Give the second Start a chance to reach the wait, then close the
+	// transport while the factory is still blocked.
+	time.Sleep(100 * time.Millisecond)
+	require.NoError(t, stdio.Close())
+
+	// The waiting Start must return before the factory is released.
+	select {
+	case err := <-secondErr:
+		require.ErrorIs(t, err, ErrTransportClosed)
+	case <-time.After(2 * time.Second):
+		t.Fatal("waiting Start did not return after Close while factory was still blocked")
+	}
+
+	// Releasing the factory lets the first Start observe the closed
+	// transport and fail instead of spawning the subprocess.
+	releaseFactory()
+	select {
+	case err := <-firstErr:
+		require.ErrorIs(t, err, ErrTransportClosed)
+	case <-time.After(5 * time.Second):
+		t.Fatal("first Start did not return after factory release")
+	}
+	require.NoError(t, stdio.Close())
+}
+
 // TestStdio_ConcurrentStartCancelAtCompletion verifies that a Start waiting
 // on a concurrent Start returns its context error when the context is
 // canceled right as the concurrent Start completes. In that window both
