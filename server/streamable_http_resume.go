@@ -99,6 +99,7 @@ func (st *resumableStream) deliver(ctx context.Context, message any, last bool) 
 
 	st.mu.Lock()
 	if st.closed {
+		st.mu.Unlock()
 		return
 	}
 	eventID, err := st.server.eventStore.StoreEvent(ctx, st.sessionID, st.id, data)
@@ -243,16 +244,6 @@ func (st *resumableStream) replayAndAttach(w HTTPResponseWriter, r *HTTPRequest,
 // serve writes the attached connection's events to w until the client
 // disconnects, the stream completes, or another connection takes over.
 func (st *resumableStream) serve(w HTTPResponseWriter, r *HTTPRequest, conn *resumableConn) {
-	st.mu.Lock()
-	closed := st.closed
-	st.mu.Unlock()
-	if closed {
-		if conn.closeGone != nil {
-			conn.closeGone()
-		}
-		st.detachIf(conn)
-		return
-	}
 	ctx := r.ctx()
 	for {
 		select {
