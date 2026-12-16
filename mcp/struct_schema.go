@@ -244,7 +244,7 @@ func jsonEncodingSchema(t reflect.Type, native *jsonschema.Schema, addressable b
 
 		var encoded *jsonschema.Schema
 		switch {
-		case ptr.Implements(textMarshalerType):
+		case hasCustomJSONEncoding(base, base != t || addressable):
 			encoded = &jsonschema.Schema{Type: "string"}
 			if base != t || !base.Implements(textMarshalerType) {
 				encoded = &jsonschema.Schema{Types: []string{"null", "string"}}

@@ -142,6 +142,18 @@ type jsonEncodingArray []byte
 
 func (*jsonEncodingArray) MarshalJSON() ([]byte, error) { return []byte("[1,2]"), nil }
 
+type jsonEncodingTextSlice []jsonEncodingByte
+
+func (*jsonEncodingTextSlice) MarshalText() ([]byte, error) {
+	return []byte("slice"), nil
+}
+
+type jsonEncodingPlainTextSlice []byte
+
+func (*jsonEncodingPlainTextSlice) MarshalText() ([]byte, error) {
+	return []byte("plain"), nil
+}
+
 func TestSchemaForCustomByteEncoders(t *testing.T) {
 	t.Run("JSON element", func(t *testing.T) {
 		checkJSONEncoding(t, jsonEncodingField[[]jsonEncodingByte]{[]jsonEncodingByte{1}}, `{"V":[1]}`)
@@ -159,6 +171,36 @@ func TestSchemaForCustomByteEncoders(t *testing.T) {
 		require.JSONEq(t, `{"V":"AQI="}`, string(encoded))
 
 		raw, err := SchemaForRaw[jsonEncodingField[jsonEncodingArray]]()
+		require.NoError(t, err)
+		schema := compileRoundTripSchema(t, raw)
+		require.NoError(t, schema.Validate(decodeRoundTripJSON(t, string(encoded))))
+	})
+}
+
+func TestSchemaForPointerTextByteSlices(t *testing.T) {
+	type input struct {
+		Custom jsonEncodingTextSlice
+		Plain  jsonEncodingPlainTextSlice
+	}
+	value := input{Custom: jsonEncodingTextSlice{2}, Plain: jsonEncodingPlainTextSlice{2}}
+
+	t.Run("value", func(t *testing.T) {
+		encoded, err := json.Marshal(value)
+		require.NoError(t, err)
+		require.JSONEq(t, `{"Custom":[2],"Plain":"Ag=="}`, string(encoded))
+
+		raw, err := SchemaForRaw[input]()
+		require.NoError(t, err)
+		schema := compileRoundTripSchema(t, raw)
+		require.NoError(t, schema.Validate(decodeRoundTripJSON(t, string(encoded))))
+	})
+
+	t.Run("pointer", func(t *testing.T) {
+		encoded, err := json.Marshal(&value)
+		require.NoError(t, err)
+		require.JSONEq(t, `{"Custom":"slice","Plain":"plain"}`, string(encoded))
+
+		raw, err := SchemaForRaw[*input]()
 		require.NoError(t, err)
 		schema := compileRoundTripSchema(t, raw)
 		require.NoError(t, schema.Validate(decodeRoundTripJSON(t, string(encoded))))
