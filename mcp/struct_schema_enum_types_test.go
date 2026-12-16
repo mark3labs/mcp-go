@@ -59,3 +59,33 @@ func TestSchemaFor_EnumTagValueTypes(t *testing.T) {
 		})
 	}
 }
+
+// TestSchemaFor_EnumTagHiddenEmbeddedField verifies that annotations from a
+// hidden embedded field are not applied to the selected JSON property: an
+// embedded int field sharing a JSON name with a shallower string field must
+// not put a numeric enum on the string property.
+func TestSchemaFor_EnumTagHiddenEmbeddedField(t *testing.T) {
+	type embedded struct {
+		Hidden int `json:"value" jsonschema:"enum=1"`
+	}
+	type request struct {
+		Value string `json:"value"`
+		embedded
+	}
+
+	raw, err := SchemaForRaw[request]()
+	require.NoError(t, err)
+
+	var schema struct {
+		Properties map[string]struct {
+			Type any   `json:"type"`
+			Enum []any `json:"enum"`
+		} `json:"properties"`
+	}
+	require.NoError(t, json.Unmarshal(raw, &schema))
+
+	prop, ok := schema.Properties["value"]
+	require.True(t, ok, "missing property %q in %s", "value", raw)
+	assert.Equal(t, "string", prop.Type)
+	assert.Empty(t, prop.Enum)
+}

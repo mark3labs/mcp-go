@@ -332,49 +332,24 @@ func applyStructFieldTags(t reflect.Type, schema *jsonschema.Schema) {
 		return
 	}
 
-	active := make(map[reflect.Type]bool)
-	var walk func(reflect.Type)
-	walk = func(structType reflect.Type) {
-		if active[structType] {
-			return
+	// Annotations belong to the selected JSON field: a hidden embedded
+	// field sharing a JSON name with a shallower field must not apply its
+	// description/enum to the selected property.
+	fields, _ := selectedJSONFields(t)
+	for _, selected := range fields {
+		prop, ok := schema.Properties[selected.info.name]
+		if !ok || prop == nil {
+			continue
 		}
-		active[structType] = true
-		defer delete(active, structType)
-		for i := 0; i < structType.NumField(); i++ {
-			field := structType.Field(i)
-			fieldType := field.Type
-			info := fieldJSONInfo(field)
-			if info.omit {
-				continue
-			}
-			if field.Anonymous && !info.explicitName {
-				anonType := fieldType
-				if anonType.Kind() == reflect.Pointer {
-					anonType = anonType.Elem()
-				}
-				if anonType.Kind() == reflect.Struct {
-					walk(anonType)
-					continue
-				}
-			}
-
-			prop, ok := schema.Properties[info.name]
-			if !ok {
-				continue
-			}
-
-			description, enums := fieldSchemaAnnotations(field)
-			if description != "" {
-				prop.Description = description
-			}
-			if len(enums) > 0 {
-				prop.Enum = typedEnumValues(fieldType, prop, enums)
-			}
-			applyStructFieldTagsToType(fieldType, prop, applyStructFieldTags)
+		description, enums := fieldSchemaAnnotations(selected.field)
+		if description != "" {
+			prop.Description = description
 		}
+		if len(enums) > 0 {
+			prop.Enum = typedEnumValues(selected.field.Type, prop, enums)
+		}
+		applyStructFieldTagsToType(selected.field.Type, prop, applyStructFieldTags)
 	}
-
-	walk(t)
 }
 
 type jsonSchemaField struct {
