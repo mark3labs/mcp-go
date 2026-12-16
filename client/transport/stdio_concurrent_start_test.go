@@ -6,8 +6,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -109,64 +109,64 @@ func TestStdio_ConcurrentStartContextCancel(t *testing.T) {
 // so Start must re-check ctx.Err() after waking on startDone instead of
 // looping around and reporting success.
 func TestStdio_ConcurrentStartCancelAtCompletion(t *testing.T) {
-	// Pin to one P so the waiter cannot wake on ctx.Done() on another
-	// core before startDone is also closed; both cases must be ready
-	// when it runs for the select race to be exercised.
-	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	stdio := &Stdio{
+		done:      make(chan struct{}),
+		starting:  true,
+		startDone: make(chan struct{}),
+	}
+	// The waiter's context reports cancellation through Err() but its
+	// Done() channel never fires, so the waiter can only wake via
+	// startDone - deterministically exercising the re-check, with no
+	// scheduling race between completion and cancellation.
+	waitCtx := &cancelAtCompletionContext{
+		Context: t.Context(),
+		waiting: make(chan struct{}),
+	}
 
-	// Repeated because the pre-fix failure depends on which ready select
-	// case wins; post-fix every iteration must return context.Canceled.
-	for i := range 50 {
-		stdio := &Stdio{
-			done:      make(chan struct{}),
-			starting:  true,
-			startDone: make(chan struct{}),
-		}
-		baseCtx, waitCancel := context.WithCancel(t.Context())
-		// Start evaluates ctx.Done() only when entering the wait
-		// select, so this signals the waiter is about to block there
-		// (with one P it blocks before this goroutine resumes).
-		waiting := make(chan struct{})
-		waitCtx := &doneSignalContext{Context: baseCtx, waiting: waiting}
+	secondErr := make(chan error, 1)
+	go func() { secondErr <- stdio.Start(waitCtx) }()
 
-		secondErr := make(chan error, 1)
-		go func() { secondErr <- stdio.Start(waitCtx) }()
+	select {
+	case <-waitCtx.waiting:
+	case <-time.After(5 * time.Second):
+		t.Fatal("waiting Start never reached the wait")
+	}
 
-		select {
-		case <-waiting:
-		case <-time.After(5 * time.Second):
-			t.Fatalf("iteration %d: waiting Start never reached the wait", i)
-		}
+	// Arm the cancellation before completing the concurrent Start, so
+	// ctx.Err() is already set when the waiter wakes on startDone.
+	waitCtx.err.Store(context.Canceled)
+	stdio.startedMu.Lock()
+	stdio.started = true
+	stdio.starting = false
+	close(stdio.startDone)
+	stdio.startedMu.Unlock()
 
-		// Complete the concurrent Start and cancel the waiter in the
-		// same instant, so both select cases are ready when it wakes.
-		// startDone closes first because a blocked select returns the
-		// case that woke it; closing ctx.Done() first would let the
-		// waiter return via that case and never exercise the race.
-		stdio.startedMu.Lock()
-		stdio.started = true
-		stdio.starting = false
-		close(stdio.startDone)
-		waitCancel()
-		stdio.startedMu.Unlock()
-
-		select {
-		case err := <-secondErr:
-			require.ErrorIs(t, err, context.Canceled, "iteration %d", i)
-		case <-time.After(5 * time.Second):
-			t.Fatalf("iteration %d: waiting Start did not return", i)
-		}
+	select {
+	case err := <-secondErr:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(5 * time.Second):
+		t.Fatal("waiting Start did not return")
 	}
 }
 
-// doneSignalContext closes waiting the first time Done is called.
-type doneSignalContext struct {
+// cancelAtCompletionContext signals waiting the first time Done is called
+// (the waiter entering its select) and reports err from Err once armed,
+// while Done itself never fires.
+type cancelAtCompletionContext struct {
 	context.Context
 	waiting chan struct{}
 	once    sync.Once
+	err     atomic.Value // stores error
 }
 
-func (c *doneSignalContext) Done() <-chan struct{} {
+func (c *cancelAtCompletionContext) Done() <-chan struct{} {
 	c.once.Do(func() { close(c.waiting) })
-	return c.Context.Done()
+	return nil
+}
+
+func (c *cancelAtCompletionContext) Err() error {
+	if err, ok := c.err.Load().(error); ok {
+		return err
+	}
+	return nil
 }
