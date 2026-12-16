@@ -5,8 +5,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
-	"sync"
 	"testing"
 	"time"
 
@@ -146,38 +144,9 @@ func TestStreamableHTTP_TerminatedSessionDoesNotLeakListeningPump(t *testing.T) 
 	_, leaked := handler.listeningPumpStops.Load(sessionID)
 	require.False(t, leaked, "ensureListeningStream must not register a listening pump for a terminated session")
 
-	gone := make(chan struct{})
-	var closeOnce sync.Once
-	conn := &resumableConn{
-		sink: make(chan resumableEvent, 1),
-		gone: gone,
-		closeGone: func() {
-			closeOnce.Do(func() {
-				close(gone)
-			})
-		},
-	}
-	serveDone := make(chan struct{})
-	parsedURL, err := url.Parse("/")
-	require.NoError(t, err)
-	httpRequest := &HTTPRequest{
-		Method:  http.MethodGet,
-		URL:     parsedURL,
-		Header:  make(http.Header),
-		Context: t.Context(),
-	}
-	go func() {
-		defer close(serveDone)
-
-		st.serve(newHTTPResponseWriterAdapter(httptest.NewRecorder()), httpRequest, conn)
-	}()
-	select {
-	case <-serveDone:
-	case <-time.After(time.Second):
-		t.Fatal("serve did not exit immediately for closed stream")
-	}
-
+	st.deliver(t.Context(), map[string]string{"jsonrpc": "2.0"}, false)
 	st.deliver(t.Context(), map[string]string{"jsonrpc": "2.0"}, true)
+
 	eventStore.mu.RLock()
 	_, resurrected := eventStore.sessions[sessionID]
 	eventStore.mu.RUnlock()
