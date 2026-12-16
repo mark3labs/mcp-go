@@ -128,13 +128,9 @@ func TestStreamableHTTP_StartAfterCanceledStartOpensListener(t *testing.T) {
 	require.NoError(t, trans.Start(ctx))
 	cancel()
 
-	// Wait for the canceled waiter to release the listener slot, so the
-	// next Start is the one that has to launch a replacement.
-	require.Eventually(t, func() bool {
-		return !trans.listenStarted.Load()
-	}, 3*time.Second, 10*time.Millisecond,
-		"canceled Start never released the listener slot")
-
+	// Replace it immediately, without waiting for the canceled waiter
+	// goroutine to run again and release the slot: the replacement Start
+	// must still leave exactly one live waiter.
 	require.NoError(t, trans.Start(t.Context()))
 
 	_, err = trans.SendRequest(t.Context(), JSONRPCRequest{

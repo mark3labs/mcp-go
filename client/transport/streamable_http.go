@@ -193,9 +193,14 @@ type StreamableHTTP struct {
 
 	initialized     chan struct{}
 	initializedOnce sync.Once
-	// listenStarted ensures repeated Start calls before initialize spawn a
-	// single continuous listener instead of one per call.
-	listenStarted atomic.Bool
+	// listenMu guards the continuous-listener slot: repeated Start calls
+	// before initialize spawn a single listener waiter instead of one per
+	// call. listenCtx is the context of the current waiter (nil when the
+	// slot is free); listenGen identifies it so a canceled waiter's exit
+	// cannot clear a replacement waiter's slot.
+	listenMu  sync.Mutex
+	listenCtx context.Context
+	listenGen int
 
 	notificationHandler func(mcp.JSONRPCNotification)
 	notifyMu            sync.RWMutex
@@ -279,7 +284,11 @@ func (c *StreamableHTTP) Start(ctx context.Context) error {
 	}
 
 	// For Streamable HTTP, we don't need to establish a persistent connection by default
-	if c.getListeningEnabled && c.listenStarted.CompareAndSwap(false, true) {
+	gen, claimed := 0, false
+	if c.getListeningEnabled {
+		gen, claimed = c.claimListenerSlot(ctx)
+	}
+	if claimed {
 		go func() {
 			defer func() {
 				if r := recover(); r != nil {
@@ -303,13 +312,39 @@ func (c *StreamableHTTP) Start(ctx context.Context) error {
 				// Release the listener slot so a later Start with a live
 				// context can launch a replacement waiter; otherwise one
 				// canceled Start would block listening for the session.
-				c.listenStarted.Store(false)
+				c.releaseListenerSlot(gen)
 				return
 			}
 		}()
 	}
 
 	return nil
+}
+
+// claimListenerSlot takes the continuous-listener slot for ctx when it is
+// free or held by a waiter whose context has already ended, so a Start
+// issued after a previous Start was canceled - even before that waiter
+// goroutine runs again - still leaves exactly one live waiter. It returns
+// the slot generation and whether the caller should spawn the waiter.
+func (c *StreamableHTTP) claimListenerSlot(ctx context.Context) (int, bool) {
+	c.listenMu.Lock()
+	defer c.listenMu.Unlock()
+	if c.listenCtx != nil && c.listenCtx.Err() == nil {
+		return 0, false
+	}
+	c.listenGen++
+	c.listenCtx = ctx
+	return c.listenGen, true
+}
+
+// releaseListenerSlot frees the slot if gen is still its current holder; a
+// superseded waiter's exit must not clear its replacement's slot.
+func (c *StreamableHTTP) releaseListenerSlot(gen int) {
+	c.listenMu.Lock()
+	defer c.listenMu.Unlock()
+	if c.listenGen == gen {
+		c.listenCtx = nil
+	}
 }
 
 // Close closes the all the HTTP connections to the server.
