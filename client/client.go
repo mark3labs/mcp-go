@@ -23,7 +23,7 @@ type Client struct {
 	initialized        atomic.Bool
 	notifications      []func(mcp.JSONRPCNotification)
 	notifyMu           sync.RWMutex
-	requestID          atomic.Int64
+	requestIDGenerator RequestIDGenerator
 	clientCapabilities mcp.ClientCapabilities
 	serverCapabilities mcp.ServerCapabilities
 	protocolVersion    string
@@ -173,6 +173,42 @@ func WithDiscoverTimeout(timeout time.Duration) ClientOption {
 	}
 }
 
+// RequestIDGenerator produces the JSON-RPC ID for an outgoing request.
+//
+// It must be safe for concurrent calls and return IDs that are unique among
+// outstanding requests to the same server. A multi round-trip retry must also
+// use an ID different from the request it retries, even if another client or
+// process resumes it. Scope the generator across processes or restarts if
+// requests can be resumed across those boundaries.
+type RequestIDGenerator func() string
+
+// WithRequestIDGenerator sets the generator used for outgoing JSON-RPC
+// request IDs. By default, clients share a monotonically increasing integer
+// sequence, which keeps IDs distinct across client instances in one process.
+// To resume a request across processes or restarts, supply a custom generator
+// that meets the RequestIDGenerator contract across that scope.
+// A nil generator is ignored.
+func WithRequestIDGenerator(generator RequestIDGenerator) ClientOption {
+	return func(c *Client) {
+		if generator != nil {
+			c.requestIDGenerator = generator
+		}
+	}
+}
+
+// defaultRequestIDCounter keeps default request IDs distinct across client
+// instances, so a retry made by a new client does not reuse the ID of the
+// request it retries.
+var defaultRequestIDCounter atomic.Int64
+
+// nextRequestID returns the ID for an outgoing request.
+func (c *Client) nextRequestID() any {
+	if c.requestIDGenerator != nil {
+		return c.requestIDGenerator()
+	}
+	return defaultRequestIDCounter.Add(1)
+}
+
 // NewClient creates a new MCP client with the given transport.
 // Usage:
 //
@@ -276,7 +312,7 @@ func (c *Client) sendRequest(
 	params = c.applyRequestMeta(ctx, params)
 	header = c.applyStandardHeaders(header, method, params)
 
-	id := c.requestID.Add(1)
+	id := c.nextRequestID()
 
 	ctx, header, span := c.startSendSpan(ctx, method, header, toolName)
 
@@ -759,6 +795,97 @@ func (c *Client) ListTools(
 		}
 	}
 	return result, nil
+}
+
+// ListSkillsByPage lists one page of skills from a server that implements
+// the SEP-2640 skills extension (skills/list).
+//
+// An individual skill entry that fails [mcp.Skill.Validate] is omitted.
+// The page fails when skills is missing, null, or not an array, and when
+// the response is a JSON-RPC error (for example method-not-found from a
+// server that does not declare the extension).
+func (c *Client) ListSkillsByPage(
+	ctx context.Context,
+	request mcp.ListSkillsRequest,
+) (*mcp.ListSkillsResult, error) {
+	result, err := listByPage[mcp.ListSkillsResult](ctx, c, request.PaginatedRequest, request.Header, string(mcp.MethodSkillsList))
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// ListSkills lists every skill by following paginated skills/list responses.
+// A repeated cursor returns [ErrRepeatedListCursor]. A cancelled context
+// stops the walk before the next page is requested.
+func (c *Client) ListSkills(
+	ctx context.Context,
+	request mcp.ListSkillsRequest,
+) (*mcp.ListSkillsResult, error) {
+	seen := map[mcp.Cursor]struct{}{request.Params.Cursor: {}}
+	result, err := c.ListSkillsByPage(ctx, request)
+	if err != nil {
+		return nil, err
+	}
+	for result.NextCursor != "" {
+		if err := noteListCursor(seen, result.NextCursor); err != nil {
+			return nil, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		default:
+			request.Params.Cursor = result.NextCursor
+			newPageRes, err := c.ListSkillsByPage(ctx, request)
+			if err != nil {
+				return nil, err
+			}
+			result.Skills = append(result.Skills, newPageRes.Skills...)
+			result.NextCursor = newPageRes.NextCursor
+		}
+	}
+	return result, nil
+}
+
+// GetSkill returns the skill entry for a SKILL.md resource URI (skills/get),
+// including a skill that skills/list did not enumerate.
+//
+// The returned entry is validated with [mcp.Skill.Validate]. A server that
+// does not serve the URI as a skill responds with a JSON-RPC error, which
+// this method returns. The result URI must match the requested URI.
+func (c *Client) GetSkill(
+	ctx context.Context,
+	request mcp.GetSkillRequest,
+) (*mcp.GetSkillResult, error) {
+	response, err := c.sendRequest(ctx, string(mcp.MethodSkillsGet), request.Params, outboundHeader(request.Header, request.Method))
+	if err != nil {
+		return nil, err
+	}
+	var result mcp.GetSkillResult
+	if err := json.Unmarshal(*response, &result); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal response: %w", err)
+	}
+	if request.Params.URI != "" && result.Skill.URI != request.Params.URI {
+		return nil, fmt.Errorf("skills/get result uri %q does not match requested uri %q", result.Skill.URI, request.Params.URI)
+	}
+	return &result, nil
+}
+
+// ReadSkillResource reads one skill file through resources/read.
+// uri is the SKILL.md URI or a supporting-file URI from a skill entry.
+//
+// The call returns resource bytes only. It does not verify digests, compare
+// frontmatter, or activate the skill.
+func (c *Client) ReadSkillResource(
+	ctx context.Context,
+	uri string,
+) (*mcp.ReadResourceResult, error) {
+	if uri == "" {
+		return nil, fmt.Errorf("skill resource uri is empty")
+	}
+	return c.ReadResource(ctx, mcp.ReadResourceRequest{
+		Params: mcp.ReadResourceParams{URI: uri},
+	})
 }
 
 // CallTool invokes a tool on the server.
