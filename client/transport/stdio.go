@@ -269,6 +269,12 @@ func (c *Stdio) Start(ctx context.Context) error {
 			c.startedMu.Unlock()
 			select {
 			case <-startDone:
+				// Both channels may be ready if ctx was canceled
+				// right as the concurrent Start finished; select
+				// picks randomly, so re-check ctx before looping.
+				if err := ctx.Err(); err != nil {
+					return err
+				}
 				continue
 			case <-ctx.Done():
 				return ctx.Err()

@@ -6,6 +6,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"sync"
 	"testing"
 	"time"
 
@@ -98,4 +100,73 @@ func TestStdio_ConcurrentStartContextCancel(t *testing.T) {
 	close(release)
 	require.NoError(t, <-firstErr)
 	defer stdio.Close()
+}
+
+// TestStdio_ConcurrentStartCancelAtCompletion verifies that a Start waiting
+// on a concurrent Start returns its context error when the context is
+// canceled right as the concurrent Start completes. In that window both
+// the startDone channel and ctx.Done() are ready and select picks randomly,
+// so Start must re-check ctx.Err() after waking on startDone instead of
+// looping around and reporting success.
+func TestStdio_ConcurrentStartCancelAtCompletion(t *testing.T) {
+	// Pin to one P so the waiter cannot wake on ctx.Done() on another
+	// core before startDone is also closed; both cases must be ready
+	// when it runs for the select race to be exercised.
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+
+	// Repeated because the pre-fix failure depends on which ready select
+	// case wins; post-fix every iteration must return context.Canceled.
+	for i := range 50 {
+		stdio := &Stdio{
+			done:      make(chan struct{}),
+			starting:  true,
+			startDone: make(chan struct{}),
+		}
+		baseCtx, waitCancel := context.WithCancel(t.Context())
+		// Start evaluates ctx.Done() only when entering the wait
+		// select, so this signals the waiter is about to block there
+		// (with one P it blocks before this goroutine resumes).
+		waiting := make(chan struct{})
+		waitCtx := &doneSignalContext{Context: baseCtx, waiting: waiting}
+
+		secondErr := make(chan error, 1)
+		go func() { secondErr <- stdio.Start(waitCtx) }()
+
+		select {
+		case <-waiting:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("iteration %d: waiting Start never reached the wait", i)
+		}
+
+		// Complete the concurrent Start and cancel the waiter in the
+		// same instant, so both select cases are ready when it wakes.
+		// startDone closes first because a blocked select returns the
+		// case that woke it; closing ctx.Done() first would let the
+		// waiter return via that case and never exercise the race.
+		stdio.startedMu.Lock()
+		stdio.started = true
+		stdio.starting = false
+		close(stdio.startDone)
+		waitCancel()
+		stdio.startedMu.Unlock()
+
+		select {
+		case err := <-secondErr:
+			require.ErrorIs(t, err, context.Canceled, "iteration %d", i)
+		case <-time.After(5 * time.Second):
+			t.Fatalf("iteration %d: waiting Start did not return", i)
+		}
+	}
+}
+
+// doneSignalContext closes waiting the first time Done is called.
+type doneSignalContext struct {
+	context.Context
+	waiting chan struct{}
+	once    sync.Once
+}
+
+func (c *doneSignalContext) Done() <-chan struct{} {
+	c.once.Do(func() { close(c.waiting) })
+	return c.Context.Done()
 }
