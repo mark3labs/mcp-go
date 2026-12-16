@@ -149,3 +149,133 @@ func TestStreamableHTTP_StartAfterCanceledStartOpensListener(t *testing.T) {
 	require.Equal(t, int32(1), getCount.Load(),
 		"Start after a canceled Start opened duplicate GET streams")
 }
+
+// TestStreamableHTTP_SupersededWaiterDoesNotClobberReplacementCancel verifies
+// the generation guard on listener startup and cleanup: a waiter whose Start
+// context was canceled and replaced must not record its own cancel handle
+// over the replacement's, and its exit must not clear the replacement's
+// handle. Otherwise a later session change cannot cancel the replacement's
+// GET stream. This is the deterministic form of the race where a canceled
+// waiter wakes after its replacement has opened the GET stream.
+func TestStreamableHTTP_SupersededWaiterDoesNotClobberReplacementCancel(t *testing.T) {
+	trans, err := NewStreamableHTTP("http://localhost", WithContinuousListening())
+	require.NoError(t, err)
+	defer trans.Close()
+	trans.sessionID.Store("test-session")
+
+	// First Start claims the slot, is canceled, and a replacement Start
+	// claims the slot before the canceled waiter runs again.
+	staleCtx, cancelStale := context.WithCancel(t.Context())
+	staleGen, claimed := trans.claimListenerSlot(staleCtx)
+	require.True(t, claimed)
+	cancelStale()
+	replacementGen, claimed := trans.claimListenerSlot(t.Context())
+	require.True(t, claimed)
+
+	// The replacement opens the GET stream and records its cancel handle.
+	replacementCanceled := false
+	trans.sessionMu.Lock()
+	trans.listenSession = "test-session"
+	trans.listenCancel = func() { replacementCanceled = true }
+	trans.listenCancelGen = replacementGen
+	trans.sessionMu.Unlock()
+
+	// The canceled waiter wakes late and tries to start listening: it must
+	// not overwrite the replacement's cancel handle.
+	_, ok := trans.listenOn(staleCtx, func() {}, staleGen)
+	require.False(t, ok, "canceled superseded waiter entered listenForever")
+	trans.sessionMu.Lock()
+	require.NotNil(t, trans.listenCancel)
+	trans.listenCancel()
+	trans.sessionMu.Unlock()
+	require.True(t, replacementCanceled,
+		"superseded waiter overwrote the replacement's cancel handle")
+
+	// The canceled waiter's cleanup must not clear the replacement's handle.
+	trans.listenDone(staleGen)
+	trans.sessionMu.Lock()
+	require.NotNil(t, trans.listenCancel,
+		"superseded waiter cleared the replacement's cancel handle")
+	require.Equal(t, "test-session", trans.listenSession)
+	trans.sessionMu.Unlock()
+
+	// The replacement's own cleanup still clears its handle.
+	trans.listenDone(replacementGen)
+	trans.sessionMu.Lock()
+	require.Nil(t, trans.listenCancel)
+	trans.sessionMu.Unlock()
+}
+
+// TestStreamableHTTP_ReplacementListenerRemainsCancellable verifies end to
+// end that after a canceled Start is replaced and the replacement opens the
+// GET stream, a session change still cancels that stream so the listener
+// reconnects on the new session.
+func TestStreamableHTTP_ReplacementListenerRemainsCancellable(t *testing.T) {
+	var getCount atomic.Int32
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			getCount.Add(1)
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
+		case http.MethodPost:
+			var request map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+				http.Error(w, "invalid JSON", http.StatusBadRequest)
+				return
+			}
+			if request["method"] != "initialize" {
+				http.Error(w, "unexpected method", http.StatusBadRequest)
+				return
+			}
+			w.Header().Set(HeaderKeySessionID, "test-session")
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      request["id"],
+				"result":  "initialized",
+			})
+		default:
+			http.Error(w, "unexpected method", http.StatusBadRequest)
+		}
+	}))
+	defer server.Close()
+
+	trans, err := NewStreamableHTTP(server.URL, WithContinuousListening())
+	require.NoError(t, err)
+	defer trans.Close()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	require.NoError(t, trans.Start(ctx))
+	cancel()
+	require.NoError(t, trans.Start(t.Context()))
+
+	_, err = trans.SendRequest(t.Context(), JSONRPCRequest{
+		JSONRPC: "2.0",
+		ID:      mcp.NewRequestId(int64(0)),
+		Method:  "initialize",
+	})
+	require.NoError(t, err)
+
+	require.Eventually(t, func() bool {
+		return getCount.Load() >= 1
+	}, 3*time.Second, 10*time.Millisecond, "replacement listener never opened the GET stream")
+
+	// A new session starts: markSessionStarted must cancel the replacement's
+	// GET stream (connected on the old session) so it reconnects.
+	trans.sessionID.Store("new-session")
+	trans.markSessionStarted(
+		JSONRPCRequest{JSONRPC: "2.0", Method: "initialize"},
+		&JSONRPCResponse{JSONRPC: "2.0"},
+		"new-session",
+	)
+
+	require.Eventually(t, func() bool {
+		return getCount.Load() >= 2
+	}, 3*time.Second, 10*time.Millisecond,
+		"replacement GET stream was not canceled on session change")
+}
