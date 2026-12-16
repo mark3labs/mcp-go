@@ -8,15 +8,18 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Enum tag values must be emitted with the field's JSON type. Emitting them
-// as strings for a non-string field produces a schema no value can satisfy,
-// e.g. {"type":"integer","enum":["1","2"]}.
+// TestSchemaFor_EnumTagValueTypes verifies that enum tag values are emitted
+// with the field's JSON type. Emitting them as strings for a non-string
+// field produces a schema no value can satisfy, e.g.
+// {"type":"integer","enum":["1","2"]}. Non-finite float values (NaN, Inf)
+// have no JSON representation, so they stay strings.
 func TestSchemaFor_EnumTagValueTypes(t *testing.T) {
 	type request struct {
 		Count   int     `json:"count" jsonschema:"enum=1,enum=2"`
 		Offset  int64   `json:"offset" jsonschema:"enum=-1,enum=0"`
 		Size    uint    `json:"size" jsonschema:"enum=10,enum=20"`
 		Ratio   float64 `json:"ratio" jsonschema:"enum=0.5,enum=1.5"`
+		Limit   float64 `json:"limit" jsonschema:"enum=NaN,enum=+Inf,enum=-Inf,enum=2.5"`
 		Enabled bool    `json:"enabled" jsonschema:"enum=true,enum=false"`
 		Level   *int    `json:"level" jsonschema:"enum=1,enum=2"`
 		Mode    string  `json:"mode" jsonschema:"enum=fast,enum=safe"`
@@ -42,6 +45,7 @@ func TestSchemaFor_EnumTagValueTypes(t *testing.T) {
 		{name: "offset", want: []any{float64(-1), float64(0)}},
 		{name: "size", want: []any{float64(10), float64(20)}},
 		{name: "ratio", want: []any{0.5, 1.5}},
+		{name: "limit", want: []any{"NaN", "+Inf", "-Inf", 2.5}},
 		{name: "enabled", want: []any{true, false}},
 		{name: "level", want: []any{float64(1), float64(2), nil}},
 		{name: "mode", want: []any{"fast", "safe"}},

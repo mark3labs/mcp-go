@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"reflect"
 	"slices"
 	"strconv"
@@ -641,7 +642,10 @@ func parseEnumValue(kind reflect.Kind, text string) any {
 			return n
 		}
 	case reflect.Float32, reflect.Float64:
-		if f, err := strconv.ParseFloat(text, 64); err == nil {
+		// NaN and Inf parse successfully but have no JSON representation;
+		// emitting them would fail marshaling of the whole schema, so
+		// they stay strings like any other unparseable value.
+		if f, err := strconv.ParseFloat(text, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
 			return f
 		}
 	case reflect.Bool:
