@@ -300,6 +300,10 @@ func (c *StreamableHTTP) Start(ctx context.Context) error {
 			case <-c.closed:
 				return
 			case <-ctx.Done():
+				// Release the listener slot so a later Start with a live
+				// context can launch a replacement waiter; otherwise one
+				// canceled Start would block listening for the session.
+				c.listenStarted.Store(false)
 				return
 			}
 		}()
