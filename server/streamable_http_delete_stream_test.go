@@ -5,6 +5,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"sync"
 	"testing"
 	"time"
 
@@ -118,4 +120,67 @@ func TestStreamableHTTP_ShutdownDoesNotHangAfterDelete(t *testing.T) {
 	case <-shutdownCtx.Done():
 		t.Fatal("Shutdown did not complete after DELETE while the GET stream was open")
 	}
+}
+
+// TestStreamableHTTP_TerminatedSessionDoesNotLeakListeningPump verifies that
+// ensureListeningStream and serve exit immediately without spawning orphan pump
+// goroutines once session.done is closed.
+func TestStreamableHTTP_TerminatedSessionDoesNotLeakListeningPump(t *testing.T) {
+	mcpServer := NewMCPServer("test", "1.0")
+	eventStore := NewInMemoryEventStore()
+	handler := NewStreamableHTTPServer(mcpServer,
+		WithStateful(true),
+		WithEventStore(eventStore),
+	)
+	t.Cleanup(func() { _ = handler.Shutdown(t.Context()) })
+
+	sessionID := "terminated-session-id"
+	session := &streamableHttpSession{
+		done: make(chan struct{}),
+	}
+	close(session.done)
+
+	st := handler.ensureListeningStream(sessionID, session)
+	require.NotNil(t, st)
+
+	_, leaked := handler.listeningPumpStops.Load(sessionID)
+	require.False(t, leaked, "ensureListeningStream must not register a listening pump for a terminated session")
+
+	gone := make(chan struct{})
+	var closeOnce sync.Once
+	conn := &resumableConn{
+		sink: make(chan resumableEvent, 1),
+		gone: gone,
+		closeGone: func() {
+			closeOnce.Do(func() {
+				close(gone)
+			})
+		},
+	}
+	serveDone := make(chan struct{})
+	parsedURL, err := url.Parse("/")
+	require.NoError(t, err)
+	httpRequest := &HTTPRequest{
+		Method:  http.MethodGet,
+		URL:     parsedURL,
+		Header:  make(http.Header),
+		Context: t.Context(),
+	}
+	go func() {
+		defer close(serveDone)
+
+		st.serve(newHTTPResponseWriterAdapter(httptest.NewRecorder()), httpRequest, conn)
+	}()
+	select {
+	case <-serveDone:
+	case <-time.After(time.Second):
+		t.Fatal("serve did not exit immediately for closed stream")
+	}
+
+	st.deliver(t.Context(), map[string]string{"jsonrpc": "2.0"}, true)
+	eventStore.mu.RLock()
+	_, resurrected := eventStore.sessions[sessionID]
+	eventStore.mu.RUnlock()
+	require.False(t, resurrected, "deliver must not write events to eventStore for a closed stream")
+
 }
