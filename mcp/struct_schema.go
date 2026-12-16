@@ -581,9 +581,10 @@ func parseJSONSchemaTag(tag string) (string, []any) {
 // typedEnumValues converts enum tag values to the field's JSON type. Tag
 // values arrive as strings; emitting them unchanged for a non-string field
 // produces a schema no value can satisfy, e.g.
-// {"type":"integer","enum":["1","2"]}. Values that do not parse as the field
-// type are left as strings. A nullable schema also gets a null entry, since
-// the field may legitimately be absent/null.
+// {"type":"integer","enum":["1","2"]}. Values are parsed at the field's
+// numeric width; values that do not parse as the field type, including
+// values out of range for it, are left as strings. A nullable schema also
+// gets a null entry, since the field may legitimately be absent/null.
 func typedEnumValues(fieldType reflect.Type, schema *jsonschema.Schema, enums []any) []any {
 	t := fieldType
 	for t.Kind() == reflect.Pointer {
@@ -597,7 +598,7 @@ func typedEnumValues(fieldType reflect.Type, schema *jsonschema.Schema, enums []
 			converted[i] = value
 			continue
 		}
-		converted[i] = parseEnumValue(t.Kind(), text)
+		converted[i] = parseEnumValue(t, text)
 	}
 
 	if schema.Type == "null" || slices.Contains(schema.Types, "null") {
@@ -606,21 +607,26 @@ func typedEnumValues(fieldType reflect.Type, schema *jsonschema.Schema, enums []
 	return converted
 }
 
-func parseEnumValue(kind reflect.Kind, text string) any {
-	switch kind {
+func parseEnumValue(t reflect.Type, text string) any {
+	switch t.Kind() {
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
-		if n, err := strconv.ParseInt(text, 10, 64); err == nil {
+		if n, err := strconv.ParseInt(text, 10, t.Bits()); err == nil {
 			return n
 		}
 	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
-		if n, err := strconv.ParseUint(text, 10, 64); err == nil {
+		if n, err := strconv.ParseUint(text, 10, t.Bits()); err == nil {
 			return n
 		}
 	case reflect.Float32, reflect.Float64:
 		// NaN and Inf parse successfully but have no JSON representation;
 		// emitting them would fail marshaling of the whole schema, so
 		// they stay strings like any other unparseable value.
-		if f, err := strconv.ParseFloat(text, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
+		if f, err := strconv.ParseFloat(text, t.Bits()); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
+			if t.Kind() == reflect.Float32 {
+				// Keep the float32 type so JSON marshaling uses 32-bit
+				// precision (0.1, not 0.10000000149011612).
+				return float32(f)
+			}
 			return f
 		}
 	case reflect.Bool:
