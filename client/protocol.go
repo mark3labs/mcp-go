@@ -107,9 +107,15 @@ func (c *Client) applyRequestMeta(ctx context.Context, params any) any {
 		}
 	}
 
-	meta := map[string]any{}
+	// Keep caller values as raw JSON so the merge never rounds progress
+	// tokens or numbers nested in extension metadata through float64.
+	var existing map[string]json.RawMessage
 	if raw, ok := fields["_meta"]; ok {
-		_ = json.Unmarshal(raw, &meta)
+		_ = json.Unmarshal(raw, &existing)
+	}
+	meta := make(map[string]any, len(existing)+4)
+	for key, value := range existing {
+		meta[key] = value
 	}
 	meta[mcp.MetaKeyProtocolVersion] = c.protocolVersion
 	capabilities := c.effectiveCapabilities()
