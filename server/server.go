@@ -2756,7 +2756,7 @@ func (s *MCPServer) cancelTaskOnShutdown(ctx context.Context, entry *taskEntry) 
 				log.Printf("mcp-go: panic cancelling task %s on shutdown: %v", entry.task.TaskId, r)
 			}
 		}()
-		_ = s.cancelTaskEntry(hookCtx, entry, "Task cancelled by server shutdown")
+		_ = s.cancelTaskEntry(hookCtx, entry, "Task cancelled by server shutdown", false)
 	}
 	if lifetime.Err() != nil {
 		cancel()
@@ -3052,7 +3052,7 @@ func (s *MCPServer) awaitTaskInput(
 	task := entry.task
 	s.tasksMu.Unlock()
 
-	s.sendTaskStatusNotification(entry.sessionID, task, entry.modernTask)
+	s.sendTaskStatusNotification(entry, task)
 
 	select {
 	case <-entry.inputReady:
@@ -3073,7 +3073,7 @@ func (s *MCPServer) awaitTaskInput(
 	task = entry.task
 	s.tasksMu.Unlock()
 
-	s.sendTaskStatusNotification(entry.sessionID, task, entry.modernTask)
+	s.sendTaskStatusNotification(entry, task)
 	return responses, true
 }
 
@@ -3912,7 +3912,7 @@ func (s *MCPServer) scheduleTaskCleanup(taskID string, expected *taskEntry, ttlM
 
 // sendTaskStatusNotification sends task status only to its originating session.
 func (s *MCPServer) sendTaskStatusNotification(entry *taskEntry, task mcp.Task) {
-	if modernTask || sessionID == "" {
+	if entry.modernTask || entry.sessionID == "" {
 		return
 	}
 	// Resolve the destination once. Even if Listen returns after this lookup,

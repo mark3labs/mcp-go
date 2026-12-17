@@ -44,7 +44,7 @@ func newTaskShutdownServer(taskTool bool) (*MCPServer, *taskShutdownProbe) {
 	hooks.AddOnTaskCancelled(func(ctx context.Context, metrics TaskMetrics) {
 		probe.cancelled <- taskCancelledCall{ctxErr: ctx.Err(), metrics: metrics}
 	})
-	s := NewMCPServer("test", "1.0.0", WithTaskCapabilities(true, true, true), WithTaskHooks(hooks))
+	s := NewMCPServer("test", "1.0.0", WithTaskCapabilities(true, true, true), WithTasksExtension(), WithTaskHooks(hooks))
 	addTaskWorkTool(s, taskTool, func(ctx context.Context) (string, error) {
 		probe.started <- struct{}{}
 		<-ctx.Done()
