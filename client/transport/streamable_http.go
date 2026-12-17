@@ -1265,7 +1265,8 @@ func (c *StreamableHTTP) readSSEWithCursor(ctx context.Context, reader io.ReadCl
 	}()
 
 	br := bufio.NewReader(reader)
-	var event, data, id string
+	var event, id string
+	var data sseData
 	var hasID bool
 	commitID := func() {
 		if cursor != nil && hasID {
@@ -1282,14 +1283,15 @@ func (c *StreamableHTTP) readSSEWithCursor(ctx context.Context, reader io.ReadCl
 				return ctx.Err()
 			}
 			if err == io.EOF {
-				// Process any pending event before exit. Its id isn't
-				// recorded, as the event was never finished: resuming from
-				// the one before at worst repeats it.
-				if data != "" {
+				// Process any non-empty pending event before exit (preserving
+				// existing EOF behavior without dispatching unterminated empty
+				// data:). Its id isn't recorded, as the event was never finished:
+				// resuming from the one before at worst repeats it.
+				if data.value != "" {
 					if event == "" {
 						event = "message"
 					}
-					handler(event, data)
+					handler(event, data.value)
 				}
 				return nil
 			}
@@ -1302,12 +1304,12 @@ func (c *StreamableHTTP) readSSEWithCursor(ctx context.Context, reader io.ReadCl
 		if line == "" {
 			// Empty line means end of event
 			commitID()
-			if data != "" {
+			if data.seen {
 				if event == "" {
 					event = "message"
 				}
-				handler(event, data)
-				data = ""
+				handler(event, data.value)
+				data = sseData{}
 			}
 			// The event type resets on every dispatch, even one with no
 			// data, so it cannot leak into the next event.
@@ -1318,10 +1320,10 @@ func (c *StreamableHTTP) readSSEWithCursor(ctx context.Context, reader io.ReadCl
 		field, value, _ := strings.Cut(line, ":")
 		switch field {
 		case "event":
-			event = strings.TrimSpace(value)
+			event = strings.TrimPrefix(value, " ")
 		case "data":
-			data = appendSSEData(data, value)
-			if c.maxMessageBytes > 0 && int64(len(data)) > c.maxMessageBytes {
+			data.append(value)
+			if c.maxMessageBytes > 0 && int64(len(data.value)) > c.maxMessageBytes {
 				c.logger.Error("SSE stream error", "err", ErrMessageTooLarge)
 				return ErrMessageTooLarge
 			}
@@ -1641,8 +1643,9 @@ func (c *StreamableHTTP) handleIncomingRequest(ctx context.Context, request JSON
 				}()
 			}
 		}()
-		// Create a new context with timeout for request handling, respecting parent context
-		requestCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		// No fixed deadline, as on stdio: an elicitation waits on a person and a
+		// sampling request on a model, and either can take longer than any limit.
+		requestCtx, cancel := context.WithCancel(ctx)
 		defer cancel()
 
 		response, err := handler(requestCtx, request)
@@ -1682,7 +1685,11 @@ func (c *StreamableHTTP) handleIncomingRequest(ctx context.Context, request JSON
 		}
 
 		if response != nil {
-			c.sendResponseToServer(requestCtx, response)
+			// The handler has no deadline, but its reply is still bounded: a
+			// server that never answers the POST must not hold it until Close.
+			sendCtx, cancelSend := context.WithTimeout(ctx, 30*time.Second)
+			defer cancelSend()
+			c.sendResponseToServer(sendCtx, response)
 		}
 	}()
 }
