@@ -3019,12 +3019,18 @@ func (s *MCPServer) awaitTaskInput(
 	entry *taskEntry,
 	requests mcp.InputRequests,
 ) (mcp.InputResponses, bool) {
+	// Copy before parking; custom marshalers must run outside tasksMu.
+	pending, err := copyTaskInputRequests(requests)
+	if err != nil {
+		s.completeTask(entry, nil, fmt.Errorf("tool %q input requests cannot be copied: %w", entry.toolName, err))
+		return nil, false
+	}
 	s.tasksMu.Lock()
-	if entry.completed {
+	if entry.completed || s.tasks[entry.task.TaskId] != entry {
 		s.tasksMu.Unlock()
 		return nil, false
 	}
-	for key := range requests {
+	for key := range pending {
 		if _, delivered := entry.deliveredInputKeys[key]; delivered {
 			s.tasksMu.Unlock()
 			s.completeTask(entry, nil, fmt.Errorf(
@@ -3034,14 +3040,14 @@ func (s *MCPServer) awaitTaskInput(
 		}
 	}
 	if entry.deliveredInputKeys == nil {
-		entry.deliveredInputKeys = make(map[string]struct{}, len(requests))
+		entry.deliveredInputKeys = make(map[string]struct{}, len(pending))
 	}
-	for key := range requests {
+	for key := range pending {
 		entry.deliveredInputKeys[key] = struct{}{}
 	}
 	entry.task.Status = mcp.TaskStatusInputRequired
 	entry.task.LastUpdatedAt = time.Now().UTC().Format(time.RFC3339)
-	entry.inputRequests = requests
+	entry.inputRequests = pending
 	entry.inputResponses = nil
 	// Drain any stale ready signal from a previous round so we wait for a fresh
 	// tasks/update rather than returning immediately.
