@@ -136,6 +136,13 @@ func TestStreamableHTTP_CancellationStaysWithItsSender(t *testing.T) {
 			// The notification has been handled once it is accepted.
 			if tt.cancels {
 				require.ErrorIs(t, requestCtx.Err(), context.Canceled)
+				// Let the caller POST return before the deferred forced close, so a
+				// correct cancellation does not fail its request in the helper.
+				select {
+				case <-answered:
+				case <-ctx.Done():
+					t.Fatal("cancelled tool call did not answer")
+				}
 				return
 			}
 			require.NoError(t, requestCtx.Err(), "another sender's notification cancelled the request")
