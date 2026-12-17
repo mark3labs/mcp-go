@@ -103,6 +103,8 @@ func TestStreamableHTTP_CancellationStaysWithItsSender(t *testing.T) {
 			})
 			httpServer := httptest.NewServer(NewStreamableHTTPServer(s, tt.opts...))
 			defer httpServer.Close()
+			// Close active client connections first so a failed assertion below does not block teardown on the in-flight handler.
+			defer httpServer.CloseClientConnections()
 
 			var caller, canceller string
 			if tt.session != nil {
