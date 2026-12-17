@@ -61,6 +61,30 @@ func TestSchemaFor_CachePreservesNumberEnum(t *testing.T) {
 	require.Contains(t, string(roundTrip), `"enum":[9007199254740993,-1.25e-1]`)
 }
 
+func TestWithOutputSchema_PreservesNumberEnum(t *testing.T) {
+	type output struct {
+		Number json.Number `json:"number" jsonschema:"enum=9007199254740993,enum=1e400"`
+	}
+
+	cache := NewSchemaCache()
+	require.NoError(t, WarmFor[output](cache))
+	tests := []struct {
+		name   string
+		option ToolOption
+	}{
+		{"without cache", WithOutputSchema[output]()},
+		{"cache miss", WithCachedOutputSchema[output](NewSchemaCache())},
+		{"cache hit", WithCachedOutputSchema[output](cache)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			raw, err := NewTool("test", tt.option).OutputSchemaJSON()
+			require.NoError(t, err)
+			require.Contains(t, string(raw), `"enum":[9007199254740993,1e400]`)
+		})
+	}
+}
+
 func TestSchemaCache_WarmAndGet(t *testing.T) {
 	c := NewSchemaCache()
 	require.Equal(t, 0, c.Len())

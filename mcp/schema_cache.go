@@ -100,10 +100,8 @@ func schemaMap(raw json.RawMessage) (map[string]any, bool) {
 		return map[string]any{"not": map[string]any{}}, true
 	}
 
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.UseNumber()
 	var schema map[string]any
-	if err := decoder.Decode(&schema); err != nil {
+	if err := decodeSchemaWithNumbers(raw, &schema); err != nil {
 		return nil, false
 	}
 	return schema, true
@@ -403,6 +401,7 @@ func WithCachedInputSchemaKey[T any](cache *SchemaCache, key string) ToolOption 
 // looks up the schema for T in cache using [TypeKey]; on a miss it falls
 // back to reflection and stores the freshly computed schema back into the
 // cache. Passing a nil cache is equivalent to [WithOutputSchema].
+// Numeric schema values are preserved as [json.Number].
 func WithCachedOutputSchema[T any](cache *SchemaCache) ToolOption {
 	return WithCachedOutputSchemaKey[T](cache, TypeKey[T]())
 }
@@ -433,16 +432,6 @@ func WithCachedOutputSchemaKey[T any](cache *SchemaCache, key string) ToolOption
 				cache.WarmRaw(key, fresh)
 			}
 		}
-		var outputSchema ToolOutputSchema
-		if err := json.Unmarshal(raw, &outputSchema); err != nil {
-			return
-		}
-		t.OutputSchema = outputSchema
-		// Always set the type to "object" as of the current MCP spec.
-		// https://modelcontextprotocol.io/specification/2025-06-18/server/tools#output-schema
-		t.OutputSchema.Type = "object"
-		// Decoding the generated schema recorded struct field order. Clear it
-		// so these tools keep emitting properties sorted by name.
-		t.OutputSchema.PropertyOrder = nil
+		setGeneratedOutputSchema(t, raw)
 	}
 }
