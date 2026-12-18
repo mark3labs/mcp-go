@@ -1133,9 +1133,10 @@ func (h *OAuthHandler) fetchServerMetadata(ctx context.Context) (metadataDiscove
 // fetched when the root is that same URL.
 //
 // It returns nil when there is no document there, or when the one there cannot
-// be used for baseURL: it names a resource baseURL does not belong to, or it
-// names no authorization server. Discovery then goes on as if the root had
-// none, because a host may serve another resource's metadata at its root.
+// be used for baseURL: it names no resource or one baseURL does not belong to,
+// or its first authorization server is missing or not an http(s) URL.
+// Discovery then goes on as if the root had none, because a host may serve
+// another resource's metadata at its root.
 func (h *OAuthHandler) fetchRootProtectedResource(ctx context.Context, baseURL, triedURL string) *OAuthProtectedResource {
 	u, err := url.Parse(baseURL)
 	if err != nil {
@@ -1166,10 +1167,16 @@ func (h *OAuthHandler) fetchRootProtectedResource(ctx context.Context, baseURL, 
 	if err := json.NewDecoder(newBoundedReader(resp.Body, maxOAuthBodyBytes)).Decode(&doc); err != nil {
 		return nil
 	}
+	// RFC 9728 requires resource, and without it nothing ties a document at
+	// the root to this MCP endpoint.
+	if doc.Resource == "" || !resourceBindsToURL(doc.Resource, baseURL) {
+		return nil
+	}
 	if len(doc.AuthorizationServers) == 0 {
 		return nil
 	}
-	if doc.Resource != "" && !resourceBindsToURL(doc.Resource, baseURL) {
+	as, err := url.Parse(doc.AuthorizationServers[0])
+	if err != nil || as.Host == "" || (as.Scheme != "http" && as.Scheme != "https") {
 		return nil
 	}
 	return &doc

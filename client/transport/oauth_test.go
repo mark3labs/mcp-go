@@ -2688,6 +2688,33 @@ func TestOAuthHandler_GetServerMetadata_RootProtectedResourceMetadata(t *testing
 			wantRoot:     true,
 		},
 		{
+			name: "root document without a resource leaves the host's own metadata in use",
+			docs: func(origin string) map[string]string {
+				return map[string]string{
+					rootPRM: resourceJSON("", authServer.URL),
+					hostAS:  `{"issuer":"` + origin + `/mcp","authorization_endpoint":"` + origin + `/host-authorize","token_endpoint":"` + origin + `/host-token"}`,
+				}
+			},
+			wantEndpoint: func(origin string) string { return origin + "/host-authorize" },
+			wantRoot:     true,
+		},
+		{
+			name: "root document with an empty authorization server is ignored",
+			docs: func(origin string) map[string]string {
+				return map[string]string{rootPRM: resourceJSON(origin, "")}
+			},
+			wantEndpoint: func(origin string) string { return origin + "/authorize" },
+			wantRoot:     true,
+		},
+		{
+			name: "root document with a relative authorization server is ignored",
+			docs: func(origin string) map[string]string {
+				return map[string]string{rootPRM: resourceJSON(origin, "/login")}
+			},
+			wantEndpoint: func(origin string) string { return origin + "/authorize" },
+			wantRoot:     true,
+		},
+		{
 			name: "root answering with something other than JSON is ignored",
 			docs: func(string) map[string]string {
 				return map[string]string{rootPRM: "<!doctype html><title>app</title>"}
