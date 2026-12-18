@@ -102,8 +102,19 @@ func TestStreamableHTTP_CancellationStaysWithItsSender(t *testing.T) {
 				}
 			})
 			httpServer := httptest.NewServer(NewStreamableHTTPServer(s, tt.opts...))
+			done := make(chan struct{})
 			defer httpServer.Close()
-			// Close active client connections first so a failed assertion below does not block teardown on the in-flight handler.
+			// After the forced close releases any in-flight handler, wait for the caller
+			// goroutine to finish so it never outlives the server. It signals done on
+			// every exit, including a require failure inside the helper.
+			defer func() {
+				select {
+				case <-done:
+				case <-ctx.Done():
+				}
+			}()
+			// Close active client connections first so a failed assertion below does not
+			// block teardown on the in-flight handler.
 			defer httpServer.CloseClientConnections()
 
 			var caller, canceller string
@@ -113,6 +124,7 @@ func TestStreamableHTTP_CancellationStaysWithItsSender(t *testing.T) {
 
 			answered := make(chan string, 1)
 			go func() {
+				defer close(done)
 				resp := postCancelTestMessage(t, httpServer.URL, tt.modern, caller, map[string]any{
 					"jsonrpc": "2.0", "id": 7, "method": "tools/call",
 					"params": map[string]any{"name": "slow", "arguments": map[string]any{}},
@@ -136,12 +148,13 @@ func TestStreamableHTTP_CancellationStaysWithItsSender(t *testing.T) {
 			// The notification has been handled once it is accepted.
 			if tt.cancels {
 				require.ErrorIs(t, requestCtx.Err(), context.Canceled)
-				// Let the caller POST return before the deferred forced close, so a
-				// correct cancellation does not fail its request in the helper.
+				// Let the caller POST complete before the deferred forced close, so a
+				// correct cancellation does not fail its request in the helper. done is
+				// closed on every goroutine exit, so this never blocks on a require failure.
 				select {
-				case <-answered:
+				case <-done:
 				case <-ctx.Done():
-					t.Fatal("cancelled tool call did not answer")
+					t.Fatal("cancelled tool call did not finish")
 				}
 				return
 			}
