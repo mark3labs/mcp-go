@@ -1013,6 +1013,11 @@ func (h *OAuthHandler) fetchServerMetadata(ctx context.Context) (metadataDiscove
 		// the path of the MCP endpoint first, then the one at the root.
 		rootResource := h.fetchRootProtectedResource(ctx, baseURL, protectedResourceURL)
 		if rootResource == nil {
+			// A caller that gave up says nothing about the root. Going on would
+			// end in default endpoints, which are then kept.
+			if err := ctx.Err(); err != nil {
+				return metadataDiscoveryResult{}, fmt.Errorf("protected resource metadata discovery interrupted: %w", err)
+			}
 			for _, u := range authorizationServerMetadataURLs(baseURL) {
 				// Intermediate fetch errors are intentionally discarded so the caller
 				// can fall through to the next candidate URL, mirroring the prior

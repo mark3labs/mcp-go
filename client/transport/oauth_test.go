@@ -2775,3 +2775,48 @@ func TestOAuthHandler_GetServerMetadata_RootProtectedResourceMetadata(t *testing
 		})
 	}
 }
+
+// TestOAuthHandler_GetServerMetadata_CanceledDuringRootLookup verifies that a
+// caller giving up during the root lookup does not leave default endpoints
+// behind for the next caller.
+func TestOAuthHandler_GetServerMetadata_CanceledDuringRootLookup(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	server := httptest.NewServer(nil)
+	defer server.Close()
+	server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/.well-known/oauth-protected-resource":
+			if ctx.Err() == nil {
+				cancel()
+				<-r.Context().Done()
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		case "/.well-known/oauth-authorization-server/mcp":
+			_ = json.NewEncoder(w).Encode(AuthServerMetadata{
+				Issuer:                server.URL + "/mcp",
+				AuthorizationEndpoint: server.URL + "/host-authorize",
+				TokenEndpoint:         server.URL + "/host-token",
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	})
+
+	handler := NewOAuthHandler(OAuthConfig{
+		ClientID:    "test-client",
+		RedirectURI: server.URL + "/callback",
+		TokenStore:  NewMemoryTokenStore(),
+		PKCEEnabled: true,
+	})
+	handler.SetBaseURL(server.URL + "/mcp")
+
+	_, err := handler.GetServerMetadata(ctx)
+	require.ErrorIs(t, err, context.Canceled)
+
+	metadata, err := handler.GetServerMetadata(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, server.URL+"/host-authorize", metadata.AuthorizationEndpoint)
+}
