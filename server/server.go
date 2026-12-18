@@ -3648,6 +3648,11 @@ func (s *MCPServer) createTask(ctx context.Context, taskID string, toolName stri
 
 	// Start TTL cleanup if specified
 	if ttl != nil && *ttl > 0 {
+		if time.Since(createdAt).Milliseconds() >= *ttl {
+			defer s.scheduleTaskCleanup(taskID, entry, 0)
+			_ = s.cancelTaskEntry(context.WithoutCancel(ctx), entry, "Task expired during creation", false)
+			return nil, fmt.Errorf("task expired before execution started")
+		}
 		go s.scheduleTaskCleanup(taskID, entry, *ttl)
 	}
 
@@ -3908,6 +3913,9 @@ func (s *MCPServer) cancelTaskEntry(ctx context.Context, entry *taskEntry, messa
 // storage after its TTL expires so clients have the full TTL window to retrieve results.
 // It only performs cleanup if the stored task entry matches expected.
 func (s *MCPServer) scheduleTaskCleanup(taskID string, expected *taskEntry, ttlMs int64) {
+	if ttlMs > 0 {
+		ttlMs = max(0, ttlMs-time.Since(expected.createdAt).Milliseconds())
+	}
 	waitTaskTTL(ttlMs, time.Sleep)
 
 	var cancel context.CancelFunc
