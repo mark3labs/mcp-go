@@ -809,6 +809,20 @@ func parseResultEnvelope(rawMessage json.RawMessage) (resultEnvelope, error) {
 	return envelope, nil
 }
 
+// parseResultMeta keeps integer progress tokens intact and matches only the
+// exact _meta key, unlike the case-insensitive matching on struct fields.
+func parseResultMeta(raw json.RawMessage) (*Meta, error) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return nil, err
+	}
+	var meta Meta
+	if err := json.Unmarshal(fields["_meta"], &meta); err != nil {
+		return nil, err
+	}
+	return &meta, nil
+}
+
 func ParseGetPromptResult(rawMessage *json.RawMessage) (*GetPromptResult, error) {
 	if rawMessage == nil {
 		return nil, fmt.Errorf("response is nil")
@@ -829,10 +843,10 @@ func ParseGetPromptResult(rawMessage *json.RawMessage) (*GetPromptResult, error)
 	result.InputRequests = envelope.InputRequests
 	result.RequestState = envelope.RequestState
 
-	meta, ok := jsonContent["_meta"]
-	if ok {
-		if metaMap, ok := meta.(map[string]any); ok {
-			result.Meta = NewMetaFromMap(metaMap)
+	if _, ok := jsonContent["_meta"].(map[string]any); ok {
+		result.Meta, err = parseResultMeta(*rawMessage)
+		if err != nil {
+			return nil, err
 		}
 	}
 
@@ -976,10 +990,10 @@ func ParseReadResourceResult(rawMessage *json.RawMessage) (*ReadResourceResult, 
 	result.TTLMs = envelope.TTLMs
 	result.CacheScope = envelope.CacheScope
 
-	meta, ok := jsonContent["_meta"]
-	if ok {
-		if metaMap, ok := meta.(map[string]any); ok {
-			result.Meta = NewMetaFromMap(metaMap)
+	if _, ok := jsonContent["_meta"].(map[string]any); ok {
+		result.Meta, err = parseResultMeta(*rawMessage)
+		if err != nil {
+			return nil, err
 		}
 	}
 
