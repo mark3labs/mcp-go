@@ -1013,11 +1013,6 @@ func (h *OAuthHandler) fetchServerMetadata(ctx context.Context) (metadataDiscove
 		// the path of the MCP endpoint first, then the one at the root.
 		rootResource := h.fetchRootProtectedResource(ctx, baseURL, protectedResourceURL)
 		if rootResource == nil {
-			// A caller that gave up says nothing about the root. Going on would
-			// end in default endpoints, which are then kept.
-			if err := ctx.Err(); err != nil {
-				return metadataDiscoveryResult{}, fmt.Errorf("protected resource metadata discovery interrupted: %w", err)
-			}
 			for _, u := range authorizationServerMetadataURLs(baseURL) {
 				// Intermediate fetch errors are intentionally discarded so the caller
 				// can fall through to the next candidate URL, mirroring the prior
@@ -1025,6 +1020,11 @@ func (h *OAuthHandler) fetchServerMetadata(ctx context.Context) (metadataDiscove
 				if metadata, _ := h.fetchMetadataFromURL(ctx, u); metadata != nil {
 					return metadataDiscoveryResult{metadata: metadata}, nil
 				}
+			}
+			// The errors discarded above may come from a caller that gave up.
+			// Default endpoints are kept, so they must not stand in for that.
+			if err := ctx.Err(); err != nil {
+				return metadataDiscoveryResult{}, fmt.Errorf("metadata discovery interrupted: %w", err)
 			}
 			// If that also fails, fall back to default endpoints
 			metadata, err := h.getDefaultEndpoints(baseURL)
@@ -1122,6 +1122,11 @@ func (h *OAuthHandler) fetchServerMetadata(ctx context.Context) (metadataDiscove
 			)
 		}
 		return metadataDiscoveryResult{metadata: metadata, resourceURL: resourceURL}, nil
+	}
+
+	// As above, a caller that gave up must not leave default endpoints behind.
+	if err := ctx.Err(); err != nil {
+		return metadataDiscoveryResult{}, fmt.Errorf("metadata discovery interrupted: %w", err)
 	}
 
 	// If both discovery methods fail, use default endpoints based on the authorization server URL

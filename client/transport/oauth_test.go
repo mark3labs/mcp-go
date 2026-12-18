@@ -2776,47 +2776,76 @@ func TestOAuthHandler_GetServerMetadata_RootProtectedResourceMetadata(t *testing
 	}
 }
 
-// TestOAuthHandler_GetServerMetadata_CanceledDuringRootLookup verifies that a
-// caller giving up during the root lookup does not leave default endpoints
-// behind for the next caller.
-func TestOAuthHandler_GetServerMetadata_CanceledDuringRootLookup(t *testing.T) {
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
+// TestOAuthHandler_GetServerMetadata_CanceledDiscoveryIsRetried verifies that
+// a caller giving up at any request of the discovery does not leave default
+// endpoints behind for the next caller.
+func TestOAuthHandler_GetServerMetadata_CanceledDiscoveryIsRetried(t *testing.T) {
+	const (
+		rootPRM = "/.well-known/oauth-protected-resource"
+		hostAS  = "/.well-known/oauth-authorization-server/mcp"
+		rootAS  = "/.well-known/oauth-authorization-server"
+	)
 
-	server := httptest.NewServer(nil)
-	defer server.Close()
-	server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/.well-known/oauth-protected-resource":
-			if ctx.Err() == nil {
-				cancel()
-				<-r.Context().Done()
-				return
+	tests := []struct {
+		name         string
+		cancelAt     string
+		rootDocument bool
+		wantEndpoint string
+	}{
+		{name: "root lookup", cancelAt: rootPRM, wantEndpoint: "/host-authorize"},
+		{name: "host's own authorization server metadata", cancelAt: hostAS, wantEndpoint: "/host-authorize"},
+		{name: "metadata of the authorization server the root names", cancelAt: rootAS, rootDocument: true, wantEndpoint: "/as-authorize"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+
+			server := httptest.NewServer(nil)
+			defer server.Close()
+			metadataFor := func(issuer, endpoint string) AuthServerMetadata {
+				return AuthServerMetadata{
+					Issuer:                issuer,
+					AuthorizationEndpoint: server.URL + endpoint,
+					TokenEndpoint:         server.URL + "/token",
+				}
 			}
-			w.WriteHeader(http.StatusNotFound)
-		case "/.well-known/oauth-authorization-server/mcp":
-			_ = json.NewEncoder(w).Encode(AuthServerMetadata{
-				Issuer:                server.URL + "/mcp",
-				AuthorizationEndpoint: server.URL + "/host-authorize",
-				TokenEndpoint:         server.URL + "/host-token",
+			server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == tt.cancelAt && ctx.Err() == nil {
+					cancel()
+					<-r.Context().Done()
+					return
+				}
+				switch {
+				case r.URL.Path == rootPRM && tt.rootDocument:
+					_ = json.NewEncoder(w).Encode(OAuthProtectedResource{
+						Resource:             server.URL,
+						AuthorizationServers: []string{server.URL},
+					})
+				case r.URL.Path == hostAS:
+					_ = json.NewEncoder(w).Encode(metadataFor(server.URL+"/mcp", "/host-authorize"))
+				case r.URL.Path == rootAS:
+					_ = json.NewEncoder(w).Encode(metadataFor(server.URL, "/as-authorize"))
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
 			})
-		default:
-			w.WriteHeader(http.StatusNotFound)
-		}
-	})
 
-	handler := NewOAuthHandler(OAuthConfig{
-		ClientID:    "test-client",
-		RedirectURI: server.URL + "/callback",
-		TokenStore:  NewMemoryTokenStore(),
-		PKCEEnabled: true,
-	})
-	handler.SetBaseURL(server.URL + "/mcp")
+			handler := NewOAuthHandler(OAuthConfig{
+				ClientID:    "test-client",
+				RedirectURI: server.URL + "/callback",
+				TokenStore:  NewMemoryTokenStore(),
+				PKCEEnabled: true,
+			})
+			handler.SetBaseURL(server.URL + "/mcp")
 
-	_, err := handler.GetServerMetadata(ctx)
-	require.ErrorIs(t, err, context.Canceled)
+			_, err := handler.GetServerMetadata(ctx)
+			require.ErrorIs(t, err, context.Canceled)
 
-	metadata, err := handler.GetServerMetadata(t.Context())
-	require.NoError(t, err)
-	assert.Equal(t, server.URL+"/host-authorize", metadata.AuthorizationEndpoint)
+			metadata, err := handler.GetServerMetadata(t.Context())
+			require.NoError(t, err)
+			assert.Equal(t, server.URL+tt.wantEndpoint, metadata.AuthorizationEndpoint)
+		})
+	}
 }
