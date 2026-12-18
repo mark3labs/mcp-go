@@ -184,26 +184,33 @@ func TestStreamableHTTP_SupersededWaiterDoesNotClobberReplacementCancel(t *testi
 	// not overwrite the replacement's cancel handle.
 	_, ok := trans.listenOn(staleCtx, func() {}, staleGen)
 	require.False(t, ok, "canceled superseded waiter entered listenForever")
+	// Copy the guarded fields out and unlock before asserting: a fatal
+	// assertion under sessionMu would leave it locked, and the deferred
+	// Close would then block on it instead of reporting the failure.
 	trans.sessionMu.Lock()
-	require.NotNil(t, trans.listenCancel)
-	trans.listenCancel()
+	replacementCancel := trans.listenCancel
 	trans.sessionMu.Unlock()
+	require.NotNil(t, replacementCancel)
+	replacementCancel()
 	require.True(t, replacementCanceled,
 		"superseded waiter overwrote the replacement's cancel handle")
 
 	// The canceled waiter's cleanup must not clear the replacement's handle.
 	trans.listenDone(staleGen)
 	trans.sessionMu.Lock()
-	require.NotNil(t, trans.listenCancel,
-		"superseded waiter cleared the replacement's cancel handle")
-	require.Equal(t, "test-session", trans.listenSession)
+	replacementCancel = trans.listenCancel
+	listenSession := trans.listenSession
 	trans.sessionMu.Unlock()
+	require.NotNil(t, replacementCancel,
+		"superseded waiter cleared the replacement's cancel handle")
+	require.Equal(t, "test-session", listenSession)
 
 	// The replacement's own cleanup still clears its handle.
 	trans.listenDone(replacementGen)
 	trans.sessionMu.Lock()
-	require.Nil(t, trans.listenCancel)
+	replacementCancel = trans.listenCancel
 	trans.sessionMu.Unlock()
+	require.Nil(t, replacementCancel)
 }
 
 // TestStreamableHTTP_ReplacementListenerRemainsCancellable verifies end to
