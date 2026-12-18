@@ -321,27 +321,26 @@ func TestStreamableHTTPServer_RequestQueuedAsPOSTEndsFallsBackToGET(t *testing.T
 		if err != nil {
 			t.Fatalf("tools/call request failed: %v", err)
 		}
-		if resp.Header.Get("Content-Type") != "text/event-stream" {
-			resp.Body.Close()
-			continue
-		}
-		reader := bufio.NewReader(resp.Body)
-		for {
-			msg, err := nextSSEMessage(reader)
-			if err != nil {
-				t.Fatalf("reading POST stream: %v", err)
+		if resp.Header.Get("Content-Type") == "text/event-stream" {
+			reader := bufio.NewReader(resp.Body)
+			for {
+				msg, err := nextSSEMessage(reader)
+				if err != nil {
+					t.Fatalf("reading POST stream: %v", err)
+				}
+				if msg.Method == "" {
+					break // the tools/call response ends the POST stream
+				}
+				answerServerRequest(t, testServer.URL, sessionID, msg.ID, roots)
 			}
-			if msg.Method == "" {
-				break // the tools/call response ends the POST stream
-			}
-			answerServerRequest(t, testServer.URL, sessionID, msg.ID, roots)
 		}
 		resp.Body.Close()
-	}
 
-	for range calls * tasksPerCall {
-		if err := <-results; err != nil {
-			t.Fatalf("a roots/list issued as its POST ended got no response: %v", err)
+		// Finish this batch before starting another.
+		for range tasksPerCall {
+			if err := <-results; err != nil {
+				t.Fatalf("a roots/list issued as its POST ended got no response: %v", err)
+			}
 		}
 	}
 	select {
