@@ -384,7 +384,7 @@ func (c *SSE) start(ctx context.Context) error {
 func (c *SSE) readSSE(reader io.ReadCloser, endpointChan chan struct{}, endpointOnce *sync.Once) {
 	defer reader.Close()
 
-	br := bufio.NewReader(reader)
+	br := bufio.NewReader(newBOMStripReader(reader))
 	var event string
 	var data sseData
 

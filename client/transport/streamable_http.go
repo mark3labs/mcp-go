@@ -1264,7 +1264,7 @@ func (c *StreamableHTTP) readSSEWithCursor(ctx context.Context, reader io.ReadCl
 		reader.Close()
 	}()
 
-	br := bufio.NewReader(reader)
+	br := bufio.NewReader(newBOMStripReader(reader))
 	var event, id string
 	var data sseData
 	var hasID bool
