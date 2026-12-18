@@ -323,8 +323,8 @@ func TestOutputSchemaValidation_TaskAugmented_RegularTool(t *testing.T) {
 	require.NotEmpty(t, taskID)
 
 	status := waitForTaskTerminal(t, srv, ctx, taskID)
-	assert.Equal(t, mcp.TaskStatusCompleted, status,
-		"task should complete (the validation error is recorded as a successful tool error result, not a task failure)")
+	assert.Equal(t, mcp.TaskStatusFailed, status,
+		"a tool error result fails the task; tasks/result still returns it")
 
 	taskResult, resErr := srv.handleTaskResult(ctx, 2, mcp.TaskResultRequest{
 		Params: mcp.TaskResultParams{TaskId: taskID},
@@ -391,7 +391,7 @@ func TestOutputSchemaValidation_TaskTool(t *testing.T) {
 	require.NotEmpty(t, taskID)
 
 	status := waitForTaskTerminal(t, srv, ctx, taskID)
-	assert.Equal(t, mcp.TaskStatusCompleted, status)
+	assert.Equal(t, mcp.TaskStatusFailed, status)
 
 	taskResult, resErr := srv.handleTaskResult(ctx, 2, mcp.TaskResultRequest{
 		Params: mcp.TaskResultParams{TaskId: taskID},

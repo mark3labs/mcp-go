@@ -1025,7 +1025,11 @@ func TestToolResultSizeLimitOnTasks(t *testing.T) {
 			}, 5*time.Second, 10*time.Millisecond)
 			task, _, err := server.getTask(ctx, created.Task.TaskId)
 			require.NoError(t, err)
-			require.Equal(t, mcp.TaskStatusCompleted, task.Status)
+			wantStatus := mcp.TaskStatusCompleted
+			if tt.limited {
+				wantStatus = mcp.TaskStatusFailed
+			}
+			require.Equal(t, wantStatus, task.Status)
 
 			result, resultErr := server.handleTaskResult(ctx, 2, mcp.TaskResultRequest{
 				Params: mcp.TaskResultParams{TaskId: created.Task.TaskId},
