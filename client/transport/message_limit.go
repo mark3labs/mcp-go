@@ -84,6 +84,10 @@ func readSSELine(br *bufio.Reader, limit int64) (string, error) {
 // utf8BOM is the UTF-8 byte order mark.
 var utf8BOM = []byte{0xEF, 0xBB, 0xBF}
 
+// maxBOMEmptyReads matches the limit bufio.Reader uses before it gives up
+// with io.ErrNoProgress.
+const maxBOMEmptyReads = 100
+
 // bomStripReader drops one UTF-8 BOM at the start of a stream, as the SSE
 // decoding rules require, and passes everything else through unchanged.
 //
@@ -122,6 +126,7 @@ func (b *bomStripReader) check() {
 	b.checked = true
 	var buf [3]byte
 	n := 0
+	empty := 0
 	for n < len(buf) {
 		m, err := b.r.Read(buf[n:])
 		n += m
@@ -129,6 +134,17 @@ func (b *bomStripReader) check() {
 			b.err = err
 			break
 		}
+		if m == 0 {
+			// Stop on a source that keeps returning no data and no error,
+			// as bufio.Reader does, instead of spinning.
+			empty++
+			if empty >= maxBOMEmptyReads {
+				b.err = io.ErrNoProgress
+				break
+			}
+			continue
+		}
+		empty = 0
 		if !bytes.HasPrefix(utf8BOM, buf[:n]) {
 			break
 		}

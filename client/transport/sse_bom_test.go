@@ -178,3 +178,16 @@ func TestStreamableHTTPLeadingBOM(t *testing.T) {
 		})
 	}
 }
+
+func TestBOMStripReaderStopsOnEmptyReads(t *testing.T) {
+	// After one BOM byte the source returns no data and no error forever.
+	src := &chunkReader{chunks: []string{"\xEF"}}
+	r := newBOMStripReader(src)
+	buf := make([]byte, 8)
+	n, err := r.Read(buf)
+	require.NoError(t, err)
+	require.Equal(t, "\xEF", string(buf[:n]))
+	_, err = r.Read(buf)
+	require.ErrorIs(t, err, io.ErrNoProgress)
+	require.LessOrEqual(t, src.reads, maxBOMEmptyReads+1)
+}
