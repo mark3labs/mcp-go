@@ -792,6 +792,7 @@ func ParseSamplingContent(content any) (any, error) {
 // resultEnvelope holds the fields a result carries outside its payload: the
 // SEP-2322 round-trip fields and the SEP-2549 cache hints.
 type resultEnvelope struct {
+	Meta          *Meta         `json:"_meta,omitempty"`
 	ResultType    ResultType    `json:"resultType"`
 	InputRequests InputRequests `json:"inputRequests"`
 	RequestState  string        `json:"requestState"`
@@ -825,16 +826,10 @@ func ParseGetPromptResult(rawMessage *json.RawMessage) (*GetPromptResult, error)
 	}
 
 	result := GetPromptResult{}
+	result.Meta = envelope.Meta
 	result.ResultType = envelope.ResultType
 	result.InputRequests = envelope.InputRequests
 	result.RequestState = envelope.RequestState
-
-	meta, ok := jsonContent["_meta"]
-	if ok {
-		if metaMap, ok := meta.(map[string]any); ok {
-			result.Meta = NewMetaFromMap(metaMap)
-		}
-	}
 
 	description, ok := jsonContent["description"]
 	if ok {
@@ -970,18 +965,12 @@ func ParseReadResourceResult(rawMessage *json.RawMessage) (*ReadResourceResult, 
 	}
 
 	var result ReadResourceResult
+	result.Meta = envelope.Meta
 	result.ResultType = envelope.ResultType
 	result.InputRequests = envelope.InputRequests
 	result.RequestState = envelope.RequestState
 	result.TTLMs = envelope.TTLMs
 	result.CacheScope = envelope.CacheScope
-
-	meta, ok := jsonContent["_meta"]
-	if ok {
-		if metaMap, ok := meta.(map[string]any); ok {
-			result.Meta = NewMetaFromMap(metaMap)
-		}
-	}
 
 	contents, ok := jsonContent["contents"]
 	if !ok || contents == nil {
