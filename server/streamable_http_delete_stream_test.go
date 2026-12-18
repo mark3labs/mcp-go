@@ -119,3 +119,37 @@ func TestStreamableHTTP_ShutdownDoesNotHangAfterDelete(t *testing.T) {
 		t.Fatal("Shutdown did not complete after DELETE while the GET stream was open")
 	}
 }
+
+// TestStreamableHTTP_TerminatedSessionDoesNotLeakListeningPump verifies that
+// ensureListeningStream and serve exit immediately without spawning orphan pump
+// goroutines once session.done is closed.
+func TestStreamableHTTP_TerminatedSessionDoesNotLeakListeningPump(t *testing.T) {
+	mcpServer := NewMCPServer("test", "1.0")
+	eventStore := NewInMemoryEventStore()
+	handler := NewStreamableHTTPServer(mcpServer,
+		WithStateful(true),
+		WithEventStore(eventStore),
+	)
+	t.Cleanup(func() { _ = handler.Shutdown(t.Context()) })
+
+	sessionID := "terminated-session-id"
+	session := &streamableHttpSession{
+		done: make(chan struct{}),
+	}
+	close(session.done)
+
+	st := handler.ensureListeningStream(sessionID, session)
+	require.NotNil(t, st)
+
+	_, leaked := handler.listeningPumpStops.Load(sessionID)
+	require.False(t, leaked, "ensureListeningStream must not register a listening pump for a terminated session")
+
+	st.deliver(t.Context(), map[string]string{"jsonrpc": "2.0"}, false)
+	st.deliver(t.Context(), map[string]string{"jsonrpc": "2.0"}, true)
+
+	eventStore.mu.RLock()
+	_, resurrected := eventStore.sessions[sessionID]
+	eventStore.mu.RUnlock()
+	require.False(t, resurrected, "deliver must not write events to eventStore for a closed stream")
+
+}
