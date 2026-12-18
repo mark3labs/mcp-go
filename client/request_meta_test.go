@@ -10,6 +10,8 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 )
 
+// TestCallToolPreservesRequestMetaNumbers verifies that CallTool preserves
+// numeric precision in outbound request metadata across protocol versions.
 func TestCallToolPreservesRequestMetaNumbers(t *testing.T) {
 	tests := []struct {
 		name    string
