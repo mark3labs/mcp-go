@@ -92,12 +92,22 @@ func TestStdio_ConcurrentStartContextCancel(t *testing.T) {
 	go func() { firstErr <- stdio.Start(ctx) }()
 	<-entered
 
-	waitCtx, waitCancel := context.WithCancel(t.Context())
+	waitBase, waitCancel := context.WithCancel(t.Context())
+	waitCtx := &waiterSignalContext{
+		Context: waitBase,
+		waiting: make(chan struct{}),
+	}
 	secondErr := make(chan error, 1)
 	go func() { secondErr <- stdio.Start(waitCtx) }()
 
-	// Give the second Start a chance to reach the wait, then cancel it.
-	time.Sleep(100 * time.Millisecond)
+	// Wait until the second Start is actually blocked in its waiter
+	// select, then cancel it: cancelling earlier would not prove the
+	// waiter honors cancellation while waiting.
+	select {
+	case <-waitCtx.waiting:
+	case <-time.After(5 * time.Second):
+		t.Fatal("waiting Start never reached the wait")
+	}
 	waitCancel()
 
 	select {
@@ -132,12 +142,24 @@ func TestStdio_ConcurrentStartCloseWhileWaiting(t *testing.T) {
 	go func() { firstErr <- stdio.Start(ctx) }()
 	<-entered // first Start is now blocked inside the command factory
 
+	// The waiter's context signals when Start evaluates ctx.Done() in
+	// its waiter select, proving the second caller is blocked waiting
+	// before Close lands. Without that, a second Start that only ran
+	// after Close would return ErrTransportClosed from the initial
+	// closed-state check and the test would pass even if the waiter
+	// never selected on c.done.
+	waitCtx := &waiterSignalContext{
+		Context: ctx,
+		waiting: make(chan struct{}),
+	}
 	secondErr := make(chan error, 1)
-	go func() { secondErr <- stdio.Start(ctx) }()
+	go func() { secondErr <- stdio.Start(waitCtx) }()
 
-	// Give the second Start a chance to reach the wait, then close the
-	// transport while the factory is still blocked.
-	time.Sleep(100 * time.Millisecond)
+	select {
+	case <-waitCtx.waiting:
+	case <-time.After(5 * time.Second):
+		t.Fatal("waiting Start never reached the wait")
+	}
 	require.NoError(t, stdio.Close())
 
 	// The waiting Start must return before the factory is released.
@@ -172,11 +194,12 @@ func TestStdio_ConcurrentStartCancelAtCompletion(t *testing.T) {
 		starting:  true,
 		startDone: make(chan struct{}),
 	}
-	// The waiter's context reports cancellation through Err() but its
-	// Done() channel never fires, so the waiter can only wake via
-	// startDone - deterministically exercising the re-check, with no
-	// scheduling race between completion and cancellation.
-	waitCtx := &cancelAtCompletionContext{
+	// The waiter's context reports cancellation through Err() once
+	// armed, but its Done() channel does not fire during the test, so
+	// the waiter can only wake via startDone - deterministically
+	// exercising the re-check, with no scheduling race between
+	// completion and cancellation.
+	waitCtx := &waiterSignalContext{
 		Context: t.Context(),
 		waiting: make(chan struct{}),
 	}
@@ -207,24 +230,26 @@ func TestStdio_ConcurrentStartCancelAtCompletion(t *testing.T) {
 	}
 }
 
-// cancelAtCompletionContext signals waiting the first time Done is called
-// (the waiter entering its select) and reports err from Err once armed,
-// while Done itself never fires.
-type cancelAtCompletionContext struct {
+// waiterSignalContext signals waiting the first time Done is called,
+// which happens when a waiting Start evaluates ctx.Done() in its
+// waiter select, so a test can prove the waiter is blocked before
+// acting. Err reports the armed err once set, and otherwise defers to
+// the embedded context.
+type waiterSignalContext struct {
 	context.Context
 	waiting chan struct{}
 	once    sync.Once
 	err     atomic.Value // stores error
 }
 
-func (c *cancelAtCompletionContext) Done() <-chan struct{} {
+func (c *waiterSignalContext) Done() <-chan struct{} {
 	c.once.Do(func() { close(c.waiting) })
-	return nil
+	return c.Context.Done()
 }
 
-func (c *cancelAtCompletionContext) Err() error {
+func (c *waiterSignalContext) Err() error {
 	if err, ok := c.err.Load().(error); ok {
 		return err
 	}
-	return nil
+	return c.Context.Err()
 }
