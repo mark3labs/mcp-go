@@ -88,16 +88,29 @@ func TestClient_ListAndPollEvents(t *testing.T) {
 	assert.Equal(t, map[string]any{"id": "INC-1"}, result.Events[0].Data)
 }
 
-func TestClient_PollWithoutListingCannotMirrorHeaders(t *testing.T) {
-	srv := server.NewMCPServer("events", "1.0.0", server.WithEvents(server.EventsOptions{}))
+func TestClient_PollWithoutListingListsFirst(t *testing.T) {
+	srv := server.NewMCPServer("events", "1.0.0", server.WithEvents(server.EventsOptions{ListChanged: true}))
 	srv.AddEvent(server.ServerEvent{Event: regionEvent()})
 	c := newEventsClient(t, srv)
+	poll := func() error {
+		_, err := c.PollEvents(t.Context(), mcp.PollEventsRequest{Params: mcp.PollEventsParams{
+			Name: "incident.created", Arguments: map[string]any{"region": "eu-west"},
+		}})
+		return err
+	}
 
-	_, err := c.PollEvents(t.Context(), mcp.PollEventsRequest{Params: mcp.PollEventsParams{
-		Name: "incident.created", Arguments: map[string]any{"region": "eu-west"},
-	}})
-	require.Error(t, err)
-	assert.True(t, mcp.IsHeaderMismatch(err), "got %v", err)
+	require.NoError(t, poll(), "an uncached descriptor is listed before the poll")
+	c.forgetEvents()
+	require.NoError(t, poll(), "so is one a list change invalidated")
+}
+
+func TestClient_ListingStartedBeforeAnInvalidationIsNotCached(t *testing.T) {
+	c := &Client{}
+	gen := c.eventsGeneration()
+	c.forgetEvents()
+	c.rememberEvents(gen, []mcp.EventDescriptor{regionEvent()})
+	c.replaceEvents(gen, []mcp.EventDescriptor{regionEvent()})
+	assert.False(t, c.knowsEvent("incident.created"))
 }
 
 func TestClient_PollEventsReturnsEventsErrors(t *testing.T) {
@@ -231,12 +244,7 @@ func TestClient_SubscribeToEventStopsOnPermanentPollErrors(t *testing.T) {
 		{
 			name: "forbidden",
 			stop: func(_ *testing.T, srv *server.MCPServer, _ *Client) {
-				srv.AddEvent(server.ServerEvent{
-					Event: regionEvent(),
-					Authorize: func(context.Context, server.EventContext, map[string]any) error {
-						return server.NewHandlerError(mcp.NewEventsError(mcp.FORBIDDEN, "Forbidden", nil))
-					},
-				})
+				srv.TerminateEvent(regionEvent().Name, "", server.NewHandlerError(mcp.NewEventsError(mcp.FORBIDDEN, "access revoked", nil)))
 			},
 			assertError: func(t *testing.T, err error) {
 				var eventsErr *mcp.EventsError

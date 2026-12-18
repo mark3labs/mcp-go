@@ -162,6 +162,7 @@ func TestEvents_AddEventRejectsInvalidDefinitions(t *testing.T) {
 		{name: "no name"},
 		{name: "bad schema", event: ServerEvent{Event: mcp.EventDescriptor{Name: "x", InputSchema: json.RawMessage(`{`)}}},
 		{name: "match+check", event: ServerEvent{Event: mcp.EventDescriptor{Name: "x"}, Check: (&counterCheck{}).check, Match: func(EventContext, EventInput, map[string]any) bool { return true }}},
+		{name: "noReplay without check", event: ServerEvent{Event: mcp.EventDescriptor{Name: "x"}, NoReplay: true}},
 		{name: "empty header", event: ServerEvent{Event: mcp.EventDescriptor{Name: "x", InputSchema: json.RawMessage(`{"type":"object","properties":{"r":{"type":"string","x-mcp-header":""}}}`)}}},
 	}
 	for _, tt := range tests {
@@ -234,7 +235,7 @@ func TestEvents_PollCheckWithoutACursorFails(t *testing.T) {
 	})
 
 	rpcErr := pollError(t, srv, map[string]any{"name": "push.only"})
-	assert.Equal(t, mcp.INTERNAL_ERROR, rpcErr.Code, "an upstream without replay is served as an emit-only type")
+	assert.Equal(t, mcp.INTERNAL_ERROR, rpcErr.Code, "a check without replay sets NoReplay")
 }
 
 func TestEvents_PollErrors(t *testing.T) {
@@ -661,86 +662,168 @@ func pollAs(t *testing.T, srv *MCPServer, caller string, params map[string]any) 
 	encoded, err := json.Marshal(srv.HandleMessage(callerContext(t.Context(), caller), message))
 	require.NoError(t, err)
 	var envelope struct {
-		Result mcp.PollEventsResult      `json:"result"`
+		Result mcp.PollEventsResult     `json:"result"`
 		Error  *mcp.JSONRPCErrorDetails `json:"error"`
 	}
 	require.NoError(t, json.Unmarshal(encoded, &envelope))
 	return envelope.Result, envelope.Error
 }
 
-func TestEvents_AuthorizeRunsOnEveryPollOfASharedLease(t *testing.T) {
-	var mu sync.Mutex
-	var subscribes int
-	allowed := map[string]bool{"alice": true}
-	srv := NewMCPServer("events", "1.0.0", WithEvents(EventsOptions{}))
-	srv.AddEvent(ServerEvent{
-		Event: mcp.EventDescriptor{Name: "slack.message", Description: "Message"},
-		Authorize: func(ctx context.Context, ec EventContext, arguments map[string]any) error {
-			mu.Lock()
-			defer mu.Unlock()
-			assert.Equal(t, "slack.message", ec.Name)
-			assert.NotEmpty(t, ec.SubscriptionID)
-			if !allowed[callerFrom(ctx)] || arguments["channel"] != "general" {
-				return NewHandlerError(mcp.NewEventsError(mcp.FORBIDDEN, "Forbidden", nil))
-			}
-			return nil
-		},
-		OnSubscribe: func(context.Context, EventContext, map[string]any) error {
-			mu.Lock()
-			defer mu.Unlock()
-			subscribes++
-			return nil
-		},
-	})
-	params := func() map[string]any {
-		return map[string]any{"name": "slack.message", "arguments": map[string]any{"channel": "general"}}
-	}
-
-	start, rpcErr := pollAs(t, srv, "alice", params())
-	require.Nil(t, rpcErr)
-	require.NoError(t, srv.EmitEvent(t.Context(), "slack.message", EventInput{EventID: "m1"}))
-
-	_, rpcErr = pollAs(t, srv, "bob", map[string]any{"name": "slack.message", "arguments": map[string]any{"channel": "general"}, "cursor": *start.Cursor})
-	require.NotNil(t, rpcErr, "a lease Alice started does not let Bob read")
-	assert.Equal(t, mcp.FORBIDDEN, rpcErr.Code)
-
-	mu.Lock()
-	allowed["alice"] = false
-	mu.Unlock()
-	_, rpcErr = pollAs(t, srv, "alice", map[string]any{"name": "slack.message", "arguments": map[string]any{"channel": "general"}, "cursor": *start.Cursor})
-	require.NotNil(t, rpcErr, "revoked access is refused on the next poll")
-	assert.Equal(t, mcp.FORBIDDEN, rpcErr.Code)
-
-	mu.Lock()
-	defer mu.Unlock()
-	assert.Equal(t, 1, subscribes)
-}
-
-func TestEvents_SubscriptionIDIsDerivedFromTheKey(t *testing.T) {
+func TestEvents_PrincipalsGetTheirOwnSubscriptions(t *testing.T) {
 	var mu sync.Mutex
 	ids := map[string][]string{}
 	srv := NewMCPServer("events", "1.0.0", WithEvents(EventsOptions{
 		GetPrincipal: func(ctx context.Context) (string, bool) { return callerFrom(ctx), true },
 	}))
 	srv.AddEvent(ServerEvent{
-		Event: mcp.EventDescriptor{Name: "tick", Description: "Tick"},
-		Authorize: func(_ context.Context, ec EventContext, _ map[string]any) error {
+		Event: mcp.EventDescriptor{Name: "slack.message", Description: "Message"},
+		OnSubscribe: func(_ context.Context, ec EventContext, _ map[string]any) error {
 			mu.Lock()
 			defer mu.Unlock()
 			ids[ec.Principal] = append(ids[ec.Principal], ec.SubscriptionID)
+			if ec.Principal != "alice" {
+				return NewHandlerError(mcp.NewEventsError(mcp.FORBIDDEN, "Forbidden", nil))
+			}
 			return nil
 		},
 	})
-	for _, caller := range []string{"alice", "bob", "alice"} {
-		_, rpcErr := pollAs(t, srv, caller, map[string]any{"name": "tick"})
-		require.Nil(t, rpcErr)
+	params := func(cursor *string) map[string]any {
+		p := map[string]any{"name": "slack.message", "arguments": map[string]any{"channel": "general"}}
+		if cursor != nil {
+			p["cursor"] = *cursor
+		}
+		return p
 	}
+
+	start, rpcErr := pollAs(t, srv, "alice", params(nil))
+	require.Nil(t, rpcErr)
+	_, rpcErr = pollAs(t, srv, "bob", params(start.Cursor))
+	require.NotNil(t, rpcErr, "Alice's subscription does not let Bob read")
+	assert.Equal(t, mcp.FORBIDDEN, rpcErr.Code)
+	_, rpcErr = pollAs(t, srv, "alice", params(start.Cursor))
+	require.Nil(t, rpcErr)
 
 	mu.Lock()
 	defer mu.Unlock()
-	require.Len(t, ids["alice"], 2)
-	assert.Equal(t, ids["alice"][0], ids["alice"][1])
-	assert.NotEqual(t, ids["alice"][0], ids["bob"][0], "principals get distinct subscriptions")
+	require.Len(t, ids["alice"], 1, "a renewed subscription is not subscribed again")
+	require.Len(t, ids["bob"], 1)
+	assert.NotEqual(t, ids["alice"][0], ids["bob"][0])
+
+	aliceAgain := (eventLeaseKey{principal: "alice", hasPrincipal: true, name: "slack.message", arguments: `{"channel":"general"}`}).eventContext()
+	assert.Equal(t, ids["alice"][0], aliceAgain.SubscriptionID, "the subscription ID is derived from the key")
+}
+
+func TestEvents_TerminateEndsASubscription(t *testing.T) {
+	var mu sync.Mutex
+	var subscribed, unsubscribed []string
+	srv := NewMCPServer("events", "1.0.0", WithEvents(EventsOptions{
+		GetPrincipal: func(ctx context.Context) (string, bool) { return callerFrom(ctx), true },
+	}))
+	srv.AddEvent(ServerEvent{
+		Event: mcp.EventDescriptor{Name: "tick", Description: "Tick"},
+		OnSubscribe: func(_ context.Context, ec EventContext, _ map[string]any) error {
+			mu.Lock()
+			defer mu.Unlock()
+			subscribed = append(subscribed, ec.SubscriptionID)
+			return nil
+		},
+		OnUnsubscribe: func(_ context.Context, ec EventContext, _ map[string]any) {
+			mu.Lock()
+			defer mu.Unlock()
+			unsubscribed = append(unsubscribed, ec.Principal)
+		},
+	})
+	for _, caller := range []string{"alice", "bob"} {
+		_, rpcErr := pollAs(t, srv, caller, map[string]any{"name": "tick"})
+		require.Nil(t, rpcErr)
+	}
+	mu.Lock()
+	alice := subscribed[0]
+	mu.Unlock()
+
+	srv.TerminateEvent("tick", alice, NewHandlerError(mcp.NewEventsError(mcp.FORBIDDEN, "access revoked", nil)))
+	mu.Lock()
+	assert.Equal(t, []string{"alice"}, unsubscribed)
+	mu.Unlock()
+
+	_, rpcErr := pollAs(t, srv, "alice", map[string]any{"name": "tick"})
+	require.NotNil(t, rpcErr, "the next poll gets the termination")
+	assert.Equal(t, mcp.FORBIDDEN, rpcErr.Code)
+	_, rpcErr = pollAs(t, srv, "bob", map[string]any{"name": "tick"})
+	assert.Nil(t, rpcErr, "other subscriptions continue")
+	_, rpcErr = pollAs(t, srv, "alice", map[string]any{"name": "tick"})
+	assert.Nil(t, rpcErr, "a later poll subscribes again")
+
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Len(t, subscribed, 3)
+}
+
+func TestEvents_NoReplayCheckFeedsEveryClientOfASubscription(t *testing.T) {
+	var mu sync.Mutex
+	var calls int
+	srv := NewMCPServer("events", "1.0.0", WithEvents(EventsOptions{}))
+	srv.AddEvent(ServerEvent{
+		Event:    mcp.EventDescriptor{Name: "push.only", Description: "No replay"},
+		NoReplay: true,
+		Check: func(_ context.Context, request EventCheckRequest) (*EventResult, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			assert.Nil(t, request.Cursor)
+			calls++
+			return &EventResult{Events: []EventInput{{EventID: "evt_" + strconv.Itoa(calls)}}}, nil
+		},
+	})
+
+	a := poll(t, srv, map[string]any{"name": "push.only"})
+	assert.Empty(t, a.Events, "a subscription starts from now")
+	require.NotNil(t, a.Cursor)
+	b := poll(t, srv, map[string]any{"name": "push.only"})
+	assert.Empty(t, b.Events)
+
+	a = poll(t, srv, map[string]any{"name": "push.only", "cursor": *a.Cursor})
+	b = poll(t, srv, map[string]any{"name": "push.only", "cursor": *b.Cursor})
+	ids := func(result mcp.PollEventsResult) []string {
+		var out []string
+		for _, event := range result.Events {
+			out = append(out, event.EventID)
+		}
+		return out
+	}
+	assert.Equal(t, []string{"evt_2", "evt_3"}, ids(a))
+	assert.Equal(t, []string{"evt_3", "evt_4"}, ids(b), "clients sharing a subscription each get every event")
+	assert.False(t, b.Truncated)
+
+	stale := poll(t, srv, map[string]any{"name": "push.only", "cursor": "0000000000000000-1"})
+	assert.True(t, stale.Truncated, "a cursor of another process or lease is a gap")
+	assert.Empty(t, stale.Events)
+}
+
+func TestEvents_PrincipalsGetAShareOfTheSubscriptions(t *testing.T) {
+	srv := NewMCPServer("events", "1.0.0", WithEvents(EventsOptions{
+		MaxPollSubscriptions: 8,
+		GetPrincipal:         func(ctx context.Context) (string, bool) { return callerFrom(ctx), callerFrom(ctx) != "" },
+	}))
+	srv.AddEvent(ServerEvent{Event: mcp.EventDescriptor{Name: "tick", Description: "Tick"}})
+	for _, n := range []int{1, 2} {
+		_, rpcErr := pollAs(t, srv, "alice", map[string]any{"name": "tick", "arguments": map[string]any{"n": n}})
+		require.Nil(t, rpcErr)
+	}
+
+	_, rpcErr := pollAs(t, srv, "alice", map[string]any{"name": "tick", "arguments": map[string]any{"n": 3}})
+	require.NotNil(t, rpcErr)
+	assert.Equal(t, mcp.RESOURCE_EXHAUSTED, rpcErr.Code)
+	assert.Equal(t, map[string]any{"limit": "principalSubscriptions", "max": float64(2)}, rpcErr.Data)
+
+	_, rpcErr = pollAs(t, srv, "bob", map[string]any{"name": "tick", "arguments": map[string]any{"n": 3}})
+	assert.Nil(t, rpcErr, "another principal has its own share")
+	for _, n := range []int{1, 2} {
+		_, rpcErr = pollAs(t, srv, "", map[string]any{"name": "tick", "arguments": map[string]any{"n": n}})
+		require.Nil(t, rpcErr)
+	}
+	_, rpcErr = pollAs(t, srv, "", map[string]any{"name": "tick", "arguments": map[string]any{"n": 3}})
+	require.NotNil(t, rpcErr, "callers without a principal share one allowance")
+	assert.Equal(t, mcp.RESOURCE_EXHAUSTED, rpcErr.Code)
 }
 
 func TestEvents_ConcurrentFirstPollsSubscribeOnce(t *testing.T) {
@@ -820,4 +903,81 @@ func TestEvents_BufferPollStopsAtTheHeadItStartedAt(t *testing.T) {
 	second := poll(t, srv, map[string]any{"name": "tick", "cursor": *first.Cursor, "maxEvents": maxPollMaxEvents})
 	require.Len(t, second.Events, 1)
 	assert.Equal(t, "e1", second.Events[0].EventID)
+}
+
+func TestEvents_LeaseTTLStartsAfterOnSubscribe(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var mu sync.Mutex
+		var unsubscribed bool
+		srv := NewMCPServer("events", "1.0.0", WithEvents(EventsOptions{PollSubscriptionTTL: time.Minute}))
+		srv.AddEvent(ServerEvent{
+			Event: mcp.EventDescriptor{Name: "tick", Description: "Tick"},
+			OnSubscribe: func(context.Context, EventContext, map[string]any) error {
+				time.Sleep(50 * time.Second)
+				return nil
+			},
+			OnUnsubscribe: func(context.Context, EventContext, map[string]any) {
+				mu.Lock()
+				defer mu.Unlock()
+				unsubscribed = true
+			},
+		})
+		poll(t, srv, map[string]any{"name": "tick"})
+		time.Sleep(30 * time.Second)
+		synctest.Wait()
+		mu.Lock()
+		assert.False(t, unsubscribed, "the lease lasts a full TTL after OnSubscribe returns")
+		mu.Unlock()
+
+		time.Sleep(31 * time.Second)
+		synctest.Wait()
+		mu.Lock()
+		defer mu.Unlock()
+		assert.True(t, unsubscribed)
+	})
+}
+
+func TestEvents_NewLeaseSubscribesAfterTheOldOneUnsubscribed(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var mu sync.Mutex
+		var hooks []string
+		release := make(chan struct{})
+		srv := NewMCPServer("events", "1.0.0", WithEvents(EventsOptions{PollSubscriptionTTL: time.Minute}))
+		srv.AddEvent(ServerEvent{
+			Event: mcp.EventDescriptor{Name: "tick", Description: "Tick"},
+			OnSubscribe: func(_ context.Context, ec EventContext, _ map[string]any) error {
+				mu.Lock()
+				defer mu.Unlock()
+				hooks = append(hooks, "subscribe "+ec.SubscriptionID)
+				return nil
+			},
+			OnUnsubscribe: func(_ context.Context, ec EventContext, _ map[string]any) {
+				<-release
+				mu.Lock()
+				defer mu.Unlock()
+				hooks = append(hooks, "unsubscribe "+ec.SubscriptionID)
+			},
+		})
+		poll(t, srv, map[string]any{"name": "tick"})
+		time.Sleep(61 * time.Second)
+		synctest.Wait()
+
+		polled := make(chan struct{})
+		go func() {
+			defer close(polled)
+			poll(t, srv, map[string]any{"name": "tick"})
+		}()
+		synctest.Wait()
+		mu.Lock()
+		assert.Len(t, hooks, 1, "the new lease waits for the old OnUnsubscribe")
+		mu.Unlock()
+
+		close(release)
+		<-polled
+		mu.Lock()
+		defer mu.Unlock()
+		require.Len(t, hooks, 3)
+		id := hooks[0][len("subscribe "):]
+		assert.Equal(t, []string{"subscribe " + id, "unsubscribe " + id, "subscribe " + id}, hooks)
+	})
 }

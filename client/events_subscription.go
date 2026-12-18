@@ -207,12 +207,13 @@ func (c *Client) runPollSubscription(ctx context.Context, sub *EventSubscription
 			if mcp.IsHeaderMismatch(err) && !relisted {
 				// The event type's x-mcp-header annotations changed: list
 				// again and retry with the headers its current schema needs.
-				relisted = true
-				if _, listErr := c.ListEvents(ctx, mcp.ListEventsRequest{}); listErr != nil {
-					err = listErr
-				} else {
+				// A failed listing is retried like a failed poll.
+				_, listErr := c.ListEvents(ctx, mcp.ListEventsRequest{})
+				if listErr == nil {
+					relisted = true
 					continue
 				}
+				err = listErr
 			}
 			if terminalPollError(err) {
 				sub.finish(err)

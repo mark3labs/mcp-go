@@ -61,7 +61,10 @@ type Client struct {
 	// knownEvents caches event type descriptors so that events/poll requests
 	// can mirror x-mcp-header annotated arguments into HTTP headers.
 	knownEvents map[string]mcp.EventDescriptor
-	eventsMu    sync.RWMutex
+	// eventsGen advances when knownEvents is invalidated, so a listing that
+	// started before does not write stale descriptors back.
+	eventsGen uint64
+	eventsMu  sync.RWMutex
 
 	// maxInputRoundTrips bounds the multi round-trip retry loop.
 	maxInputRoundTrips int
