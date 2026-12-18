@@ -1141,7 +1141,7 @@ When returning completion results:
 
 mcp-go supports the [Events extension](https://github.com/modelcontextprotocol/ext-events/blob/main/specification/beta/events/events.mdx) (SEP-3415, `io.modelcontextprotocol/events`) for clients and servers speaking protocol version 2026-07-28. A server lists event types with `events/list`, and a client reads their occurrences with `events/poll`. Push and webhook delivery are not implemented yet.
 
-An event type either reads its events from the upstream since a cursor (`Check`), or is emit-only and fed with `EmitEvent`, in which case poll clients read a bounded in-memory buffer:
+An event type either reads its events from the upstream since a cursor (`Check`), or is emit-only and fed with `EmitEvent`, in which case poll clients read a bounded in-memory buffer. A `Check` must always return a cursor; an upstream without replay is served as an emit-only type:
 
 ```go
 s := server.NewMCPServer("inbox", "1.0.0", server.WithEvents(server.EventsOptions{ListChanged: true}))
@@ -1161,6 +1161,8 @@ s.AddEvent(server.ServerEvent{
 s.AddEvent(server.ServerEvent{Event: mcp.EventDescriptor{Name: "incident.created", Description: "A new incident"}})
 _ = s.EmitEvent(ctx, "incident.created", server.EventInput{Data: map[string]any{"id": "INC-1"}})
 ```
+
+Every poll runs the event type's `Authorize` hook before it starts or renews the subscription, so a caller never reads through a subscription another principal started. `OnSubscribe` runs only for the first poll and is not an authorization check. Without `EventsOptions.GetPrincipal` all callers share one subscription per event name and arguments. `EventsOptions.MaxPollSubscriptions` caps live poll subscriptions (default 10000), and a poll beyond it gets `RESOURCE_EXHAUSTED`.
 
 On the client, `SubscribeToEvent` picks the delivery mode, runs the poll loop at the interval the server suggests, tracks the cursor and drops duplicates:
 
@@ -1184,4 +1186,4 @@ if err := sub.Err(); err != nil {
 }
 ```
 
-`ListEvents` and `PollEvents` give access to the requests themselves.
+`SubscribeToEvent` retries `RESOURCE_EXHAUSTED` with backoff, and on a header mismatch lists the event types again and retries once with the headers the current schema needs. `ListEvents` and `PollEvents` give access to the requests themselves.

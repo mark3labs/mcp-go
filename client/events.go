@@ -60,11 +60,14 @@ func (c *Client) ListEventsByPage(
 }
 
 // ListEvents lists every event type by following paginated events/list
-// responses. A repeated cursor returns [ErrRepeatedListCursor].
+// responses. A repeated cursor returns [ErrRepeatedListCursor]. Listing from
+// the first page replaces the event types the client remembers, so a type
+// the server removed no longer lends its headers to events/poll.
 func (c *Client) ListEvents(
 	ctx context.Context,
 	request mcp.ListEventsRequest,
 ) (*mcp.ListEventsResult, error) {
+	fromStart := request.Params.Cursor == ""
 	seen := map[mcp.Cursor]struct{}{request.Params.Cursor: {}}
 	result, err := c.ListEventsByPage(ctx, request)
 	if err != nil {
@@ -84,6 +87,9 @@ func (c *Client) ListEvents(
 		}
 		result.Events = append(result.Events, page.Events...)
 		result.NextCursor = page.NextCursor
+	}
+	if fromStart {
+		c.replaceEvents(result.Events)
 	}
 	return result, nil
 }
@@ -150,6 +156,24 @@ func (c *Client) rememberEvents(events []mcp.EventDescriptor) {
 	for _, event := range events {
 		c.knownEvents[event.Name] = event
 	}
+}
+
+func (c *Client) replaceEvents(events []mcp.EventDescriptor) {
+	known := make(map[string]mcp.EventDescriptor, len(events))
+	for _, event := range events {
+		known[event.Name] = event
+	}
+	c.eventsMu.Lock()
+	defer c.eventsMu.Unlock()
+	c.knownEvents = known
+}
+
+// forgetEvents drops every remembered event type, so the next events/poll
+// that needs headers lists them again.
+func (c *Client) forgetEvents() {
+	c.eventsMu.Lock()
+	defer c.eventsMu.Unlock()
+	c.knownEvents = nil
 }
 
 func (c *Client) forgetEvent(name string) {

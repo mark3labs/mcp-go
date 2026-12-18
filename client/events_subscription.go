@@ -190,6 +190,7 @@ func (c *Client) runPollSubscription(ctx context.Context, sub *EventSubscription
 		maxAge = &ms
 	}
 	retryDelay := floor
+	relisted := false
 
 	for {
 		result, err := c.PollEvents(ctx, mcp.PollEventsRequest{Params: mcp.PollEventsParams{
@@ -203,6 +204,16 @@ func (c *Client) runPollSubscription(ctx context.Context, sub *EventSubscription
 				sub.finish(nil)
 				return
 			}
+			if mcp.IsHeaderMismatch(err) && !relisted {
+				// The event type's x-mcp-header annotations changed: list
+				// again and retry with the headers its current schema needs.
+				relisted = true
+				if _, listErr := c.ListEvents(ctx, mcp.ListEventsRequest{}); listErr != nil {
+					err = listErr
+				} else {
+					continue
+				}
+			}
 			if terminalPollError(err) {
 				sub.finish(err)
 				return
@@ -215,6 +226,7 @@ func (c *Client) runPollSubscription(ctx context.Context, sub *EventSubscription
 			continue
 		}
 		retryDelay = floor
+		relisted = false
 		maxAge = nil
 
 		if result.Truncated && options.OnGap != nil {
@@ -250,11 +262,15 @@ func (c *Client) runPollSubscription(ctx context.Context, sub *EventSubscription
 }
 
 // terminalPollError reports whether a poll error ends the subscription
-// rather than being retried.
+// rather than being retried. RESOURCE_EXHAUSTED is a server limit that may
+// clear, so it is retried with backoff. A header mismatch is terminal once
+// listing the event types again did not resolve it.
 func terminalPollError(err error) bool {
 	var eventsErr *mcp.EventsError
-	return errors.As(err, &eventsErr) ||
-		mcp.IsHeaderMismatch(err) ||
+	if errors.As(err, &eventsErr) {
+		return eventsErr.Code != mcp.RESOURCE_EXHAUSTED
+	}
+	return mcp.IsHeaderMismatch(err) ||
 		errors.Is(err, mcp.ErrInvalidParams) ||
 		errors.Is(err, mcp.ErrMethodNotFound) ||
 		errors.Is(err, transport.ErrTransportClosed) ||

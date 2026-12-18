@@ -250,6 +250,9 @@ func (c *Client) Start(ctx context.Context) error {
 	}
 
 	c.transport.SetNotificationHandler(func(notification mcp.JSONRPCNotification) {
+		if notification.Method == mcp.MethodNotificationEventsListChanged {
+			c.forgetEvents()
+		}
 		c.notifyMu.RLock()
 		handlers := slices.Clone(c.notifications)
 		c.notifyMu.RUnlock()

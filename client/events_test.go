@@ -19,9 +19,9 @@ import (
 
 // newEventsClient connects a client over Streamable HTTP to srv with
 // protocol version 2026-07-28.
-func newEventsClient(t *testing.T, srv *server.MCPServer) *Client {
+func newEventsClient(t *testing.T, srv *server.MCPServer, opts ...server.StreamableHTTPOption) *Client {
 	t.Helper()
-	httpServer := httptest.NewServer(server.NewStreamableHTTPServer(srv))
+	httpServer := httptest.NewServer(server.NewStreamableHTTPServer(srv, opts...))
 	t.Cleanup(httpServer.Close)
 	tr, err := transport.NewStreamableHTTP(httpServer.URL)
 	require.NoError(t, err)
@@ -229,16 +229,19 @@ func TestClient_SubscribeToEventStopsOnPermanentPollErrors(t *testing.T) {
 		assertError func(t *testing.T, err error)
 	}{
 		{
-			name: "header mismatch",
+			name: "forbidden",
 			stop: func(_ *testing.T, srv *server.MCPServer, _ *Client) {
-				descriptor := regionEvent()
-				descriptor.InputSchema = json.RawMessage(`{"type":"object","properties":{"region":{"type":"string","x-mcp-header":"Zone"}}}`)
-				srv.AddEvent(server.ServerEvent{Event: descriptor})
+				srv.AddEvent(server.ServerEvent{
+					Event: regionEvent(),
+					Authorize: func(context.Context, server.EventContext, map[string]any) error {
+						return server.NewHandlerError(mcp.NewEventsError(mcp.FORBIDDEN, "Forbidden", nil))
+					},
+				})
 			},
 			assertError: func(t *testing.T, err error) {
-				var mismatch mcp.HeaderMismatchError
-				require.ErrorAs(t, err, &mismatch)
-				assert.Contains(t, mismatch.Reason, "Mcp-Param-Zone")
+				var eventsErr *mcp.EventsError
+				require.ErrorAs(t, err, &eventsErr)
+				assert.Equal(t, mcp.FORBIDDEN, eventsErr.Code)
 			},
 		},
 		{
@@ -310,7 +313,115 @@ func TestEventDedupeForgetsTheOldestIDs(t *testing.T) {
 func TestTerminalPollError(t *testing.T) {
 	assert.True(t, terminalPollError(mcp.NewEventsError(mcp.FORBIDDEN, "Forbidden", nil)))
 	assert.True(t, terminalPollError(mcp.ErrInvalidParams))
+	assert.True(t, terminalPollError(mcp.HeaderMismatchError{Header: "Mcp-Param-Zone"}))
+	assert.False(t, terminalPollError(mcp.NewEventsError(mcp.RESOURCE_EXHAUSTED, "too many subscriptions", nil)))
 	assert.False(t, terminalPollError(errors.New("connection reset")))
+}
+
+func TestClient_SubscribeToEventRecoversFromAHeaderMismatch(t *testing.T) {
+	srv := server.NewMCPServer("events", "1.0.0", server.WithEvents(server.EventsOptions{DefaultNextPoll: 10 * time.Millisecond}))
+	srv.AddEvent(server.ServerEvent{Event: regionEvent()})
+	c := newEventsClient(t, srv)
+	sub, err := c.SubscribeToEvent(t.Context(), EventSubscriptionOptions{
+		Name: "incident.created", Arguments: map[string]any{"region": "eu"}, PollFloor: 10 * time.Millisecond,
+	})
+	require.NoError(t, err)
+	defer sub.Close()
+	require.Eventually(t, func() bool { return sub.Cursor() != nil }, 2*time.Second, 5*time.Millisecond)
+
+	descriptor := regionEvent()
+	descriptor.InputSchema = json.RawMessage(`{"type":"object","properties":{"region":{"type":"string","x-mcp-header":"Zone"}}}`)
+	srv.AddEvent(server.ServerEvent{Event: descriptor})
+	require.NoError(t, srv.EmitEvent(t.Context(), "incident.created", server.EventInput{EventID: "after"}))
+
+	select {
+	case event, open := <-sub.Events():
+		require.True(t, open, "the subscription ended: %v", sub.Err())
+		assert.Equal(t, "after", event.EventID)
+	case <-time.After(2 * time.Second):
+		t.Fatal("no event after the header change")
+	}
+}
+
+func TestClient_SubscribeToEventRetriesResourceExhausted(t *testing.T) {
+	var mu sync.Mutex
+	exhausted := 2
+	srv := server.NewMCPServer("events", "1.0.0", server.WithEvents(server.EventsOptions{DefaultNextPoll: 10 * time.Millisecond}))
+	srv.AddEvent(server.ServerEvent{
+		Event: mcp.EventDescriptor{Name: "tick", Description: "Tick"},
+		Check: func(context.Context, server.EventCheckRequest) (*server.EventResult, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			if exhausted > 0 {
+				exhausted--
+				return nil, server.NewHandlerError(mcp.NewEventsError(mcp.RESOURCE_EXHAUSTED, "quota", map[string]any{"limit": "quota"}))
+			}
+			return &server.EventResult{Cursor: new(string)}, nil
+		},
+	})
+	c := newEventsClient(t, srv)
+
+	sub, err := c.SubscribeToEvent(t.Context(), EventSubscriptionOptions{Name: "tick", PollFloor: 10 * time.Millisecond})
+	require.NoError(t, err)
+	defer sub.Close()
+	require.Eventually(t, func() bool { return sub.Cursor() != nil }, 2*time.Second, 5*time.Millisecond)
+	assert.NoError(t, sub.Err())
+}
+
+func TestClient_EventListChangesResetTheHeaderCache(t *testing.T) {
+	srv := server.NewMCPServer("events", "1.0.0", server.WithEvents(server.EventsOptions{ListChanged: true}))
+	srv.AddEvents(server.ServerEvent{Event: regionEvent()}, server.ServerEvent{Event: mcp.EventDescriptor{Name: "tick"}})
+	c := newEventsClient(t, srv)
+	known := func() []string {
+		c.eventsMu.RLock()
+		defer c.eventsMu.RUnlock()
+		names := make([]string, 0, len(c.knownEvents))
+		for name := range c.knownEvents {
+			names = append(names, name)
+		}
+		return names
+	}
+
+	_, err := c.ListEvents(t.Context(), mcp.ListEventsRequest{})
+	require.NoError(t, err)
+	assert.Len(t, known(), 2)
+
+	srv.DeleteEvents("tick")
+	_, err = c.ListEvents(t.Context(), mcp.ListEventsRequest{})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"incident.created"}, known(), "a full listing forgets removed types")
+
+	stop, err := c.ListenAsync(t.Context(), mcp.SubscriptionFilter{EventsListChanged: true}, nil)
+	require.NoError(t, err)
+	defer stop()
+	require.Eventually(t, func() bool {
+		srv.AddEvent(server.ServerEvent{Event: mcp.EventDescriptor{Name: "tick"}})
+		return len(known()) == 0
+	}, 2*time.Second, 20*time.Millisecond, "list_changed forgets every type")
+}
+
+func TestClient_StatelessHTTPClientsSharingALeaseEachGetEvents(t *testing.T) {
+	srv := server.NewMCPServer("events", "1.0.0", server.WithEvents(server.EventsOptions{DefaultNextPoll: 10 * time.Millisecond}))
+	srv.AddEvent(server.ServerEvent{Event: mcp.EventDescriptor{Name: "tick"}})
+	var subs []*EventSubscription
+	for range 2 {
+		c := newEventsClient(t, srv, server.WithStateLess(true))
+		sub, err := c.SubscribeToEvent(t.Context(), EventSubscriptionOptions{Name: "tick", PollFloor: 10 * time.Millisecond})
+		require.NoError(t, err)
+		defer sub.Close()
+		require.Eventually(t, func() bool { return sub.Cursor() != nil }, 2*time.Second, 5*time.Millisecond)
+		subs = append(subs, sub)
+	}
+
+	require.NoError(t, srv.EmitEvent(t.Context(), "tick", server.EventInput{EventID: "shared"}))
+	for i, sub := range subs {
+		select {
+		case event := <-sub.Events():
+			assert.Equal(t, "shared", event.EventID, "client %d", i)
+		case <-time.After(2 * time.Second):
+			t.Fatalf("client %d did not get the event", i)
+		}
+	}
 }
 
 // httpPageTransport is a scriptedPageTransport that reports itself as an

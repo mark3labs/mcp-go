@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -28,6 +29,7 @@ const (
 	defaultPollSubscriptionTTL = 5 * time.Minute
 	defaultNextPoll            = 30 * time.Second
 	defaultPollMaxEvents       = 100
+	defaultMaxPollSubs         = 10_000
 	maxPollMaxEvents           = 1000
 	// emitPollWindow bounds the buffered entries a poll copies at a time.
 	emitPollWindow = 128
@@ -51,8 +53,14 @@ type EventsOptions struct {
 	// GetPrincipal returns the authenticated subject of a request, such as an
 	// OAuth sub. Poll subscriptions are leased per principal, event name and
 	// arguments; without a principal every caller shares one lease per event
-	// name and arguments.
+	// name and arguments. Authorization is [ServerEvent.Authorize]'s job: a
+	// shared lease does not carry one caller's permission to another.
 	GetPrincipal func(ctx context.Context) (string, bool)
+
+	// MaxPollSubscriptions caps the poll subscriptions the server holds at
+	// once. A poll that would start one more is answered with
+	// RESOURCE_EXHAUSTED before OnSubscribe runs. It defaults to 10000.
+	MaxPollSubscriptions int
 
 	// EmitBufferMaxAge is how long an emit-only event type keeps an emitted
 	// event for poll clients. It defaults to 10 minutes.
@@ -85,6 +93,9 @@ func (o EventsOptions) withDefaults() EventsOptions {
 	if o.DefaultNextPoll <= 0 {
 		o.DefaultNextPoll = defaultNextPoll
 	}
+	if o.MaxPollSubscriptions <= 0 {
+		o.MaxPollSubscriptions = defaultMaxPollSubs
+	}
 	return o
 }
 
@@ -110,8 +121,9 @@ type eventsCapabilities struct {
 type EventContext struct {
 	// Name is the event type name.
 	Name string
-	// SubscriptionID is an opaque identifier the server assigns to the
-	// subscription.
+	// SubscriptionID is an opaque identifier the server derives from the
+	// principal, event name and arguments, so it is stable across polls,
+	// restarts and replicas.
 	SubscriptionID string
 	// Principal is the subscriber from [EventsOptions.GetPrincipal], or
 	// empty without one.
@@ -127,7 +139,7 @@ type EventCheckRequest struct {
 	// type's input schema.
 	Arguments map[string]any
 	// Cursor is where to read from. Nil means now: return the current
-	// position, as any events returned with it are dropped.
+	// position; any events returned with it are dropped.
 	Cursor *string
 	// MaxEvents is the most events to return. Set HasMore on the result
 	// when more are waiting.
@@ -156,9 +168,9 @@ type EventInput struct {
 type EventResult struct {
 	// Events are the events since the request's cursor.
 	Events []EventInput
-	// Cursor is where the next check resumes. Nil means the upstream cannot
-	// resume: the event type has no replay, and every check gets a nil
-	// cursor and returns what happened since the previous check.
+	// Cursor is where the next check resumes. It is required: an upstream
+	// that cannot resume from a position is served as an emit-only event
+	// type, whose buffer gives every client its own cursor.
 	Cursor *string
 	// NextPoll is how long a poll client should wait before polling again,
 	// or zero for [EventsOptions.DefaultNextPoll].
@@ -185,6 +197,13 @@ type EventMatchFunc func(ec EventContext, event EventInput, arguments map[string
 // Data and Meta fields. To change nested values, copy them before editing.
 // Arguments are read-only.
 type EventTransformFunc func(ec EventContext, event EventInput, arguments map[string]any) EventInput
+
+// EventAuthorizeFunc reports whether the caller of a request may read a
+// subscription. It runs on every poll, before the subscription starts or is
+// renewed, and may run concurrently. Return an error from
+// server.NewHandlerError(mcp.NewEventsError(mcp.FORBIDDEN, ...)) to refuse.
+// Arguments are read-only.
+type EventAuthorizeFunc func(ctx context.Context, ec EventContext, arguments map[string]any) error
 
 // EventSubscribeFunc runs when a subscription starts. Returning an error
 // refuses the subscription.
@@ -213,8 +232,13 @@ type ServerEvent struct {
 	// Transform shapes an emitted event per subscription. Nil sends events
 	// as emitted. Emit-only types only.
 	Transform EventTransformFunc
-	// OnSubscribe runs when a subscription starts. It should be idempotent:
-	// it runs again for a subscription that outlived a restart.
+	// Authorize checks the caller's permission for the event type and
+	// arguments on every poll. Nil lets every caller read every
+	// subscription; set it on a server whose event types are not public.
+	Authorize EventAuthorizeFunc
+	// OnSubscribe runs when a subscription starts, for the first caller
+	// only: it is not an authorization check. It should be idempotent: it
+	// runs again for a subscription that outlived a restart.
 	OnSubscribe EventSubscribeFunc
 	// OnUnsubscribe runs when a subscription ends.
 	OnUnsubscribe EventUnsubscribeFunc
@@ -517,14 +541,24 @@ func (s *MCPServer) handlePollEvents(
 		principal, hasPrincipal = options.GetPrincipal(ctx)
 	}
 
-	lease, isNew, err := s.acquireEventLease(ctx, entry, principal, hasPrincipal, arguments, options.PollSubscriptionTTL)
+	key, err := newEventLeaseKey(principal, hasPrincipal, params.Name, arguments)
+	if err != nil {
+		return nil, eventsRequestError(id, mcp.INVALID_PARAMS, err.Error(), nil)
+	}
+	if entry.event.Authorize != nil {
+		if err := entry.event.Authorize(ctx, key.eventContext(), arguments); err != nil {
+			return nil, handlerError(ctx, id, err)
+		}
+	}
+
+	lease, err := s.acquireEventLease(ctx, entry, key, arguments, options)
 	if err != nil {
 		return nil, handlerError(ctx, id, err)
 	}
 
 	var result *mcp.PollEventsResult
 	if entry.event.Check != nil {
-		result, err = pollCheck(ctx, entry, lease, params.Cursor, isNew, maxEvents, maxAge, options)
+		result, err = pollCheck(ctx, entry, lease, params.Cursor, maxEvents, maxAge, options)
 		if err != nil {
 			return nil, handlerError(ctx, id, err)
 		}
@@ -566,7 +600,6 @@ func pollCheck(
 	entry *eventEntry,
 	lease *eventLease,
 	cursor *string,
-	isNew bool,
 	maxEvents int,
 	maxAge time.Duration,
 	options EventsOptions,
@@ -581,8 +614,8 @@ func pollCheck(
 	if err != nil {
 		return nil, err
 	}
-	if checked == nil {
-		checked = &EventResult{}
+	if checked == nil || checked.Cursor == nil {
+		return nil, fmt.Errorf("event type %q: check returned no cursor", entry.event.Event.Name)
 	}
 
 	result := &mcp.PollEventsResult{
@@ -591,17 +624,12 @@ func pollCheck(
 		HasMore:    checked.HasMore,
 		NextPollMs: durationMillis(nextPollInterval(checked.NextPoll, options)),
 	}
-	if cursor != nil && checked.Cursor != nil {
-		result.Truncated = checked.Truncated
-	}
-
 	// A nil cursor starts from now, so the events read with it are dropped.
-	// An event type without replay always polls with a nil cursor: after the
-	// lease's first poll, its events are the ones since the previous poll.
-	if cursor == nil && (isNew || checked.Cursor != nil) {
+	if cursor == nil {
 		result.HasMore = false
 		return result, nil
 	}
+	result.Truncated = checked.Truncated
 
 	now := time.Now()
 	for _, input := range checked.Events {
@@ -678,6 +706,32 @@ type eventLeaseKey struct {
 	arguments    string
 }
 
+func newEventLeaseKey(principal string, hasPrincipal bool, name string, arguments map[string]any) (eventLeaseKey, error) {
+	canonical, err := json.Marshal(arguments)
+	if err != nil {
+		return eventLeaseKey{}, fmt.Errorf("invalid arguments: %w", err)
+	}
+	return eventLeaseKey{
+		principal:    principal,
+		hasPrincipal: hasPrincipal,
+		name:         name,
+		arguments:    string(canonical),
+	}, nil
+}
+
+// eventContext returns the context of the key's subscription, whose ID is a
+// digest of the key.
+func (k eventLeaseKey) eventContext() EventContext {
+	encoded, _ := json.Marshal([]any{k.hasPrincipal, k.principal, k.name, json.RawMessage(k.arguments)})
+	digest := sha256.Sum256(encoded)
+	return EventContext{
+		Name:           k.name,
+		SubscriptionID: "sub_" + hex.EncodeToString(digest[:8]),
+		Principal:      k.principal,
+		Mode:           mcp.DeliveryModePoll,
+	}
+}
+
 // eventLease is a poll subscription, renewed by every poll and ended when
 // none comes within the subscription TTL.
 type eventLease struct {
@@ -694,63 +748,56 @@ type eventLease struct {
 
 // acquireEventLease returns the poll lease for a subscription and renews it.
 // The first poll of a subscription runs OnSubscribe, which concurrent polls
-// of the same subscription wait for. When it fails, no lease is kept.
+// of the same subscription wait for. When it fails, no lease is kept. A new
+// subscription beyond [EventsOptions.MaxPollSubscriptions] is refused with
+// RESOURCE_EXHAUSTED.
 func (s *MCPServer) acquireEventLease(
 	ctx context.Context,
 	entry *eventEntry,
-	principal string,
-	hasPrincipal bool,
+	key eventLeaseKey,
 	arguments map[string]any,
-	ttl time.Duration,
-) (*eventLease, bool, error) {
-	canonical, err := json.Marshal(arguments)
-	if err != nil {
-		return nil, false, err
-	}
-	key := eventLeaseKey{
-		principal:    principal,
-		hasPrincipal: hasPrincipal,
-		name:         entry.event.Event.Name,
-		arguments:    string(canonical),
-	}
-
+	options EventsOptions,
+) (*eventLease, error) {
 	s.events.mu.Lock()
 	if s.events.entries[key.name] != entry {
 		s.events.mu.Unlock()
-		return nil, false, eventNotFound(key.name)
+		return nil, eventNotFound(key.name)
 	}
 	if s.events.leases == nil {
 		s.events.leases = make(map[eventLeaseKey]*eventLease)
 	}
 	if lease, ok := s.events.leases[key]; ok {
-		lease.expiresAt = time.Now().Add(ttl)
+		lease.expiresAt = time.Now().Add(options.PollSubscriptionTTL)
 		s.events.mu.Unlock()
 		select {
 		case <-lease.ready:
 		case <-ctx.Done():
-			return nil, false, ctx.Err()
+			return nil, ctx.Err()
 		}
 		if lease.err != nil {
-			return nil, false, lease.err
+			return nil, lease.err
 		}
-		return lease, false, nil
+		return lease, nil
+	}
+	if len(s.events.leases) >= options.MaxPollSubscriptions {
+		s.events.mu.Unlock()
+		return nil, NewHandlerError(mcp.NewEventsError(mcp.RESOURCE_EXHAUSTED, "too many subscriptions", map[string]any{
+			"limit": "subscriptions",
+			"max":   options.MaxPollSubscriptions,
+		}))
 	}
 	lease := &eventLease{
-		key: key,
-		ec: EventContext{
-			Name:           key.name,
-			SubscriptionID: "sub_" + randomHex(8),
-			Principal:      principal,
-			Mode:           mcp.DeliveryModePoll,
-		},
+		key:           key,
+		ec:            key.eventContext(),
 		arguments:     arguments,
 		ready:         make(chan struct{}),
-		expiresAt:     time.Now().Add(ttl),
+		expiresAt:     time.Now().Add(options.PollSubscriptionTTL),
 		onUnsubscribe: entry.event.OnUnsubscribe,
 	}
 	s.events.leases[key] = lease
 	s.events.mu.Unlock()
 
+	var err error
 	if entry.event.OnSubscribe != nil {
 		err = entry.event.OnSubscribe(ctx, lease.ec, arguments)
 	}
@@ -771,9 +818,9 @@ func (s *MCPServer) acquireEventLease(
 		lease.end()
 	}
 	if lease.err != nil {
-		return nil, false, lease.err
+		return nil, lease.err
 	}
-	return lease, true, nil
+	return lease, nil
 }
 
 // expireEventLease ends a lease whose TTL passed without a poll, or re-arms
@@ -865,6 +912,9 @@ func (b *emitBuffer) position(cursor string) (uint64, bool) {
 	return position, true
 }
 
+// poll reads the events after cursor, up to the head the buffer had when the
+// poll started: events emitted meanwhile wait for the next poll, so a poll
+// scans at most the buffer's capacity.
 func (b *emitBuffer) poll(
 	now time.Time,
 	event ServerEvent,
@@ -874,7 +924,7 @@ func (b *emitBuffer) poll(
 	maxAge time.Duration,
 ) *mcp.PollEventsResult {
 	result := &mcp.PollEventsResult{Events: []mcp.EventOccurrence{}}
-	last, ok := b.start(cursor)
+	last, stop, ok := b.start(cursor)
 	result.Truncated = !ok
 	if cursor == nil || !ok {
 		result.Cursor = b.cursor(last)
@@ -882,11 +932,11 @@ func (b *emitBuffer) poll(
 	}
 
 scan:
-	for {
-		entries, head, gap, more := b.window(now, last, emitPollWindow)
+	for last < stop {
+		entries, gap, more := b.window(now, last, stop, emitPollWindow)
 		result.Truncated = result.Truncated || gap
 		if len(entries) == 0 {
-			last = head
+			last = stop
 			break
 		}
 		for _, buffered := range entries {
@@ -915,6 +965,7 @@ scan:
 			result.Events = append(result.Events, occurrenceFromInput(event.Event.Name, input, buffered.at))
 		}
 		if !more {
+			last = stop
 			break
 		}
 		if len(result.Events) == maxEvents {
@@ -926,34 +977,36 @@ scan:
 	return result
 }
 
-// start reads the position a poll resumes from. A nil cursor starts at the
-// head. It reports false for a cursor this buffer cannot resume, which then
-// starts at the head.
-func (b *emitBuffer) start(cursor *string) (uint64, bool) {
+// start reads the position a poll resumes from and the head it stops at. A
+// nil cursor starts at the head. It reports false for a cursor this buffer
+// cannot resume, which then starts at the head.
+func (b *emitBuffer) start(cursor *string) (uint64, uint64, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if cursor == nil {
-		return b.head, true
+		return b.head, b.head, true
 	}
 	position, ok := b.position(*cursor)
 	if !ok {
-		return b.head, false
+		return b.head, b.head, false
 	}
-	return position, true
+	return position, b.head, true
 }
 
-// window copies at most limit entries after seq, so callers run Match and
-// Transform without holding b.mu. It returns the head, whether entries after
-// seq were dropped, and whether entries remain past the window.
-func (b *emitBuffer) window(now time.Time, after uint64, limit int) ([]bufferedEvent, uint64, bool, bool) {
+// window copies at most limit entries in (after, upTo], so callers run Match
+// and Transform without holding b.mu. It returns whether entries after
+// after were dropped, and whether entries up to upTo remain past the window.
+func (b *emitBuffer) window(now time.Time, after, upTo uint64, limit int) ([]bufferedEvent, bool, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.prune(now)
 
 	if len(b.entries) == 0 {
-		return nil, b.head, after < b.head, false
+		return nil, after < b.head, false
 	}
+	gap := after < b.entries[0].seq-1
 	first := sort.Search(len(b.entries), func(i int) bool { return b.entries[i].seq > after })
-	end := min(first+limit, len(b.entries))
-	return slices.Clone(b.entries[first:end]), b.head, after < b.entries[0].seq-1, end < len(b.entries)
+	last := sort.Search(len(b.entries), func(i int) bool { return b.entries[i].seq > upTo })
+	end := min(first+limit, last)
+	return slices.Clone(b.entries[first:end]), gap, end < last
 }
