@@ -61,3 +61,26 @@ func TestIconJSONMarshaling(t *testing.T) {
 		})
 	}
 }
+
+func TestResourceLinkIconsRoundTrip(t *testing.T) {
+	raw := json.RawMessage(`{"type":"resource_link","uri":"file:///report","name":"report","icons":[
+		{"src":"https://example.com/report.svg","mimeType":"image/svg+xml","sizes":["any"],"theme":"dark"},
+		{"src":"https://example.com/report.png"}
+	]}`)
+
+	link, err := UnmarshalContent(raw)
+	require.NoError(t, err)
+	encoded, err := json.Marshal(link)
+	require.NoError(t, err)
+	assert.JSONEq(t, string(raw), string(encoded))
+
+	var fields map[string]any
+	require.NoError(t, json.Unmarshal(raw, &fields))
+	parsed, err := ParseContent(fields)
+	require.NoError(t, err)
+	assert.Equal(t, link, parsed)
+
+	fields["icons"] = "unexpected"
+	_, err = ParseContent(fields)
+	require.Error(t, err)
+}
