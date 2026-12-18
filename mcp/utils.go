@@ -1503,9 +1503,20 @@ func ParseUpdateTaskResult(rawMessage *json.RawMessage) (*UpdateTaskResult, erro
 	if rawMessage == nil {
 		return nil, fmt.Errorf("response is nil")
 	}
-	var result UpdateTaskResult
-	if err := json.Unmarshal(*rawMessage, &result); err != nil {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(*rawMessage, &fields); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal response: %w", err)
 	}
+	var resultType ResultType
+	if err := json.Unmarshal(fields["resultType"], &resultType); err != nil || resultType != ResultTypeComplete {
+		return nil, fmt.Errorf("invalid tasks/update acknowledgment: resultType must be %q", ResultTypeComplete)
+	}
+	var result UpdateTaskResult
+	if meta, present := fields["_meta"]; present {
+		if err := json.Unmarshal(meta, &result.Meta); err != nil {
+			return nil, fmt.Errorf("failed to unmarshal response metadata: %w", err)
+		}
+	}
+	result.ResultType = resultType
 	return &result, nil
 }

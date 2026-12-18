@@ -789,7 +789,14 @@ func WithExperimental(experimental map[string]any) ServerOption {
 // either fall back to core protocol behaviour or reject the request.
 func WithExtensions(extensions map[string]any) ServerOption {
 	return func(s *MCPServer) {
-		s.capabilities.extensions = extensions
+		s.capabilitiesMu.Lock()
+		defer s.capabilitiesMu.Unlock()
+		merged := maps.Clone(s.capabilities.extensions)
+		if merged == nil && extensions != nil {
+			merged = make(map[string]any, len(extensions))
+		}
+		maps.Copy(merged, extensions)
+		s.capabilities.extensions = merged
 	}
 }
 
@@ -3271,6 +3278,10 @@ func (s *MCPServer) handleUpdateTask(
 					response.Elicitation.Action != mcp.ElicitationResponseActionCancel)) {
 			err = fmt.Errorf("input response %s: action must be accept, decline, or cancel", req.Method)
 		}
+		if err == nil && req.Method == mcp.MethodListRoots &&
+			(response.Roots == nil || response.Roots.Roots == nil) {
+			err = fmt.Errorf("input response %s: roots must be an array", req.Method)
+		}
 		validated[key] = validatedAnswer{response: response, err: err}
 	}
 
@@ -3888,7 +3899,7 @@ func (s *MCPServer) cancelTaskEntry(ctx context.Context, entry *taskEntry, messa
 // storage after its TTL expires so clients have the full TTL window to retrieve results.
 // It only performs cleanup if the stored task entry matches expected.
 func (s *MCPServer) scheduleTaskCleanup(taskID string, expected *taskEntry, ttlMs int64) {
-	time.Sleep(time.Duration(ttlMs) * time.Millisecond)
+	waitTaskTTL(ttlMs, time.Sleep)
 
 	var cancel context.CancelFunc
 	s.tasksMu.Lock()
@@ -3914,6 +3925,15 @@ func (s *MCPServer) scheduleTaskCleanup(taskID string, expected *taskEntry, ttlM
 		delete(s.expiredTasks, taskID)
 		s.tasksMu.Unlock()
 	})
+}
+
+func waitTaskTTL(ttlMs int64, sleep func(time.Duration)) {
+	const maxChunkMs = int64((1<<63 - 1) / time.Millisecond)
+	for ttlMs > 0 {
+		chunkMs := min(ttlMs, maxChunkMs)
+		sleep(time.Duration(chunkMs) * time.Millisecond)
+		ttlMs -= chunkMs
+	}
 }
 
 // sendTaskStatusNotification sends task status only to its originating session.

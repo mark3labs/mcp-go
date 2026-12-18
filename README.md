@@ -328,6 +328,8 @@ The conformance target for `io.modelcontextprotocol/tasks` is the [Tasks extensi
 
 The SDK also supports the [legacy 2025-11-25 Tasks specification](https://modelcontextprotocol.io/specification/2025-11-25/basic/utilities/tasks). The examples below use that legacy flow, including the `task` request parameter and `tasks/result`.
 
+When marshaling `CreateTaskResult`, `GetTaskResult`, or `CancelTaskResult` directly, the default JSON format is modern. Code that previously marshaled these types for a 2025-11-25 client must set `Legacy: true` to retain the legacy format. The server selects the format for negotiated responses automatically. `NewCreateTaskResult` also defaults to legacy, set its `Legacy` field to `false` for modern output. A cancellation result with no task ID remains an acknowledgment without task state.
+
 Task-augmented tools execute asynchronously and return results via polling. This is useful for long-running operations that would otherwise block or time out. Task tools support three modes:
 
 - **TaskSupportForbidden** (default): The tool cannot be invoked as a task
@@ -433,7 +435,7 @@ When the limit is reached, new task creation requests will fail with an error. C
 
 ##### Transport Considerations for Task Handlers
 
-Task handlers run as background goroutines. Their context is not cancelled when `HandleMessage` returns. It stays alive until `tasks/cancel` cancels it or the task's TTL expires. Server shutdown does not cancel running tasks.
+Task handlers run as background goroutines. Their context is not cancelled when `HandleMessage` returns. Cancellation through `tasks/cancel`, TTL expiry, or shutdown of the transport that started the task cancels the handler's context. Streamable HTTP and SSE shutdown cancel their task lifetimes; stdio cancels its task lifetime when serving returns.
 
 Blocking on `ctx.Done()` is therefore safe and is the recommended way to honour cancellation:
 
