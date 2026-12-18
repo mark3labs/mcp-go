@@ -1004,6 +1004,16 @@ func (s *StreamableHTTPServer) handlePost(w HTTPResponseWriter, r *HTTPRequest) 
 	mu := sync.Mutex{}
 	upgradedHeader := false
 	done := make(chan struct{})
+	writeSSEHeaders := func() {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Connection", "keep-alive")
+		w.Header().Set("Cache-Control", "no-cache")
+		if isInitializeRequest && sessionID != "" {
+			w.Header().Set(HeaderKeySessionID, sessionID)
+		}
+		w.WriteHeader(http.StatusOK)
+		upgradedHeader = true
+	}
 
 	ctx = context.WithValue(ctx, requestHeader, r.header())
 
@@ -1034,11 +1044,7 @@ func (s *StreamableHTTPServer) handlePost(w HTTPResponseWriter, r *HTTPRequest) 
 		if ctx.Err() != nil {
 			rst.clearPostWriter()
 		} else if !upgradedHeader {
-			w.Header().Set("Content-Type", "text/event-stream")
-			w.Header().Set("Connection", "keep-alive")
-			w.Header().Set("Cache-Control", "no-cache")
-			w.WriteHeader(http.StatusOK)
-			upgradedHeader = true
+			writeSSEHeaders()
 		}
 		rst.deliver(storeCtx, msg, last)
 	}
@@ -1140,11 +1146,7 @@ func (s *StreamableHTTPServer) handlePost(w HTTPResponseWriter, r *HTTPRequest) 
 
 			// if there's notifications, upgradedHeader to SSE response
 			if !upgradedHeader {
-				w.Header().Set("Content-Type", "text/event-stream")
-				w.Header().Set("Connection", "keep-alive")
-				w.Header().Set("Cache-Control", "no-cache")
-				w.WriteHeader(http.StatusOK)
-				upgradedHeader = true
+				writeSSEHeaders()
 			}
 			err := writeSSEEvent(w, nt)
 			if err != nil {
@@ -1179,11 +1181,7 @@ func (s *StreamableHTTPServer) handlePost(w HTTPResponseWriter, r *HTTPRequest) 
 					}
 
 					if !upgradedHeader {
-						w.Header().Set("Content-Type", "text/event-stream")
-						w.Header().Set("Connection", "keep-alive")
-						w.Header().Set("Cache-Control", "no-cache")
-						w.WriteHeader(http.StatusOK)
-						upgradedHeader = true
+						writeSSEHeaders()
 					}
 					err := writeSSEEvent(w, item.request)
 					if err != nil {
@@ -1231,11 +1229,7 @@ func (s *StreamableHTTPServer) handlePost(w HTTPResponseWriter, r *HTTPRequest) 
 			return
 		}
 		if !upgradedHeader {
-			w.Header().Set("Content-Type", "text/event-stream")
-			w.Header().Set("Connection", "keep-alive")
-			w.Header().Set("Cache-Control", "no-cache")
-			w.WriteHeader(http.StatusOK)
-			upgradedHeader = true
+			writeSSEHeaders()
 		}
 		if err := writeSSEEvent(w, nt); err != nil {
 			s.logger.Error("Failed to write SSE event during drain", "err", err)
@@ -1326,11 +1320,7 @@ drainLoop:
 		mu.Unlock()
 	} else if (session.upgradeToSSE.Load() && canStream) || upgradedHeader {
 		if !upgradedHeader {
-			w.Header().Set("Content-Type", "text/event-stream")
-			w.Header().Set("Connection", "keep-alive")
-			w.Header().Set("Cache-Control", "no-cache")
-			w.WriteHeader(http.StatusOK)
-			upgradedHeader = true
+			writeSSEHeaders()
 		}
 		if err := writeSSEEvent(w, response); err != nil {
 			s.logger.Error("Failed to write final SSE response event", "err", err)
