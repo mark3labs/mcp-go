@@ -187,12 +187,23 @@ type StreamableHTTP struct {
 	// the server would reject or take as the start of another session.
 	sessionEnded chan struct{}
 	// listenSession is the session the GET stream is connected on, and
-	// listenCancel ends that connection.
-	listenSession string
-	listenCancel  context.CancelFunc
+	// listenCancel ends that connection. listenCancelGen is the listener
+	// generation that recorded them, so a superseded waiter's cleanup
+	// cannot clear its replacement's cancel handle.
+	listenSession   string
+	listenCancel    context.CancelFunc
+	listenCancelGen int
 
 	initialized     chan struct{}
 	initializedOnce sync.Once
+	// listenMu guards the continuous-listener slot: repeated Start calls
+	// before initialize spawn a single listener waiter instead of one per
+	// call. listenCtx is the context of the current waiter (nil when the
+	// slot is free); listenGen identifies it so a canceled waiter's exit
+	// cannot clear a replacement waiter's slot.
+	listenMu  sync.Mutex
+	listenCtx context.Context
+	listenGen int
 
 	notificationHandler func(mcp.JSONRPCNotification)
 	notifyMu            sync.RWMutex
@@ -276,7 +287,11 @@ func (c *StreamableHTTP) Start(ctx context.Context) error {
 	}
 
 	// For Streamable HTTP, we don't need to establish a persistent connection by default
+	gen, claimed := 0, false
 	if c.getListeningEnabled {
+		gen, claimed = c.claimListenerSlot(ctx)
+	}
+	if claimed {
 		go func() {
 			defer func() {
 				if r := recover(); r != nil {
@@ -285,6 +300,14 @@ func (c *StreamableHTTP) Start(ctx context.Context) error {
 			}()
 			select {
 			case <-c.initialized:
+				// A canceled waiter can wake here after its replacement
+				// has already opened the GET stream (both select cases
+				// ready); it must not enter listenForever and clobber
+				// the replacement's cancel handle.
+				if ctx.Err() != nil || !c.listenerSlotCurrent(gen) {
+					c.releaseListenerSlot(gen)
+					return
+				}
 				// Protocol version 2026-07-28 removed the standalone GET
 				// stream; server-to-client notifications arrive on a
 				// subscriptions/listen response stream instead.
@@ -293,16 +316,53 @@ func (c *StreamableHTTP) Start(ctx context.Context) error {
 				}
 				ctx, cancel := c.contextAwareOfClientClose(ctx)
 				defer cancel()
-				c.listenForever(ctx)
+				c.listenForever(ctx, gen)
 			case <-c.closed:
 				return
 			case <-ctx.Done():
+				// Release the listener slot so a later Start with a live
+				// context can launch a replacement waiter; otherwise one
+				// canceled Start would block listening for the session.
+				c.releaseListenerSlot(gen)
 				return
 			}
 		}()
 	}
 
 	return nil
+}
+
+// claimListenerSlot takes the continuous-listener slot for ctx when it is
+// free or held by a waiter whose context has already ended, so a Start
+// issued after a previous Start was canceled - even before that waiter
+// goroutine runs again - still leaves exactly one live waiter. It returns
+// the slot generation and whether the caller should spawn the waiter.
+func (c *StreamableHTTP) claimListenerSlot(ctx context.Context) (int, bool) {
+	c.listenMu.Lock()
+	defer c.listenMu.Unlock()
+	if c.listenCtx != nil && c.listenCtx.Err() == nil {
+		return 0, false
+	}
+	c.listenGen++
+	c.listenCtx = ctx
+	return c.listenGen, true
+}
+
+// listenerSlotCurrent reports whether gen still holds the listener slot.
+func (c *StreamableHTTP) listenerSlotCurrent(gen int) bool {
+	c.listenMu.Lock()
+	defer c.listenMu.Unlock()
+	return c.listenGen == gen
+}
+
+// releaseListenerSlot frees the slot if gen is still its current holder; a
+// superseded waiter's exit must not clear its replacement's slot.
+func (c *StreamableHTTP) releaseListenerSlot(gen int) {
+	c.listenMu.Lock()
+	defer c.listenMu.Unlock()
+	if c.listenGen == gen {
+		c.listenCtx = nil
+	}
 }
 
 // Close closes the all the HTTP connections to the server.
@@ -495,14 +555,22 @@ func (c *StreamableHTTP) markSessionStarted(request JSONRPCRequest, response *JS
 
 // listenOn waits while the session has ended, then records cancel as the way
 // to end the GET stream's next connection, and returns the session that
-// connection uses. It returns false if ctx ends first.
-func (c *StreamableHTTP) listenOn(ctx context.Context, cancel context.CancelFunc) (string, bool) {
+// connection uses. It returns false if ctx ends first, or if gen no longer
+// holds the listener slot: a superseded generation must never record its
+// cancel handle over its replacement's. Lock ordering is sessionMu before
+// listenMu; nothing takes them in the reverse order.
+func (c *StreamableHTTP) listenOn(ctx context.Context, cancel context.CancelFunc, gen int) (string, bool) {
 	for {
 		c.sessionMu.Lock()
+		if ctx.Err() != nil || !c.listenerSlotCurrent(gen) {
+			c.sessionMu.Unlock()
+			return "", false
+		}
 		ended := c.sessionEnded
 		if ended == nil {
 			c.listenSession, _ = c.sessionID.Load().(string)
 			c.listenCancel = cancel
+			c.listenCancelGen = gen
 			session := c.listenSession
 			c.sessionMu.Unlock()
 			return session, true
@@ -516,12 +584,18 @@ func (c *StreamableHTTP) listenOn(ctx context.Context, cancel context.CancelFunc
 	}
 }
 
-// listenDone forgets the GET stream's connection once it is over.
-func (c *StreamableHTTP) listenDone() {
+// listenDone forgets the GET stream's connection once it is over, but only
+// if gen recorded it: a superseded generation's exit must not clear its
+// replacement's cancel handle.
+func (c *StreamableHTTP) listenDone(gen int) {
 	c.sessionMu.Lock()
 	defer c.sessionMu.Unlock()
+	if c.listenCancelGen != gen {
+		return
+	}
 	c.listenSession = ""
 	c.listenCancel = nil
+	c.listenCancelGen = 0
 }
 
 // negotiatedProtocolVersion returns the protocol version in effect, or "" when
@@ -1448,7 +1522,7 @@ func (c *StreamableHTTP) IsOAuthEnabled() bool {
 	return c.oauthHandler != nil
 }
 
-func (c *StreamableHTTP) listenForever(ctx context.Context) {
+func (c *StreamableHTTP) listenForever(ctx context.Context, gen int) {
 	c.logger.Info("listening to server forever")
 	baseDelay := c.retryInterval
 	maxDelay := time.Duration(0)
@@ -1469,13 +1543,13 @@ func (c *StreamableHTTP) listenForever(ctx context.Context) {
 		// that the stream follows it. While the session has ended, listenOn
 		// waits for the caller to start a new one.
 		connCtx, cancelConn := context.WithCancel(ctx)
-		session, ok := c.listenOn(ctx, cancelConn)
+		session, ok := c.listenOn(ctx, cancelConn, gen)
 		if !ok {
 			cancelConn()
 			return
 		}
 		opened, err := c.createGETConnectionToServer(connCtx)
-		c.listenDone()
+		c.listenDone(gen)
 		moved := connCtx.Err() != nil
 		cancelConn()
 		if opened {
