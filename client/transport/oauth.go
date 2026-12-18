@@ -999,6 +999,8 @@ func (h *OAuthHandler) fetchServerMetadata(ctx context.Context) (metadataDiscove
 	}
 	defer resp.Body.Close()
 
+	var protectedResource OAuthProtectedResource
+
 	// If we can't get the protected resource metadata, try OAuth Authorization Server discovery.
 	// However, if the resource_metadata URL was explicitly provided (via RFC 9728), don't
 	// fall back to baseURL-derived discovery — the server specifically indicated where to
@@ -1007,25 +1009,32 @@ func (h *OAuthHandler) fetchServerMetadata(ctx context.Context) (metadataDiscove
 		if explicitMetadataURL {
 			return metadataDiscoveryResult{}, fmt.Errorf("protected resource metadata discovery failed for explicit URL %q: status %d", protectedResourceURL, resp.StatusCode)
 		}
-		for _, u := range authorizationServerMetadataURLs(baseURL) {
-			// Intermediate fetch errors are intentionally discarded so the caller
-			// can fall through to the next candidate URL, mirroring the prior
-			// behavior where metadataFetchErr was cleared on the first success.
-			if metadata, _ := h.fetchMetadataFromURL(ctx, u); metadata != nil {
-				return metadataDiscoveryResult{metadata: metadata}, nil
+		// The MCP authorization spec orders the well-known URIs: the one at
+		// the path of the MCP endpoint first, then the one at the root.
+		rootResource := h.fetchRootProtectedResource(ctx, baseURL, protectedResourceURL)
+		if rootResource == nil {
+			for _, u := range authorizationServerMetadataURLs(baseURL) {
+				// Intermediate fetch errors are intentionally discarded so the caller
+				// can fall through to the next candidate URL, mirroring the prior
+				// behavior where metadataFetchErr was cleared on the first success.
+				if metadata, _ := h.fetchMetadataFromURL(ctx, u); metadata != nil {
+					return metadataDiscoveryResult{metadata: metadata}, nil
+				}
 			}
+			// The errors discarded above may come from a caller that gave up.
+			// Default endpoints are kept, so they must not stand in for that.
+			if err := ctx.Err(); err != nil {
+				return metadataDiscoveryResult{}, fmt.Errorf("metadata discovery interrupted: %w", err)
+			}
+			// If that also fails, fall back to default endpoints
+			metadata, err := h.getDefaultEndpoints(baseURL)
+			if err != nil {
+				return metadataDiscoveryResult{}, fmt.Errorf("failed to get default endpoints: %w", err)
+			}
+			return metadataDiscoveryResult{metadata: metadata}, nil
 		}
-		// If that also fails, fall back to default endpoints
-		metadata, err := h.getDefaultEndpoints(baseURL)
-		if err != nil {
-			return metadataDiscoveryResult{}, fmt.Errorf("failed to get default endpoints: %w", err)
-		}
-		return metadataDiscoveryResult{metadata: metadata}, nil
-	}
-
-	// Parse the protected resource metadata
-	var protectedResource OAuthProtectedResource
-	if err := json.NewDecoder(newBoundedReader(resp.Body, maxOAuthBodyBytes)).Decode(&protectedResource); err != nil {
+		protectedResource = *rootResource
+	} else if err := json.NewDecoder(newBoundedReader(resp.Body, maxOAuthBodyBytes)).Decode(&protectedResource); err != nil {
 		return metadataDiscoveryResult{}, fmt.Errorf("failed to decode protected resource response: %w", err)
 	}
 
@@ -1115,12 +1124,72 @@ func (h *OAuthHandler) fetchServerMetadata(ctx context.Context) (metadataDiscove
 		return metadataDiscoveryResult{metadata: metadata, resourceURL: resourceURL}, nil
 	}
 
+	// As above, a caller that gave up must not leave default endpoints behind.
+	if err := ctx.Err(); err != nil {
+		return metadataDiscoveryResult{}, fmt.Errorf("metadata discovery interrupted: %w", err)
+	}
+
 	// If both discovery methods fail, use default endpoints based on the authorization server URL
 	metadata, err := h.getDefaultEndpoints(authServerURL)
 	if err != nil {
 		return metadataDiscoveryResult{}, fmt.Errorf("failed to get default endpoints: %w", err)
 	}
 	return metadataDiscoveryResult{metadata: metadata, resourceURL: resourceURL}, nil
+}
+
+// fetchRootProtectedResource fetches the protected resource metadata at the
+// root of baseURL's origin, the second well-known URI the MCP authorization
+// spec has clients try. triedURL is the one already requested; nothing is
+// fetched when the root is that same URL.
+//
+// It returns nil when there is no document there, or when the one there cannot
+// be used for baseURL: it names no resource or one baseURL does not belong to,
+// or its first authorization server is missing or not an http(s) URL.
+// Discovery then goes on as if the root had none, because a host may serve
+// another resource's metadata at its root.
+func (h *OAuthHandler) fetchRootProtectedResource(ctx context.Context, baseURL, triedURL string) *OAuthProtectedResource {
+	u, err := url.Parse(baseURL)
+	if err != nil {
+		return nil
+	}
+	rootURL := (&url.URL{Scheme: u.Scheme, Host: u.Host, Path: "/.well-known/oauth-protected-resource"}).String()
+	if rootURL == triedURL {
+		return nil
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rootURL, nil)
+	if err != nil {
+		return nil
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("MCP-Protocol-Version", mcp.LATEST_PROTOCOL_VERSION)
+
+	resp, err := h.httpClient.Do(req)
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil
+	}
+
+	var doc OAuthProtectedResource
+	if err := json.NewDecoder(newBoundedReader(resp.Body, maxOAuthBodyBytes)).Decode(&doc); err != nil {
+		return nil
+	}
+	// RFC 9728 requires resource, and without it nothing ties a document at
+	// the root to this MCP endpoint.
+	if doc.Resource == "" || !resourceBindsToURL(doc.Resource, baseURL) {
+		return nil
+	}
+	if len(doc.AuthorizationServers) == 0 {
+		return nil
+	}
+	as, err := url.Parse(doc.AuthorizationServers[0])
+	if err != nil || as.Host == "" || (as.Scheme != "http" && as.Scheme != "https") {
+		return nil
+	}
+	return &doc
 }
 
 // buildWellKnownURL constructs a well-known discovery URL by inserting the
