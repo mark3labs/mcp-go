@@ -207,15 +207,20 @@ func (c *Client) runPollSubscription(ctx context.Context, sub *EventSubscription
 			if mcp.IsHeaderMismatch(err) && !relisted {
 				// The event type's x-mcp-header annotations changed: list
 				// again and retry with the headers its current schema needs.
-				// A failed listing is retried like a failed poll.
+				// A failed listing, or one a list change discarded, is
+				// retried like a failed poll.
 				_, listErr := c.ListEvents(ctx, mcp.ListEventsRequest{})
-				if listErr == nil {
+				switch {
+				case listErr == nil && c.knowsEvent(options.Name):
 					relisted = true
 					continue
+				case listErr == nil:
+					err = nil
+				default:
+					err = listErr
 				}
-				err = listErr
 			}
-			if terminalPollError(err) {
+			if err != nil && terminalPollError(err) {
 				sub.finish(err)
 				return
 			}
@@ -228,7 +233,6 @@ func (c *Client) runPollSubscription(ctx context.Context, sub *EventSubscription
 		}
 		retryDelay = floor
 		relisted = false
-		maxAge = nil
 
 		if result.Truncated && options.OnGap != nil {
 			options.OnGap(result.Cursor)
@@ -254,6 +258,8 @@ func (c *Client) runPollSubscription(ctx context.Context, sub *EventSubscription
 		if result.HasMore {
 			continue
 		}
+		// The replay bound holds until the resumed backlog is drained.
+		maxAge = nil
 		wait := max(time.Duration(result.NextPollMs)*time.Millisecond, floor)
 		if !sleepContext(ctx, wait) {
 			sub.finish(nil)

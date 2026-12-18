@@ -1152,9 +1152,19 @@ s.AddEvent(server.ServerEvent{
         Description: "Fires when a new email arrives",
         InputSchema: json.RawMessage(`{"type":"object","properties":{"from":{"type":"string"}}}`),
     },
+    // A Check that resumes from a cursor: the upstream has replay.
     Check: func(ctx context.Context, req server.EventCheckRequest) (*server.EventResult, error) {
         // Return the events since req.Cursor and the cursor to resume from.
         return &server.EventResult{Cursor: &historyID}, nil
+    },
+})
+
+s.AddEvent(server.ServerEvent{
+    Event:    mcp.EventDescriptor{Name: "chat.message", Description: "A new chat message"},
+    NoReplay: true,
+    Check: func(ctx context.Context, req server.EventCheckRequest) (*server.EventResult, error) {
+        // Return the events since the previous check for req.SubscriptionID.
+        return &server.EventResult{Events: newMessages(req.SubscriptionID)}, nil
     },
 })
 
@@ -1162,7 +1172,7 @@ s.AddEvent(server.ServerEvent{Event: mcp.EventDescriptor{Name: "incident.created
 _ = s.EmitEvent(ctx, "incident.created", server.EventInput{Data: map[string]any{"id": "INC-1"}})
 ```
 
-Poll subscriptions are leased per principal (`EventsOptions.GetPrincipal`), event name and arguments, and `OnSubscribe` runs once per lease, so it is where a principal's permission is checked; a server that authenticates its callers must set `GetPrincipal`, since without it every caller shares one subscription. To revoke access later, return `FORBIDDEN` from `Check` or call `TerminateEvent`, which answers the subscription's next poll with the error. `EventsOptions.MaxPollSubscriptions` caps live poll subscriptions (default 1024) and, with `GetPrincipal`, each principal may hold a quarter of them; a poll beyond either gets `RESOURCE_EXHAUSTED`.
+Poll subscriptions are leased per principal (`EventsOptions.GetPrincipal`), event name and arguments, and `OnSubscribe` runs once per lease, so it is where a principal's permission is checked; a server that authenticates its callers must set `GetPrincipal`, since without it every caller shares one subscription. To revoke access later, return `FORBIDDEN` from `Check` or call `TerminateEvent`, which answers the subscription's next poll with the error. `EventsOptions.MaxPollSubscriptions` caps live poll subscriptions (default 1024). With `GetPrincipal`, `EventsOptions.MaxPollSubscriptionsPerPrincipal` caps one principal's subscriptions, and callers without a principal share one such allowance; it defaults to a quarter of `MaxPollSubscriptions`, at least one. A poll beyond either limit gets `RESOURCE_EXHAUSTED`.
 
 On the client, `SubscribeToEvent` picks the delivery mode, runs the poll loop at the interval the server suggests, tracks the cursor and drops duplicates:
 

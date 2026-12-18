@@ -36,11 +36,18 @@ const (
 	maxPollMaxEvents      = 1000
 	// emitPollWindow bounds the buffered entries a poll copies at a time.
 	emitPollWindow = 128
+	// maxEventLeaseAttempts bounds how often a poll starts over because its
+	// event type was replaced while it ran.
+	maxEventLeaseAttempts = 3
 )
 
 // defaultEventSchema is the inputSchema and payloadSchema of an event type
 // that declares none: any object.
 var defaultEventSchema = json.RawMessage(`{"type":"object"}`)
+
+// errEventReplaced reports that an event type's definition was replaced, so
+// the lease of the old definition ended and the poll starts over.
+var errEventReplaced = errors.New("event type was replaced")
 
 // ErrEventNotEmitOnly is returned by [MCPServer.EmitEvent] for an event type
 // that reads its events with a check function.
@@ -191,7 +198,7 @@ type EventResult struct {
 	// or zero for [EventsOptions.DefaultNextPoll].
 	NextPoll time.Duration
 	// Truncated reports that the upstream lost history since the cursor it
-	// was given. It is ignored for a NoReplay event type.
+	// was given or, for a NoReplay event type, since the previous check.
 	Truncated bool
 	// HasMore reports that more events are waiting beyond MaxEvents.
 	HasMore bool
@@ -239,7 +246,8 @@ type ServerEvent struct {
 	// returns the events since its previous call for the same
 	// SubscriptionID. The server keeps them in a buffer per subscription,
 	// bounded like the emit buffer, so every client polling the
-	// subscription reads them with its own cursor. Check types only.
+	// subscription reads them with its own cursor; their Data and Meta must
+	// be treated as read-only once returned. Check types only.
 	NoReplay bool
 	// Match decides whether an emitted event goes to a subscription. Nil
 	// sends every event to every subscription. Emit-only types only.
@@ -278,7 +286,10 @@ type eventEntry struct {
 	buffer      *emitBuffer
 }
 
-// AddEvent registers an event type, replacing one with the same name. It
+// AddEvent registers an event type, replacing one with the same name. A
+// replaced definition's poll subscriptions end and run its OnUnsubscribe;
+// their next polls subscribe again under the new definition, and an emit-only
+// type keeps its buffer. It
 // panics on an event type with no name, a schema that is not valid JSON,
 // invalid x-mcp-header annotations, or Match or Transform on a check type.
 func (s *MCPServer) AddEvent(event ServerEvent) {
@@ -303,13 +314,20 @@ func (s *MCPServer) AddEvents(events ...ServerEvent) {
 	if s.events.entries == nil {
 		s.events.entries = make(map[string]*eventEntry, len(staged))
 	}
+	var ended []*eventLease
 	for name, entry := range staged {
-		if previous, ok := s.events.entries[name]; ok && previous.buffer != nil && entry.buffer != nil {
-			entry.buffer = previous.buffer
+		if previous, ok := s.events.entries[name]; ok {
+			if previous.buffer != nil && entry.buffer != nil {
+				entry.buffer = previous.buffer
+			}
+			ended = append(ended, s.removeEventLeasesLocked(name)...)
 		}
 		s.events.entries[name] = entry
 	}
 	s.events.mu.Unlock()
+	for _, lease := range ended {
+		s.finishEventLease(lease)
+	}
 
 	s.notifyEventsListChanged()
 }
@@ -324,18 +342,7 @@ func (s *MCPServer) DeleteEvents(names ...string) {
 		if _, ok := s.events.entries[name]; ok {
 			delete(s.events.entries, name)
 			removed = true
-			for key, lease := range s.events.leases {
-				if key.name == name {
-					delete(s.events.leases, key)
-					if lease.timer != nil {
-						lease.timer.Stop()
-						if lease.terminated == nil {
-							s.retireEventLease(lease)
-							ended = append(ended, lease)
-						}
-					}
-				}
-			}
+			ended = append(ended, s.removeEventLeasesLocked(name)...)
 		}
 	}
 	s.events.mu.Unlock()
@@ -529,11 +536,6 @@ func (s *MCPServer) handlePollEvents(
 	request mcp.PollEventsRequest,
 ) (*mcp.PollEventsResult, *requestError) {
 	params := request.Params
-	entry, ok := s.eventEntry(params.Name)
-	if !ok {
-		return nil, handlerError(ctx, id, eventNotFound(params.Name))
-	}
-
 	maxEvents := defaultPollMaxEvents
 	if params.MaxEvents != nil {
 		if *params.MaxEvents < 1 {
@@ -550,13 +552,9 @@ func (s *MCPServer) handlePollEvents(
 			maxAge = time.Duration(min(*params.MaxAgeMs, math.MaxInt64/int64(time.Millisecond))) * time.Millisecond
 		}
 	}
-
 	arguments := params.Arguments
 	if arguments == nil {
 		arguments = map[string]any{}
-	}
-	if err := validateEventArguments(entry, arguments); err != nil {
-		return nil, eventsRequestError(id, mcp.INVALID_PARAMS, err.Error(), nil)
 	}
 
 	options := s.eventsOptions()
@@ -564,33 +562,60 @@ func (s *MCPServer) handlePollEvents(
 	if options.GetPrincipal != nil {
 		principal, hasPrincipal = options.GetPrincipal(ctx)
 	}
-
+	if !hasPrincipal {
+		principal = ""
+	}
 	key, err := newEventLeaseKey(principal, hasPrincipal, params.Name, arguments)
 	if err != nil {
 		return nil, eventsRequestError(id, mcp.INVALID_PARAMS, err.Error(), nil)
 	}
+
+	for range maxEventLeaseAttempts {
+		entry, ok := s.eventEntry(params.Name)
+		if !ok {
+			return nil, handlerError(ctx, id, eventNotFound(params.Name))
+		}
+		if err := validateEventArguments(entry, arguments); err != nil {
+			return nil, eventsRequestError(id, mcp.INVALID_PARAMS, err.Error(), nil)
+		}
+		result, err := s.pollEventEntry(ctx, entry, key, arguments, params.Cursor, maxEvents, maxAge, options)
+		if errors.Is(err, errEventReplaced) {
+			continue
+		}
+		if err != nil {
+			return nil, handlerError(ctx, id, err)
+		}
+		return result, nil
+	}
+	return nil, handlerError(ctx, id, fmt.Errorf("event type %q: %w during the poll", params.Name, errEventReplaced))
+}
+
+// pollEventEntry serves a poll from one definition of an event type. It
+// returns errEventReplaced when that definition was replaced meanwhile.
+func (s *MCPServer) pollEventEntry(
+	ctx context.Context,
+	entry *eventEntry,
+	key eventLeaseKey,
+	arguments map[string]any,
+	cursor *string,
+	maxEvents int,
+	maxAge time.Duration,
+	options EventsOptions,
+) (*mcp.PollEventsResult, error) {
 	lease, err := s.acquireEventLease(ctx, entry, key, arguments, options)
 	if err != nil {
-		return nil, handlerError(ctx, id, err)
+		return nil, err
 	}
-
-	var result *mcp.PollEventsResult
 	switch {
 	case entry.event.Check != nil && entry.event.NoReplay:
-		result, err = pollNoReplay(ctx, entry, lease, params.Cursor, maxEvents, maxAge, options)
-		if err != nil {
-			return nil, handlerError(ctx, id, err)
-		}
+		return pollNoReplay(ctx, entry, lease, cursor, maxEvents, maxAge, options)
 	case entry.event.Check != nil:
-		result, err = pollCheck(ctx, entry, lease, params.Cursor, maxEvents, maxAge, options)
-		if err != nil {
-			return nil, handlerError(ctx, id, err)
-		}
+		return pollCheck(ctx, entry, lease, cursor, maxEvents, maxAge, options)
 	default:
-		result = entry.buffer.poll(time.Now(), entry.event, lease, params.Cursor, maxEvents, maxAge)
+		result := entry.buffer.poll(time.Now(), entry.event, lease, cursor, maxEvents, maxAge)
 		result.NextPollMs = durationMillis(nextPollInterval(0, options))
+		return result, nil
 	}
-	return result, nil
 }
 
 func eventsRequestError(id any, code int, message string, data map[string]any) *requestError {
@@ -673,7 +698,8 @@ func pollCheck(
 
 // pollNoReplay runs a NoReplay check for the subscription and reads its
 // buffer from the client's cursor. The subscription's first check starts it
-// from now, so its events are dropped.
+// from now, so its events are dropped. A check reporting Truncated records a
+// gap that every cursor reading past it reports.
 func pollNoReplay(
 	ctx context.Context,
 	entry *eventEntry,
@@ -683,8 +709,18 @@ func pollNoReplay(
 	maxAge time.Duration,
 	options EventsOptions,
 ) (*mcp.PollEventsResult, error) {
-	lease.checkMu.Lock()
-	defer lease.checkMu.Unlock()
+	select {
+	case lease.checkGate <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	defer func() { <-lease.checkGate }()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if lease.closed {
+		return nil, errEventReplaced
+	}
 	checked, err := entry.event.Check(ctx, EventCheckRequest{
 		EventContext: lease.ec,
 		Arguments:    lease.arguments,
@@ -701,6 +737,9 @@ func pollNoReplay(
 	if lease.buffer == nil {
 		lease.buffer = newEmitBuffer(options.EmitBufferMaxAge, options.EmitBufferMaxEvents)
 	} else {
+		if checked.Truncated {
+			lease.buffer.markGap()
+		}
 		for _, input := range checked.Events {
 			if input.EventID == "" {
 				slog.WarnContext(ctx, "mcp: dropping an event without an eventId", "event", entry.event.Event.Name)
@@ -818,9 +857,15 @@ type eventLease struct {
 	// TerminateEvent.
 	terminated error
 
-	// checkMu serializes the checks of a NoReplay lease, which fill buffer.
-	checkMu sync.Mutex
-	buffer  *emitBuffer
+	// removed reports that the lease left the table while OnSubscribe ran;
+	// the poll that started it then ends it.
+	removed bool
+
+	// checkGate serializes the checks of a NoReplay lease, which fill
+	// buffer. finishEventLease takes it for good, setting closed.
+	checkGate chan struct{}
+	closed    bool
+	buffer    *emitBuffer
 
 	onUnsubscribe EventUnsubscribeFunc
 }
@@ -838,88 +883,126 @@ func (s *MCPServer) acquireEventLease(
 	options EventsOptions,
 ) (*eventLease, error) {
 	s.events.mu.Lock()
-	if s.events.entries[key.name] != entry {
-		s.events.mu.Unlock()
-		return nil, eventNotFound(key.name)
-	}
-	if s.events.leases == nil {
-		s.events.leases = make(map[eventLeaseKey]*eventLease)
-	}
-	if lease, ok := s.events.leases[key]; ok {
-		if lease.terminated != nil && lease.timer != nil {
-			delete(s.events.leases, key)
-			lease.timer.Stop()
+	for {
+		if current, ok := s.events.entries[key.name]; !ok {
 			s.events.mu.Unlock()
-			return nil, lease.terminated
+			return nil, eventNotFound(key.name)
+		} else if current != entry {
+			s.events.mu.Unlock()
+			return nil, errEventReplaced
 		}
-		lease.expiresAt = time.Now().Add(options.PollSubscriptionTTL)
+		if lease, ok := s.events.leases[key]; ok {
+			if lease.terminated != nil && lease.timer != nil {
+				delete(s.events.leases, key)
+				lease.timer.Stop()
+				s.events.mu.Unlock()
+				return nil, lease.terminated
+			}
+			lease.expiresAt = time.Now().Add(options.PollSubscriptionTTL)
+			s.events.mu.Unlock()
+			select {
+			case <-lease.ready:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			if lease.err != nil {
+				return nil, lease.err
+			}
+			return lease, nil
+		}
+		previous := s.events.ending[key]
+		if previous == nil {
+			break
+		}
+		// A lease of this key, with the same SubscriptionID, is ending:
+		// subscribe only after its OnUnsubscribe returned.
 		s.events.mu.Unlock()
 		select {
-		case <-lease.ready:
+		case <-previous.done:
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
-		if lease.err != nil {
-			return nil, lease.err
-		}
-		return lease, nil
+		s.events.mu.Lock()
+	}
+	if s.events.leases == nil {
+		s.events.leases = make(map[eventLeaseKey]*eventLease)
 	}
 	if err := s.eventLeaseCapacity(key, options); err != nil {
 		s.events.mu.Unlock()
 		return nil, err
 	}
-	previous := s.events.ending[key]
 	lease := &eventLease{
 		key:           key,
 		ec:            key.eventContext(),
 		arguments:     arguments,
 		ready:         make(chan struct{}),
 		done:          make(chan struct{}),
+		checkGate:     make(chan struct{}, 1),
 		onUnsubscribe: entry.event.OnUnsubscribe,
 	}
 	s.events.leases[key] = lease
 	s.events.mu.Unlock()
 
 	var err error
-	if previous != nil {
-		select {
-		case <-previous.done:
-		case <-ctx.Done():
-			err = ctx.Err()
-		}
-	}
-	if err == nil && entry.event.OnSubscribe != nil {
+	if entry.event.OnSubscribe != nil {
 		err = entry.event.OnSubscribe(ctx, lease.ec, arguments)
 	}
 	s.events.mu.Lock()
-	ended := false
+	removed := lease.removed
 	switch {
-	case s.events.leases[key] != lease:
-		lease.err = eventNotFound(key.name)
-		ended = err == nil
+	case removed:
+		lease.err = errEventReplaced
+		if _, ok := s.events.entries[key.name]; !ok {
+			lease.err = eventNotFound(key.name)
+		}
 	case err != nil:
 		lease.err = err
 		delete(s.events.leases, key)
 	case lease.terminated != nil:
 		lease.err = lease.terminated
 		delete(s.events.leases, key)
-		ended = true
+		s.retireEventLease(lease)
 	default:
 		lease.expiresAt = time.Now().Add(options.PollSubscriptionTTL)
 		lease.timer = time.AfterFunc(options.PollSubscriptionTTL, func() { s.expireEventLease(lease) })
 	}
-	if ended {
-		s.retireEventLease(lease)
-	}
 	close(lease.ready)
 	s.events.mu.Unlock()
-	if ended {
+	switch {
+	case removed && err != nil:
+		s.releaseEventLease(lease)
+	case removed || (err == nil && lease.terminated != nil):
 		s.finishEventLease(lease)
 	}
 	if lease.err != nil {
 		return nil, lease.err
 	}
 	return lease, nil
+}
+
+// removeEventLeasesLocked takes the leases of an event type out of the
+// table and returns the active ones to finish. A lease still in OnSubscribe
+// is retired too, and the poll that started it ends it. s.events.mu must be
+// held.
+func (s *MCPServer) removeEventLeasesLocked(name string) []*eventLease {
+	var ended []*eventLease
+	for key, lease := range s.events.leases {
+		if key.name != name {
+			continue
+		}
+		delete(s.events.leases, key)
+		if lease.timer == nil {
+			lease.removed = true
+			s.retireEventLease(lease)
+			continue
+		}
+		lease.timer.Stop()
+		if lease.terminated == nil {
+			s.retireEventLease(lease)
+			ended = append(ended, lease)
+		}
+	}
+	return ended
 }
 
 // eventLeaseCapacity refuses a new lease for key beyond the server's or the
@@ -954,10 +1037,14 @@ func (s *MCPServer) eventLeaseCapacity(key eventLeaseKey, options EventsOptions)
 // one whose [EventContext.SubscriptionID] is subscriptionID when that is not
 // empty, for example when a principal's access is revoked. OnUnsubscribe
 // runs, and the next poll of each subscription is answered with err, such
-// as server.NewHandlerError(mcp.NewEventsError(mcp.FORBIDDEN, ...)). A later
+// as server.NewHandlerError(mcp.NewEventsError(mcp.FORBIDDEN, ...)); a nil
+// err sends FORBIDDEN. A later
 // poll starts the subscription again, so refuse it in OnSubscribe too when
 // the end must hold.
 func (s *MCPServer) TerminateEvent(name, subscriptionID string, err error) {
+	if err == nil {
+		err = NewHandlerError(mcp.NewEventsError(mcp.FORBIDDEN, "subscription terminated", nil))
+	}
 	s.events.mu.Lock()
 	var ended []*eventLease
 	for key, lease := range s.events.leases {
@@ -1010,10 +1097,19 @@ func (s *MCPServer) retireEventLease(lease *eventLease) {
 	s.events.ending[lease.key] = lease
 }
 
-// finishEventLease runs OnUnsubscribe for a retired lease, then releases the
-// leases of its key waiting to start. s.events.mu must not be held.
+// finishEventLease waits for a NoReplay check in flight, runs OnUnsubscribe
+// for a retired lease, then releases it. s.events.mu must not be held.
 func (s *MCPServer) finishEventLease(lease *eventLease) {
+	lease.checkGate <- struct{}{}
+	lease.closed = true
+	<-lease.checkGate
 	lease.end()
+	s.releaseEventLease(lease)
+}
+
+// releaseEventLease lets the leases of a retired lease's key waiting to
+// start go ahead.
+func (s *MCPServer) releaseEventLease(lease *eventLease) {
 	s.events.mu.Lock()
 	if s.events.ending[lease.key] == lease {
 		delete(s.events.ending, lease.key)
@@ -1039,6 +1135,9 @@ type emitBuffer struct {
 	epoch   string
 	head    uint64
 	entries []bufferedEvent
+	// gaps are positions that stand for events lost upstream. They hold no
+	// entry, and a poll reading past one reports truncated.
+	gaps []uint64
 }
 
 type bufferedEvent struct {
@@ -1057,6 +1156,29 @@ func (b *emitBuffer) append(now time.Time, event EventInput) {
 	b.head++
 	b.entries = append(b.entries, bufferedEvent{seq: b.head, at: now, event: event})
 	b.prune(now)
+}
+
+// markGap records that events were lost before the next appended one.
+func (b *emitBuffer) markGap() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.head++
+	b.gaps = append(b.gaps, b.head)
+	if len(b.gaps) > b.maxEvents {
+		b.gaps = slices.Delete(b.gaps, 0, len(b.gaps)-b.maxEvents)
+	}
+}
+
+// gapIn reports whether a gap lies in (from, to].
+func (b *emitBuffer) gapIn(from, to uint64) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, gap := range b.gaps {
+		if gap > from && gap <= to {
+			return true
+		}
+	}
+	return false
 }
 
 // prune drops the events past the buffer's age or count. b.mu must be held.
@@ -1106,6 +1228,7 @@ func (b *emitBuffer) poll(
 ) *mcp.PollEventsResult {
 	result := &mcp.PollEventsResult{Events: []mcp.EventOccurrence{}}
 	last, stop, ok := b.start(cursor)
+	from := last
 	result.Truncated = !ok
 	if cursor == nil || !ok {
 		result.Cursor = b.cursor(last)
@@ -1154,6 +1277,7 @@ scan:
 			break
 		}
 	}
+	result.Truncated = result.Truncated || b.gapIn(from, last)
 	result.Cursor = b.cursor(last)
 	return result
 }

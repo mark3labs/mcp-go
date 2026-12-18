@@ -550,7 +550,7 @@ func TestEvents_DeleteFromOnSubscribeEndsTheLease(t *testing.T) {
 	})
 }
 
-func TestEvents_PollCannotSubscribeToADeletedEntry(t *testing.T) {
+func TestEvents_PollNeverSubscribesThroughADeletedEntry(t *testing.T) {
 	var srv *MCPServer
 	var replace sync.Once
 	srv = NewMCPServer("events", "1.0.0", WithEvents(EventsOptions{
@@ -569,7 +569,7 @@ func TestEvents_PollCannotSubscribeToADeletedEntry(t *testing.T) {
 			return nil
 		},
 	})
-	assert.Equal(t, mcp.NOT_FOUND, pollError(t, srv, map[string]any{"name": "tick"}).Code)
+	assert.NotNil(t, poll(t, srv, map[string]any{"name": "tick"}).Cursor, "a poll racing a replacement is served by the new definition")
 	assert.NotNil(t, poll(t, srv, map[string]any{"name": "tick"}).Cursor)
 }
 
@@ -962,10 +962,10 @@ func TestEvents_NewLeaseSubscribesAfterTheOldOneUnsubscribed(t *testing.T) {
 		time.Sleep(61 * time.Second)
 		synctest.Wait()
 
-		polled := make(chan struct{})
+		polled := make(chan *mcp.JSONRPCErrorDetails, 1)
 		go func() {
-			defer close(polled)
-			poll(t, srv, map[string]any{"name": "tick"})
+			_, rpcErr := eventsCall(t, srv, mcp.MethodEventsPoll, map[string]any{"name": "tick"})
+			polled <- rpcErr
 		}()
 		synctest.Wait()
 		mu.Lock()
@@ -973,11 +973,148 @@ func TestEvents_NewLeaseSubscribesAfterTheOldOneUnsubscribed(t *testing.T) {
 		mu.Unlock()
 
 		close(release)
-		<-polled
+		require.Nil(t, <-polled)
 		mu.Lock()
 		defer mu.Unlock()
 		require.Len(t, hooks, 3)
 		id := hooks[0][len("subscribe "):]
 		assert.Equal(t, []string{"subscribe " + id, "unsubscribe " + id, "subscribe " + id}, hooks)
 	})
+}
+
+func TestEvents_TerminateWithoutAnErrorSendsForbidden(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var unsubscribes int
+		srv := NewMCPServer("events", "1.0.0", WithEvents(EventsOptions{PollSubscriptionTTL: time.Minute}))
+		srv.AddEvent(ServerEvent{
+			Event:         mcp.EventDescriptor{Name: "tick", Description: "Tick"},
+			OnUnsubscribe: func(context.Context, EventContext, map[string]any) { unsubscribes++ },
+		})
+		poll(t, srv, map[string]any{"name": "tick"})
+		srv.TerminateEvent("tick", "", nil)
+		time.Sleep(2 * time.Minute)
+		synctest.Wait()
+		assert.Equal(t, 1, unsubscribes, "expiry does not end a terminated lease again")
+
+		poll(t, srv, map[string]any{"name": "tick"})
+		srv.TerminateEvent("tick", "", nil)
+		rpcErr := pollError(t, srv, map[string]any{"name": "tick"})
+		assert.Equal(t, mcp.FORBIDDEN, rpcErr.Code)
+	})
+}
+
+func TestEvents_ReplacingADefinitionSubscribesAgain(t *testing.T) {
+	var unsubscribes int
+	srv := NewMCPServer("events", "1.0.0", WithEvents(EventsOptions{}))
+	srv.AddEvent(ServerEvent{
+		Event:         mcp.EventDescriptor{Name: "tick", Description: "Tick"},
+		OnUnsubscribe: func(context.Context, EventContext, map[string]any) { unsubscribes++ },
+	})
+	start := poll(t, srv, map[string]any{"name": "tick"})
+
+	srv.AddEvent(ServerEvent{
+		Event: mcp.EventDescriptor{Name: "tick", Description: "Tick"},
+		OnSubscribe: func(context.Context, EventContext, map[string]any) error {
+			return NewHandlerError(mcp.NewEventsError(mcp.FORBIDDEN, "Forbidden", nil))
+		},
+	})
+	assert.Equal(t, 1, unsubscribes, "the old definition's subscriptions end")
+	rpcErr := pollError(t, srv, map[string]any{"name": "tick", "cursor": *start.Cursor})
+	assert.Equal(t, mcp.FORBIDDEN, rpcErr.Code, "the new definition's OnSubscribe decides")
+}
+
+func TestEvents_DeleteDuringOnSubscribeFencesTheNextLease(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var mu sync.Mutex
+		var hooks []string
+		release := make(chan struct{})
+		first := true
+		event := ServerEvent{
+			Event: mcp.EventDescriptor{Name: "tick", Description: "Tick"},
+			OnSubscribe: func(context.Context, EventContext, map[string]any) error {
+				mu.Lock()
+				hooks = append(hooks, "subscribe")
+				wait := first
+				first = false
+				mu.Unlock()
+				if wait {
+					<-release
+				}
+				return nil
+			},
+			OnUnsubscribe: func(context.Context, EventContext, map[string]any) {
+				mu.Lock()
+				defer mu.Unlock()
+				hooks = append(hooks, "unsubscribe")
+			},
+		}
+		srv := NewMCPServer("events", "1.0.0", WithEvents(EventsOptions{}))
+		srv.AddEvent(event)
+		results := make(chan *mcp.JSONRPCErrorDetails, 2)
+		pollAsync := func() {
+			go func() {
+				_, rpcErr := eventsCall(t, srv, mcp.MethodEventsPoll, map[string]any{"name": "tick"})
+				results <- rpcErr
+			}()
+		}
+		pollAsync()
+		synctest.Wait()
+		srv.DeleteEvents("tick")
+		srv.AddEvent(event)
+		pollAsync()
+		synctest.Wait()
+		mu.Lock()
+		assert.Equal(t, []string{"subscribe"}, hooks, "the next lease waits for the old one to settle")
+		mu.Unlock()
+
+		close(release)
+		one, two := <-results, <-results
+		mu.Lock()
+		defer mu.Unlock()
+		assert.Equal(t, []string{"subscribe", "unsubscribe", "subscribe"}, hooks)
+		assert.Nil(t, one, "a poll whose lease was deleted is served by the new definition")
+		assert.Nil(t, two)
+	})
+}
+
+func TestEvents_NoReplayGapsReachEveryCursor(t *testing.T) {
+	var mu sync.Mutex
+	truncated := false
+	srv := NewMCPServer("events", "1.0.0", WithEvents(EventsOptions{}))
+	srv.AddEvent(ServerEvent{
+		Event:    mcp.EventDescriptor{Name: "push.only", Description: "No replay"},
+		NoReplay: true,
+		Check: func(context.Context, EventCheckRequest) (*EventResult, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			result := &EventResult{Truncated: truncated}
+			truncated = false
+			return result, nil
+		},
+	})
+	a := poll(t, srv, map[string]any{"name": "push.only"})
+	b := poll(t, srv, map[string]any{"name": "push.only"})
+
+	mu.Lock()
+	truncated = true
+	mu.Unlock()
+	a = poll(t, srv, map[string]any{"name": "push.only", "cursor": *a.Cursor})
+	assert.True(t, a.Truncated, "the poll that saw the loss reports it")
+	b = poll(t, srv, map[string]any{"name": "push.only", "cursor": *b.Cursor})
+	assert.True(t, b.Truncated, "so does another cursor reading past it")
+	a = poll(t, srv, map[string]any{"name": "push.only", "cursor": *a.Cursor})
+	assert.False(t, a.Truncated, "a gap is reported once per cursor")
+}
+
+func TestEvents_CallersWithoutAPrincipalShareOneAllowance(t *testing.T) {
+	srv := NewMCPServer("events", "1.0.0", WithEvents(EventsOptions{
+		MaxPollSubscriptions: 4,
+		GetPrincipal:         func(ctx context.Context) (string, bool) { return callerFrom(ctx), false },
+	}))
+	srv.AddEvent(ServerEvent{Event: mcp.EventDescriptor{Name: "tick", Description: "Tick"}})
+	_, rpcErr := pollAs(t, srv, "unverified-a", map[string]any{"name": "tick"})
+	require.Nil(t, rpcErr)
+	_, rpcErr = pollAs(t, srv, "unverified-b", map[string]any{"name": "tick", "arguments": map[string]any{"n": 2}})
+	require.NotNil(t, rpcErr, "an unverified subject does not get its own allowance")
+	assert.Equal(t, mcp.RESOURCE_EXHAUSTED, rpcErr.Code)
 }

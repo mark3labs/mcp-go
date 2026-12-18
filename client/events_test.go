@@ -108,7 +108,7 @@ func TestClient_ListingStartedBeforeAnInvalidationIsNotCached(t *testing.T) {
 	c := &Client{}
 	gen := c.eventsGeneration()
 	c.forgetEvents()
-	c.rememberEvents(gen, []mcp.EventDescriptor{regionEvent()})
+	c.rememberEvents(gen, []mcp.EventDescriptor{regionEvent()}, nil)
 	c.replaceEvents(gen, []mcp.EventDescriptor{regionEvent()})
 	assert.False(t, c.knowsEvent("incident.created"))
 }
@@ -439,3 +439,35 @@ type httpPageTransport struct {
 }
 
 func (httpPageTransport) SetProtocolVersion(string) {}
+
+func TestClient_SubscribeToEventKeepsMaxAgeThroughTheBacklog(t *testing.T) {
+	var mu sync.Mutex
+	var maxAges []time.Duration
+	srv := server.NewMCPServer("events", "1.0.0", server.WithEvents(server.EventsOptions{DefaultNextPoll: 10 * time.Millisecond}))
+	srv.AddEvent(server.ServerEvent{
+		Event: mcp.EventDescriptor{Name: "tick", Description: "Tick"},
+		Check: func(_ context.Context, request server.EventCheckRequest) (*server.EventResult, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			maxAges = append(maxAges, request.MaxAge)
+			return &server.EventResult{Cursor: ptr(strconv.Itoa(len(maxAges))), HasMore: len(maxAges) < 3}, nil
+		},
+	})
+	c := newEventsClient(t, srv)
+	sub, err := c.SubscribeToEvent(t.Context(), EventSubscriptionOptions{
+		Name: "tick", Cursor: ptr("0"), MaxAge: time.Minute, PollFloor: 10 * time.Millisecond,
+	})
+	require.NoError(t, err)
+	defer sub.Close()
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(maxAges) >= 4
+	}, 2*time.Second, 5*time.Millisecond)
+
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, []time.Duration{time.Minute, time.Minute, time.Minute, 0}, maxAges[:4])
+}
+
+func ptr[T any](v T) *T { return &v }

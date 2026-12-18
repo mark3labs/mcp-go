@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 
 	"github.com/mark3labs/mcp-go/client/transport"
 	"github.com/mark3labs/mcp-go/mcp"
@@ -55,8 +56,9 @@ func (c *Client) ListEventsByPage(
 	if err != nil {
 		return nil, err
 	}
-	result.Events = c.withoutInvalidHeaderEvents(ctx, result.Events)
-	c.rememberEvents(gen, result.Events)
+	var invalid []string
+	result.Events, invalid = c.withoutInvalidHeaderEvents(ctx, result.Events)
+	c.rememberEvents(gen, result.Events, invalid)
 	return result, nil
 }
 
@@ -102,9 +104,9 @@ func (c *Client) ListEvents(
 //
 // On Streamable HTTP with protocol version 2026-07-28 or later, PollEvents
 // sends the headers the event type's x-mcp-header annotations require, from
-// the descriptor [Client.ListEvents] cached. It lists the event types first
-// when the descriptor is not cached, such as after
-// notifications/events/list_changed.
+// the descriptor [Client.ListEvents] cached. When the descriptor is not
+// cached, such as after notifications/events/list_changed, it lists the event
+// types first with the request's headers and uses the descriptor listed.
 //
 // Errors defined by SEP-3415, such as NOT_FOUND or FORBIDDEN, are returned
 // as *mcp.EventsError.
@@ -115,12 +117,31 @@ func (c *Client) PollEvents(
 	if err := c.requireEvents(); err != nil {
 		return nil, err
 	}
-	if c.eventsNeedHeaders() && !c.knowsEvent(request.Params.Name) {
-		if _, err := c.ListEvents(ctx, mcp.ListEventsRequest{}); err != nil {
-			return nil, err
+	header := outboundHeader(request.Header, request.Method)
+	if c.eventsNeedHeaders() {
+		descriptor, ok := c.cachedEvent(request.Params.Name)
+		if !ok {
+			listed, err := c.ListEvents(ctx, mcp.ListEventsRequest{Header: request.Header})
+			if err != nil {
+				return nil, err
+			}
+			descriptor, ok = findEvent(listed.Events, request.Params.Name)
+		}
+		if ok {
+			encoded, err := json.Marshal(request.Params)
+			if err != nil {
+				return nil, fmt.Errorf("failed to marshal events/poll params: %w", err)
+			}
+			if header == nil {
+				header = http.Header{}
+			}
+			bindings := mcp.ExtractSchemaParamHeaderBindings(descriptor.InputSchema)
+			for name, value := range mcp.GenerateParamHeadersWithBindings(bindings, encoded) {
+				header.Set(name, value)
+			}
 		}
 	}
-	response, err := c.sendRequest(ctx, string(mcp.MethodEventsPoll), request.Params, outboundHeader(request.Header, request.Method))
+	response, err := c.sendRequest(ctx, string(mcp.MethodEventsPoll), request.Params, header)
 	if err != nil {
 		return nil, err
 	}
@@ -133,21 +154,22 @@ func (c *Client) PollEvents(
 
 // withoutInvalidHeaderEvents drops the event types whose x-mcp-header
 // annotations break the constraints of SEP-2243, on Streamable HTTP
-// connections, and forgets them so no header is mirrored from them.
-func (c *Client) withoutInvalidHeaderEvents(ctx context.Context, events []mcp.EventDescriptor) []mcp.EventDescriptor {
+// connections, and returns their names for the cache to forget.
+func (c *Client) withoutInvalidHeaderEvents(ctx context.Context, events []mcp.EventDescriptor) ([]mcp.EventDescriptor, []string) {
 	if !c.eventsNeedHeaders() {
-		return events
+		return events, nil
 	}
 	valid := make([]mcp.EventDescriptor, 0, len(events))
+	var invalid []string
 	for _, event := range events {
 		if err := mcp.ValidateSchemaParamHeaderAnnotations(event.InputSchema); err != nil {
 			slog.WarnContext(ctx, "mcp: excluding an event type with invalid x-mcp-header annotations", "event", event.Name, "err", err)
-			c.forgetEvent(event.Name)
+			invalid = append(invalid, event.Name)
 			continue
 		}
 		valid = append(valid, event)
 	}
-	return valid
+	return valid, invalid
 }
 
 // eventsNeedHeaders reports whether events/poll requests carry x-mcp-header
@@ -161,10 +183,24 @@ func (c *Client) eventsNeedHeaders() bool {
 }
 
 func (c *Client) knowsEvent(name string) bool {
+	_, ok := c.cachedEvent(name)
+	return ok
+}
+
+func (c *Client) cachedEvent(name string) (mcp.EventDescriptor, bool) {
 	c.eventsMu.RLock()
 	defer c.eventsMu.RUnlock()
-	_, ok := c.knownEvents[name]
-	return ok
+	event, ok := c.knownEvents[name]
+	return event, ok
+}
+
+func findEvent(events []mcp.EventDescriptor, name string) (mcp.EventDescriptor, bool) {
+	for _, event := range events {
+		if event.Name == name {
+			return event, true
+		}
+	}
+	return mcp.EventDescriptor{}, false
 }
 
 func (c *Client) eventsGeneration() uint64 {
@@ -173,15 +209,18 @@ func (c *Client) eventsGeneration() uint64 {
 	return c.eventsGen
 }
 
-// rememberEvents caches listed descriptors, unless the cache was invalidated
-// since gen was read.
-func (c *Client) rememberEvents(gen uint64, events []mcp.EventDescriptor) {
-	if len(events) == 0 {
-		return
-	}
+// rememberEvents caches listed descriptors and forgets the invalid ones,
+// unless the cache was invalidated since gen was read.
+func (c *Client) rememberEvents(gen uint64, events []mcp.EventDescriptor, invalid []string) {
 	c.eventsMu.Lock()
 	defer c.eventsMu.Unlock()
 	if c.eventsGen != gen {
+		return
+	}
+	for _, name := range invalid {
+		delete(c.knownEvents, name)
+	}
+	if len(events) == 0 {
 		return
 	}
 	if c.knownEvents == nil {
@@ -214,12 +253,6 @@ func (c *Client) forgetEvents() {
 	defer c.eventsMu.Unlock()
 	c.knownEvents = nil
 	c.eventsGen++
-}
-
-func (c *Client) forgetEvent(name string) {
-	c.eventsMu.Lock()
-	defer c.eventsMu.Unlock()
-	delete(c.knownEvents, name)
 }
 
 // eventHeaderBindings returns the x-mcp-header bindings of the cached event
