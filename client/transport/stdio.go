@@ -303,6 +303,7 @@ func (c *Stdio) spawnCommand(ctx context.Context) error {
 	if c.cmdFunc == nil {
 		cmd = exec.CommandContext(ctx, c.command, c.args...)
 		cmd.Env = append(os.Environ(), c.env...)
+		detachProcessGroup(cmd)
 	} else if cmd, err = c.cmdFunc(ctx, c.command, c.env, c.args); err != nil {
 		return err
 	}
@@ -433,6 +434,8 @@ func (c *Stdio) isClosed() bool {
 }
 
 // Close shuts down the stdio client, closing the stdin pipe and waiting for the subprocess to exit.
+// On Unix the default child leads its own process group. If it does not exit on stdin EOF, Close
+// signals that group, so a wrapper cannot leave the real server running after Wait returns.
 // Returns an error if there are issues closing stdin or waiting for the subprocess to terminate.
 // Safe to call multiple times and concurrently with readResponses calling closeDone().
 func (c *Stdio) Close() error {
@@ -457,21 +460,49 @@ func (c *Stdio) Close() error {
 				closeErr = fmt.Errorf("failed to close stdin: %w", err)
 			}
 		}
-		if c.stderr != nil {
+		// Stderr stays open while a child is still shutting down. Signaling
+		// the process group kills grandchildren first; a shell then writes
+		// "Terminated" to stderr, and a closed pipe turns that write into
+		// SIGPIPE, which kills the shell before a SIGTERM trap can exit 0.
+		// Wait closes the pipe when it reaps the child, so a second Close
+		// here is ErrClosed and is not a failure. With no child, close now.
+		if c.cmd != nil {
+			defer func() {
+				if c.stderr == nil {
+					return
+				}
+				if err := c.stderr.Close(); err != nil && !errors.Is(err, os.ErrClosed) && closeErr == nil {
+					closeErr = fmt.Errorf("failed to close stderr: %w", err)
+				}
+			}()
+		} else if c.stderr != nil {
 			if err := c.stderr.Close(); err != nil && closeErr == nil {
 				closeErr = fmt.Errorf("failed to close stderr: %w", err)
 			}
 		}
 		if c.cmd != nil {
+			// Captured before Wait reaps the child. A non-leader yields 0,
+			// and signals stay on the direct pid.
+			pgid := leaderProcessGroup(c.cmd)
 			waitErrCh := make(chan error, 1)
 			go func() {
 				waitErrCh <- c.cmd.Wait()
 			}()
 
+			recordReap := func(signaledTerm bool) {
+				if err := reapProcessGroup(pgid, signaledTerm); err != nil && closeErr == nil {
+					closeErr = fmt.Errorf("failed to kill process group: %w", err)
+				}
+			}
+
 			if err, done := waitForProcessExit(waitErrCh, gracefulShutdownTimeout); done {
 				if err != nil && closeErr == nil {
 					closeErr = err
 				}
+				// The leader can exit on EOF, or on a signal from elsewhere,
+				// while a grandchild keeps running. reap sends nothing when
+				// the group is already empty.
+				recordReap(false)
 				return
 			}
 
@@ -486,7 +517,7 @@ func (c *Stdio) Close() error {
 					}
 					forceKilled = true
 				} else {
-					_ = c.cmd.Process.Signal(syscall.SIGTERM)
+					_ = signalChild(c.cmd, pgid, syscall.SIGTERM)
 				}
 			}
 
@@ -494,6 +525,9 @@ func (c *Stdio) Close() error {
 				if err != nil && closeErr == nil {
 					closeErr = err
 				}
+				// A wrapper dies on SIGTERM while its grandchild ignores it.
+				// Wait has returned, so the SIGKILL below would be skipped.
+				recordReap(true)
 				return
 			}
 
@@ -505,7 +539,7 @@ func (c *Stdio) Close() error {
 			}
 
 			if c.cmd.Process != nil {
-				if err := c.cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) && closeErr == nil {
+				if err := signalChild(c.cmd, pgid, syscall.SIGKILL); err != nil && !errors.Is(err, os.ErrProcessDone) && closeErr == nil {
 					closeErr = fmt.Errorf("failed to kill process: %w", err)
 				}
 			}
@@ -517,6 +551,7 @@ func (c *Stdio) Close() error {
 			} else if closeErr == nil {
 				closeErr = ErrChildShutdownTimeout
 			}
+			recordReap(true)
 		}
 	})
 	return closeErr
