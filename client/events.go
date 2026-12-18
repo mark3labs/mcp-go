@@ -106,7 +106,7 @@ func (c *Client) ListEvents(
 // sends the headers the event type's x-mcp-header annotations require, from
 // the descriptor [Client.ListEvents] cached. When the descriptor is not
 // cached, such as after notifications/events/list_changed, it lists the event
-// types first with the request's headers and uses the descriptor listed.
+// types first with the poll's outbound headers and uses the descriptor listed.
 //
 // Errors defined by SEP-3415, such as NOT_FOUND or FORBIDDEN, are returned
 // as *mcp.EventsError.
@@ -121,7 +121,7 @@ func (c *Client) PollEvents(
 	if c.eventsNeedHeaders() {
 		descriptor, ok := c.cachedEvent(request.Params.Name)
 		if !ok {
-			listed, err := c.ListEvents(ctx, mcp.ListEventsRequest{Header: request.Header})
+			listed, err := c.ListEvents(ctx, mcp.ListEventsRequest{Header: header})
 			if err != nil {
 				return nil, err
 			}
@@ -132,6 +132,7 @@ func (c *Client) PollEvents(
 			if err != nil {
 				return nil, fmt.Errorf("failed to marshal events/poll params: %w", err)
 			}
+			header = header.Clone()
 			if header == nil {
 				header = http.Header{}
 			}
