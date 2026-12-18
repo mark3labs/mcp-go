@@ -60,6 +60,8 @@ type Stdio struct {
 	ctxMu            sync.RWMutex
 	logger           *slog.Logger
 	started          bool
+	starting         bool          // guarded by startedMu
+	startDone        chan struct{} // guarded by startedMu
 	startedMu        sync.Mutex
 	resourcesReady   bool // guarded by startedMu
 }
@@ -247,29 +249,66 @@ func NewIO(input io.Reader, output io.WriteCloser, logging io.ReadCloser) *Stdio
 }
 
 func (c *Stdio) Start(ctx context.Context) error {
-	c.startedMu.Lock()
-	select {
-	case <-c.done:
+	for {
+		c.startedMu.Lock()
+		select {
+		case <-c.done:
+			c.startedMu.Unlock()
+			return ErrTransportClosed
+		default:
+		}
+		if c.started {
+			c.startedMu.Unlock()
+			return nil
+		}
+		// A concurrent Start is still spawning the subprocess: wait for
+		// it instead of returning before the transport is usable, and
+		// honor our own context and Close while waiting.
+		if c.starting {
+			startDone := c.startDone
+			c.startedMu.Unlock()
+			select {
+			case <-startDone:
+				// Both channels may be ready if ctx was canceled
+				// right as the concurrent Start finished; select
+				// picks randomly, so re-check ctx before looping.
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				continue
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-c.done:
+				return ErrTransportClosed
+			}
+		}
+		c.starting = true
+		c.startDone = make(chan struct{})
 		c.startedMu.Unlock()
-		return ErrTransportClosed
-	default:
-	}
-	if c.started {
-		c.startedMu.Unlock()
-		return nil
-	}
-	c.started = true
-	c.startedMu.Unlock()
 
+		err := c.start(ctx)
+
+		c.startedMu.Lock()
+		if err == nil {
+			c.started = true
+		}
+		c.starting = false
+		close(c.startDone)
+		c.startedMu.Unlock()
+		return err
+	}
+}
+
+// start spawns the subprocess and starts the response reader. It runs as
+// the single owner of a Start attempt; concurrent Start callers wait in
+// Start until it returns.
+func (c *Stdio) start(ctx context.Context) error {
 	// Store the context for use in request handling
 	c.ctxMu.Lock()
 	c.ctx = ctx
 	c.ctxMu.Unlock()
 
 	if err := c.spawnCommand(ctx); err != nil {
-		c.startedMu.Lock()
-		c.started = false
-		c.startedMu.Unlock()
 		return err
 	}
 	select {
@@ -659,7 +698,8 @@ func (c *Stdio) SendRequest(
 	default:
 	}
 
-	if c.stdin == nil {
+	stdin := c.stdinWriter()
+	if stdin == nil {
 		return nil, fmt.Errorf("stdio client not started")
 	}
 
@@ -688,7 +728,7 @@ func (c *Stdio) SendRequest(
 	// SendRequest/SendNotification/sendResponse calls cannot interleave
 	// JSON-RPC lines on the subprocess's stdin.
 	c.stdinMu.Lock()
-	_, err = c.stdin.Write(requestBytes)
+	_, err = stdin.Write(requestBytes)
 	c.stdinMu.Unlock()
 	if err != nil {
 		deleteResponseChan()
@@ -727,7 +767,8 @@ func (c *Stdio) SendNotification(
 	default:
 	}
 
-	if c.stdin == nil {
+	stdin := c.stdinWriter()
+	if stdin == nil {
 		return fmt.Errorf("stdio client not started")
 	}
 
@@ -738,7 +779,7 @@ func (c *Stdio) SendNotification(
 	notificationBytes = append(notificationBytes, '\n')
 
 	c.stdinMu.Lock()
-	_, err = c.stdin.Write(notificationBytes)
+	_, err = stdin.Write(notificationBytes)
 	c.stdinMu.Unlock()
 	if err != nil {
 		return fmt.Errorf("failed to write notification: %w", err)
@@ -819,12 +860,16 @@ func (c *Stdio) sendResponse(response JSONRPCResponse) {
 	}
 	responseBytes = append(responseBytes, '\n')
 
+	stdin := c.stdinWriter()
+	if stdin == nil {
+		return
+	}
 	c.stdinMu.Lock()
 	if c.isClosed() {
 		c.stdinMu.Unlock()
 		return
 	}
-	_, err = c.stdin.Write(responseBytes)
+	_, err = stdin.Write(responseBytes)
 	c.stdinMu.Unlock()
 	if err != nil && !c.isClosed() {
 		c.logger.Error("Error writing response", "err", err)
@@ -839,8 +884,19 @@ func (c *Stdio) sendResponse(response JSONRPCResponse) {
 // recent output; older output is dropped once the buffer is full. To capture
 // the full, real-time stream, use WithCommandStderrWriter instead.
 func (c *Stdio) Stderr() io.Reader {
+	c.startedMu.Lock()
+	defer c.startedMu.Unlock()
 	if c.stderrRing != nil {
 		return c.stderrRing
 	}
 	return c.stderr
+}
+
+// stdinWriter returns the subprocess stdin pipe published by spawnCommand,
+// or nil if the transport has not started yet. spawnCommand publishes the
+// pipe under startedMu, so reads must hold it too.
+func (c *Stdio) stdinWriter() io.WriteCloser {
+	c.startedMu.Lock()
+	defer c.startedMu.Unlock()
+	return c.stdin
 }
