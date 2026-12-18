@@ -3176,6 +3176,10 @@ func (s *MCPServer) handleGetTask(
 
 		switch taskCopy.Status {
 		case mcp.TaskStatusCompleted:
+			if raw, ok := storedResult.(json.RawMessage); ok {
+				result.TaskResult = slices.Clone(raw)
+				break
+			}
 			if storedResult != nil {
 				raw, marshalErr := json.Marshal(storedResult)
 				if marshalErr != nil {
@@ -3768,8 +3772,13 @@ func (s *MCPServer) listTasks(ctx context.Context) []mcp.Task {
 
 // completeTaskToolResult checks the tool output before completing the task.
 func (s *MCPServer) completeTaskToolResult(entry *taskEntry, result *mcp.CallToolResult) {
-	if _, err := json.Marshal(result); err != nil {
+	raw, err := json.Marshal(result)
+	if err != nil {
 		s.completeTask(entry, nil, fmt.Errorf("tool result is not JSON-encodable: %w", err))
+		return
+	}
+	if entry.modernTask {
+		s.completeTask(entry, json.RawMessage(raw), nil)
 		return
 	}
 	s.completeTask(entry, result, nil)
