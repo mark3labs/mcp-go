@@ -105,6 +105,7 @@ MCP Go handles all the complex protocol details and server management, so you ca
   - [Request Hooks](#request-hooks)
   - [Tool Handler Middleware](#tool-handler-middleware)
   - [Regenerating Server Code](#regenerating-server-code)
+  - [Events](#events)
 
 ## Installation
 
@@ -1135,3 +1136,64 @@ When returning completion results:
 - Maximum 100 items per response
 - Use `Total` to indicate the total number of available matches
 - Use `HasMore` to signal if additional results exist beyond the returned values
+
+### Events
+
+mcp-go supports the [Events extension](https://github.com/modelcontextprotocol/ext-events/blob/main/specification/beta/events/events.mdx) (SEP-3415, `io.modelcontextprotocol/events`) for clients and servers speaking protocol version 2026-07-28. A server lists event types with `events/list`, and a client reads their occurrences with `events/poll`. Push and webhook delivery are not implemented yet.
+
+An event type either reads its events from the upstream since a cursor (`Check`), or is emit-only and fed with `EmitEvent`, in which case poll clients read a bounded in-memory buffer. A `Check` whose upstream cannot resume from a cursor sets `NoReplay`: the server then keeps the events each check returns in a buffer per subscription, so every client polling it gets them with its own cursor:
+
+```go
+s := server.NewMCPServer("inbox", "1.0.0", server.WithEvents(server.EventsOptions{ListChanged: true}))
+
+s.AddEvent(server.ServerEvent{
+    Event: mcp.EventDescriptor{
+        Name:        "email.received",
+        Description: "Fires when a new email arrives",
+        InputSchema: json.RawMessage(`{"type":"object","properties":{"from":{"type":"string"}}}`),
+    },
+    // A Check that resumes from a cursor: the upstream has replay.
+    Check: func(ctx context.Context, req server.EventCheckRequest) (*server.EventResult, error) {
+        // Return the events since req.Cursor and the cursor to resume from.
+        return &server.EventResult{Cursor: &historyID}, nil
+    },
+})
+
+s.AddEvent(server.ServerEvent{
+    Event:    mcp.EventDescriptor{Name: "chat.message", Description: "A new chat message"},
+    NoReplay: true,
+    Check: func(ctx context.Context, req server.EventCheckRequest) (*server.EventResult, error) {
+        // Return the events since the previous check for req.SubscriptionID.
+        return &server.EventResult{Events: newMessages(req.SubscriptionID)}, nil
+    },
+})
+
+s.AddEvent(server.ServerEvent{Event: mcp.EventDescriptor{Name: "incident.created", Description: "A new incident"}})
+_ = s.EmitEvent(ctx, "incident.created", server.EventInput{Data: map[string]any{"id": "INC-1"}})
+```
+
+Poll subscriptions are leased per principal (`EventsOptions.GetPrincipal`), event name and arguments, and `OnSubscribe` runs once per lease, so it is where a principal's permission is checked; a server that authenticates its callers must set `GetPrincipal`, since without it every caller shares one subscription. To revoke access later, return `FORBIDDEN` from `Check` or call `TerminateEvent`, which answers the subscription's next poll with the error. `EventsOptions.MaxPollSubscriptions` caps live poll subscriptions (default 1024). With `GetPrincipal`, `EventsOptions.MaxPollSubscriptionsPerPrincipal` caps one principal's subscriptions, and callers without a principal share one such allowance; it defaults to a quarter of `MaxPollSubscriptions`, at least one. A poll beyond either limit gets `RESOURCE_EXHAUSTED`.
+
+On the client, `SubscribeToEvent` picks the delivery mode, runs the poll loop at the interval the server suggests, tracks the cursor and drops duplicates:
+
+```go
+sub, err := c.SubscribeToEvent(ctx, client.EventSubscriptionOptions{
+    Name:      "incident.created",
+    Arguments: map[string]any{"severity": "P1"},
+})
+if err != nil {
+    return err
+}
+defer sub.Close()
+for event := range sub.Events() {
+    if err := handle(event); err != nil {
+        return err
+    }
+    // Persist sub.Cursor() after successful handling to resume after a restart.
+}
+if err := sub.Err(); err != nil {
+    return err
+}
+```
+
+`SubscribeToEvent` retries `RESOURCE_EXHAUSTED` with backoff, and on a header mismatch lists the event types again and retries once with the headers the current schema needs. `ListEvents` and `PollEvents` give access to the requests themselves.

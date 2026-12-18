@@ -219,6 +219,8 @@ func (e *JSONRPCErrorDetails) AsError() error {
 			Version:   data.Requested,
 			Supported: data.Supported,
 		}
+	case NOT_FOUND, FORBIDDEN, RESOURCE_EXHAUSTED, UNSUPPORTED, CALLBACK_ENDPOINT_ERROR:
+		return eventsErrorFromDetails(e)
 	case URL_ELICITATION_REQUIRED:
 		// Attempt to reconstruct URLElicitationRequiredError from Data
 		if e.Data != nil {

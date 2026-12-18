@@ -104,7 +104,7 @@ func (c *compiledSchemaCache) lookupOrCompile(toolName string, schemaJSON []byte
 		return entry.compiled, entry.compileErr
 	}
 
-	compiled, compileErr := compileSchema(toolName, schemaJSON)
+	compiled, compileErr := compileSchema("tool", toolName, schemaJSON)
 	perName[digest] = &cachedToolSchema{
 		compiled:   compiled,
 		compileErr: compileErr,
@@ -199,24 +199,25 @@ func schemaJSONFor(tool mcp.Tool) ([]byte, bool) {
 	return data, true
 }
 
-// compileSchema parses a JSON Schema document and compiles it for the given
-// tool. The schema is registered against an opaque virtual URL so that
-// "$ref" resolution works without touching the filesystem or network.
-func compileSchema(toolName string, schemaJSON []byte) (*jsonschema.Schema, error) {
+// compileSchema parses a JSON Schema document and compiles it as the input
+// schema of the named tool or event type (kind is "tool" or "event"). The
+// schema is registered against an opaque virtual URL so that "$ref"
+// resolution works without touching the filesystem or network.
+func compileSchema(kind, name string, schemaJSON []byte) (*jsonschema.Schema, error) {
 	doc, err := jsonschema.UnmarshalJSON(bytes.NewReader(schemaJSON))
 	if err != nil {
-		return nil, fmt.Errorf("decode tool %q input schema: %w", toolName, err)
+		return nil, fmt.Errorf("decode %s %q input schema: %w", kind, name, err)
 	}
 	// The name is escaped so that characters such as '#' and '%' cannot change
 	// how the URL is parsed.
-	resourceURL := fmt.Sprintf("mem:///mcp-go/tools/%s/input-schema.json", url.PathEscape(toolName))
+	resourceURL := fmt.Sprintf("mem:///mcp-go/%ss/%s/input-schema.json", kind, url.PathEscape(name))
 	c := jsonschema.NewCompiler()
 	if err := c.AddResource(resourceURL, doc); err != nil {
-		return nil, fmt.Errorf("register tool %q input schema: %w", toolName, err)
+		return nil, fmt.Errorf("register %s %q input schema: %w", kind, name, err)
 	}
 	compiled, err := c.Compile(resourceURL)
 	if err != nil {
-		return nil, fmt.Errorf("compile tool %q input schema: %w", toolName, err)
+		return nil, fmt.Errorf("compile %s %q input schema: %w", kind, name, err)
 	}
 	return compiled, nil
 }
