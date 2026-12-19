@@ -17,7 +17,7 @@ func TestServerStartAfterCloseReturnsError(t *testing.T) {
 		srv := mcptest.NewUnstartedServer(t)
 		srv.Close()
 
-		require.ErrorContains(t, srv.Start(t.Context()), "closed")
+		require.ErrorIs(t, srv.Start(t.Context()), mcptest.ErrServerClosed)
 		require.Nil(t, srv.Client())
 	})
 
@@ -26,7 +26,7 @@ func TestServerStartAfterCloseReturnsError(t *testing.T) {
 		require.NoError(t, err)
 		srv.Close()
 
-		require.ErrorContains(t, srv.Start(t.Context()), "closed")
+		require.ErrorIs(t, srv.Start(t.Context()), mcptest.ErrServerClosed)
 		require.Nil(t, srv.Client())
 	})
 
@@ -36,7 +36,7 @@ func TestServerStartAfterCloseReturnsError(t *testing.T) {
 		srv := mcptest.NewUnstartedServer(t)
 		require.Error(t, srv.Start(ctx))
 
-		require.ErrorContains(t, srv.Start(t.Context()), "closed")
+		require.ErrorIs(t, srv.Start(t.Context()), mcptest.ErrServerClosed)
 		require.Nil(t, srv.Client())
 	})
 }
@@ -52,7 +52,7 @@ func TestServerSecondStartLeavesFirstRunning(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
-	require.ErrorContains(t, srv.Start(ctx), "already started")
+	require.ErrorIs(t, srv.Start(ctx), mcptest.ErrServerStarted)
 
 	require.Same(t, first, srv.Client())
 	tools, err := first.ListTools(t.Context(), mcp.ListToolsRequest{})
@@ -79,7 +79,7 @@ func TestServerConcurrentStartStartsOnce(t *testing.T) {
 			started++
 			continue
 		}
-		require.ErrorContains(t, err, "already started")
+		require.ErrorIs(t, err, mcptest.ErrServerStarted)
 	}
 	require.Equal(t, 1, started)
 
@@ -96,6 +96,66 @@ func TestServerCloseDuringStart(t *testing.T) {
 		wg.Wait()
 
 		srv.Close()
-		require.ErrorContains(t, srv.Start(t.Context()), "closed")
+		require.ErrorIs(t, srv.Start(t.Context()), mcptest.ErrServerClosed)
 	}
+}
+
+func TestServerConfigurationAfterStartOrClosePanics(t *testing.T) {
+	methods := []struct {
+		name string
+		call func(*mcptest.Server)
+	}{
+		{"AddTools", func(s *mcptest.Server) { s.AddTools(server.ServerTool{Tool: mcp.NewTool("late")}) }},
+		{"AddTool", func(s *mcptest.Server) { s.AddTool(mcp.NewTool("late"), helloWorldHandler) }},
+		{"AddPrompt", func(s *mcptest.Server) { s.AddPrompt(mcp.NewPrompt("late"), nil) }},
+		{"AddPrompts", func(s *mcptest.Server) { s.AddPrompts(server.ServerPrompt{Prompt: mcp.NewPrompt("late")}) }},
+		{"AddResource", func(s *mcptest.Server) { s.AddResource(mcp.NewResource("test://late", "late"), nil) }},
+		{"AddResources", func(s *mcptest.Server) {
+			s.AddResources(server.ServerResource{Resource: mcp.NewResource("test://late", "late")})
+		}},
+		{"AddResourceTemplate", func(s *mcptest.Server) {
+			s.AddResourceTemplate(mcp.NewResourceTemplate("test://late/{id}", "late"), nil)
+		}},
+		{"AddResourceTemplates", func(s *mcptest.Server) {
+			s.AddResourceTemplates(server.ServerResourceTemplate{Template: mcp.NewResourceTemplate("test://late/{id}", "late")})
+		}},
+		{"AddServerOptions", func(s *mcptest.Server) { s.AddServerOptions(server.WithRecovery()) }},
+		{"SetClientInfo", func(s *mcptest.Server) { s.SetClientInfo(mcp.Implementation{Name: "late"}) }},
+		{"SetSamplingHandler", func(s *mcptest.Server) { s.SetSamplingHandler(nil) }},
+		{"SetElicitationHandler", func(s *mcptest.Server) { s.SetElicitationHandler(nil) }},
+		{"SetRootsHandler", func(s *mcptest.Server) { s.SetRootsHandler(nil) }},
+	}
+	states := []struct {
+		name    string
+		prepare func(*testing.T, *mcptest.Server)
+	}{
+		{"Start", func(t *testing.T, s *mcptest.Server) { require.NoError(t, s.Start(t.Context())) }},
+		{"Close", func(_ *testing.T, s *mcptest.Server) { s.Close() }},
+	}
+
+	for _, state := range states {
+		for _, method := range methods {
+			t.Run(method.name+" after "+state.name, func(t *testing.T) {
+				srv := mcptest.NewUnstartedServer(t)
+				state.prepare(t, srv)
+
+				want := "mcptest: " + method.name + " called after " + state.name + "; configure the server before starting it"
+				require.PanicsWithValue(t, want, func() { method.call(srv) })
+			})
+		}
+	}
+}
+
+func TestServerIsClosedWhenItsTestEnds(t *testing.T) {
+	var started, unstarted *mcptest.Server
+	t.Run("subtest that does not call Close", func(t *testing.T) {
+		var err error
+		started, err = mcptest.NewServer(t)
+		require.NoError(t, err)
+		unstarted = mcptest.NewUnstartedServer(t)
+	})
+
+	require.Nil(t, started.Client(), "the server was still running after its test ended")
+	require.ErrorIs(t, started.Start(t.Context()), mcptest.ErrServerClosed)
+	require.ErrorIs(t, unstarted.Start(t.Context()), mcptest.ErrServerClosed)
 }

@@ -1,8 +1,14 @@
 package mcptest
 
 import (
+	"context"
+	"fmt"
 	"sync"
 	"testing"
+	"time"
+
+	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/stretchr/testify/require"
 )
 
 // The server error logger writes to logBuffer from the server goroutine
@@ -28,4 +34,50 @@ func TestLogBufferConcurrentReadWrite(t *testing.T) {
 		})
 	}
 	wg.Wait()
+}
+
+func TestCloseReportsHandlerThatIgnoresItsContext(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+
+	srv := NewUnstartedServer(t)
+	srv.AddTool(mcp.NewTool("stuck"), func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		close(entered)
+		<-release
+		return mcp.NewToolResultText("done"), nil
+	})
+	var reported []string
+	srv.errorf = func(format string, args ...any) {
+		reported = append(reported, fmt.Sprintf(format, args...))
+	}
+	srv.closeTimeout = 50 * time.Millisecond
+	require.NoError(t, srv.Start(t.Context()))
+
+	c := srv.Client()
+	go func() {
+		var req mcp.CallToolRequest
+		req.Params.Name = "stuck"
+		_, _ = c.CallTool(t.Context(), req)
+	}()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the handler was not called")
+	}
+
+	closed := make(chan struct{})
+	go func() {
+		defer close(closed)
+		srv.Close()
+	}()
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close kept waiting for a handler that ignores its context")
+	}
+
+	require.Len(t, reported, 1)
+	require.Contains(t, reported[0], t.Name())
+	require.Contains(t, reported[0], "did not stop within 50ms of Close")
 }
