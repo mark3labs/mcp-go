@@ -370,6 +370,13 @@ func (s *StreamableHTTPServer) serveListeningStream(w HTTPResponseWriter, r *HTT
 func (s *StreamableHTTPServer) handleResumeGet(w HTTPResponseWriter, r *HTTPRequest, lastEventID string) {
 	sessionID := r.header().Get(HeaderKeySessionID)
 
+	// Ownership is enforced before the event store is touched, so a caller
+	// that does not own the session cannot probe or replay its events.
+	if s.sessionOwner != nil && !s.sessionOwnedBy(r, s.resolveSessionIdManager(r), sessionID) {
+		writeHTTPError(w, "Invalid session ID", http.StatusNotFound)
+		return
+	}
+
 	// Probe the store to locate the stream (and reject IDs this session does
 	// not own) before writing any response bytes. The events themselves are
 	// replayed by a second, authoritative scan once the stream is locked, so

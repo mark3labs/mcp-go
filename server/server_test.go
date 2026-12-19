@@ -1551,6 +1551,25 @@ func TestMCPServer_HandleInvalidMessages(t *testing.T) {
 	}
 }
 
+func TestMCPServer_HandleMessage_DoesNotAnswerErrorResponse(t *testing.T) {
+	server := NewMCPServer("test-server", "1.0.0")
+
+	// A client that cannot serve a server-initiated request (for example a
+	// keep-alive ping) answers it with a JSON-RPC error response.
+	response := server.HandleMessage(t.Context(), []byte(
+		`{"jsonrpc":"2.0","id":7,"error":{"code":-32601,"message":"Method not found"}}`,
+	))
+
+	assert.Nil(t, response, "a JSON-RPC response must not be answered")
+
+	// A request stays a request when it carries an extra "error" member.
+	response = server.HandleMessage(t.Context(), []byte(
+		`{"jsonrpc":"2.0","id":8,"method":"ping","error":true}`,
+	))
+	_, ok := response.(mcp.JSONRPCResponse)
+	assert.True(t, ok, "expected a ping result, got %T", response)
+}
+
 func TestMCPServer_HandleUndefinedHandlers(t *testing.T) {
 	var errs []error
 	type beforeResult struct {
@@ -4330,7 +4349,7 @@ func TestMCPServer_Complete(t *testing.T) {
 		assert.Equal(t, mcp.JSONRPCError{
 			JSONRPC: mcp.JSONRPC_VERSION,
 			ID:      mcp.NewRequestId(float64(1)),
-			Error:   mcp.NewJSONRPCErrorDetails(mcp.INVALID_REQUEST, "unparsable completion/complete request: unknown reference type: ref/invalid", nil),
+			Error:   mcp.NewJSONRPCErrorDetails(mcp.INVALID_PARAMS, "unparsable completion/complete request: unknown reference type: ref/invalid", nil),
 		}, response)
 	})
 
@@ -4493,6 +4512,46 @@ func TestMCPServer_Complete(t *testing.T) {
 					Completion: mcp.Completion{
 						Values:  []string{"cursor", "code"},
 						Total:   10,
+						HasMore: true,
+					},
+				},
+			}, response)
+		})
+
+		t.Run("More than 100 values", func(t *testing.T) {
+			values := make([]string, 150)
+			for i := range values {
+				values[i] = fmt.Sprintf("value-%d", i)
+			}
+			server := NewMCPServer("test-server", "1.0.0",
+				WithCompletions(),
+				WithPromptCompletionProvider(
+					promptCompletionProviderFunc(func(
+						ctx context.Context,
+						promptName string,
+						argument mcp.CompleteArgument,
+						context mcp.CompleteContext,
+					) (*mcp.Completion, error) {
+						return &mcp.Completion{Values: values}, nil
+					}),
+				),
+			)
+			response := server.HandleMessage(t.Context(), []byte(`{
+				"jsonrpc": "2.0",
+				"id": 1,
+				"method": "completion/complete",
+				"params": {
+					"ref": {"type": "ref/prompt", "name": "code_review"},
+					"argument": {"name": "language", "value": ""}
+				}
+			}`))
+			assert.Equal(t, mcp.JSONRPCResponse{
+				JSONRPC: mcp.JSONRPC_VERSION,
+				ID:      mcp.NewRequestId(float64(1)),
+				Result: mcp.CompleteResult{
+					Completion: mcp.Completion{
+						Values:  values[:100],
+						Total:   150,
 						HasMore: true,
 					},
 				},
