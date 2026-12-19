@@ -4,6 +4,7 @@ package mcptest
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -43,9 +44,28 @@ type Server struct {
 	transport transport.Interface
 	client    *client.Client
 
-	wg        sync.WaitGroup
-	closeOnce sync.Once
+	wg sync.WaitGroup
+
+	// mu guards state. Start and Close hold it for their whole run, so
+	// they never overlap and each sees the state the other left.
+	mu    sync.Mutex
+	state serverState
 }
+
+// serverState is where a Server is in its life. It only moves forward:
+// a server is started at most once, and a closed server stays closed.
+type serverState int
+
+const (
+	stateUnstarted serverState = iota
+	stateStarted
+	stateClosed
+)
+
+var (
+	errAlreadyStarted = errors.New("mcptest: server already started")
+	errClosed         = errors.New("mcptest: server is closed")
+)
 
 // syncBuffer is a bytes.Buffer guarded by a mutex. The server error
 // logger writes to it from the server goroutine while the client
@@ -186,10 +206,22 @@ func (s *Server) SetRootsHandler(h client.RootsHandler) {
 
 // Start starts the server in a goroutine. Make sure to defer Close() after Start().
 // When using NewServer(), the returned server is already started.
-// If Start returns an error, it has already cleaned up after itself:
-// the server goroutine, transport, and pipes are shut down, and a
-// later Close() is a no-op.
+// A server can be started once. Start returns an error, and changes
+// nothing, when the server is already started or has been closed.
+// If starting fails, Start has already cleaned up after itself:
+// the server goroutine, transport, and pipes are shut down, the server
+// is closed, and a later Close() is a no-op.
 func (s *Server) Start(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch s.state {
+	case stateStarted:
+		return errAlreadyStarted
+	case stateClosed:
+		return errClosed
+	}
+	s.state = stateStarted
+
 	s.wg.Add(1)
 
 	ctx, s.cancel = context.WithCancel(ctx)
@@ -259,7 +291,7 @@ func (s *Server) Start(ctx context.Context) error {
 	// Use client.Start instead of transport.Start so that bidirectional request
 	// handlers (sampling, elicitation, roots) are registered before the Initialize handshake.
 	if err := s.client.Start(ctx); err != nil {
-		s.Close()
+		s.closeLocked()
 		return fmt.Errorf("client.Start(): %w", err)
 	}
 
@@ -267,7 +299,7 @@ func (s *Server) Start(ctx context.Context) error {
 	initReq.Params.ProtocolVersion = mcp.LATEST_PROTOCOL_VERSION
 	initReq.Params.ClientInfo = s.clientInfo
 	if _, err := s.client.Initialize(ctx, initReq); err != nil {
-		s.Close()
+		s.closeLocked()
 		return fmt.Errorf("client.Initialize(): %w", err)
 	}
 
@@ -276,45 +308,56 @@ func (s *Server) Start(ctx context.Context) error {
 
 // Close stops the server and cleans up resources like temporary directories.
 // It is safe to call Close multiple times, including concurrently and
-// after a failed Start; only the first call does the cleanup.
+// after a failed Start; only the first call does the cleanup. A Close
+// that overlaps a Start waits for it to finish.
 func (s *Server) Close() {
-	s.closeOnce.Do(func() {
-		if s.transport != nil {
-			s.transport.Close()
-			s.transport = nil
-			s.client = nil
-		}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.closeLocked()
+}
 
-		if s.cancel != nil {
-			s.cancel()
-			s.cancel = nil
-		}
+// closeLocked is Close for a caller that holds mu.
+func (s *Server) closeLocked() {
+	if s.state == stateClosed {
+		return
+	}
+	s.state = stateClosed
 
-		// Close the pipes before waiting: the server goroutine may be
-		// blocked writing its response to serverWriter (or reading from
-		// serverReader), and only closing the pipe releases it. Waiting
-		// first can deadlock a failed Start's cleanup.
-		if s.serverWriter != nil {
-			s.serverWriter.Close()
-		}
-		if s.serverReader != nil {
-			s.serverReader.Close()
-		}
-		if s.clientWriter != nil {
-			s.clientWriter.Close()
-		}
-		if s.clientReader != nil {
-			s.clientReader.Close()
-		}
+	if s.transport != nil {
+		s.transport.Close()
+		s.transport = nil
+		s.client = nil
+	}
 
-		// Wait for server goroutine to finish
-		s.wg.Wait()
+	if s.cancel != nil {
+		s.cancel()
+		s.cancel = nil
+	}
 
-		// Clear the pipe fields only after the goroutine is done, so
-		// the assignments cannot race with it.
-		s.serverReader, s.serverWriter = nil, nil
-		s.clientReader, s.clientWriter = nil, nil
-	})
+	// Close the pipes before waiting: the server goroutine may be
+	// blocked writing its response to serverWriter (or reading from
+	// serverReader), and only closing the pipe releases it. Waiting
+	// first can deadlock a failed Start's cleanup.
+	if s.serverWriter != nil {
+		s.serverWriter.Close()
+	}
+	if s.serverReader != nil {
+		s.serverReader.Close()
+	}
+	if s.clientWriter != nil {
+		s.clientWriter.Close()
+	}
+	if s.clientReader != nil {
+		s.clientReader.Close()
+	}
+
+	// Wait for server goroutine to finish
+	s.wg.Wait()
+
+	// Clear the pipe fields only after the goroutine is done, so
+	// the assignments cannot race with it.
+	s.serverReader, s.serverWriter = nil, nil
+	s.clientReader, s.clientWriter = nil, nil
 }
 
 // Client returns an MCP client connected to the server.
