@@ -93,11 +93,13 @@ type inProcessRequest struct {
 	session ClientSession
 	deliver func(mcp.JSONRPCNotification)
 
-	mu       sync.Mutex
-	idle     *sync.Cond
-	pending  []mcp.JSONRPCNotification
-	draining bool
-	ended    bool
+	mu        sync.Mutex
+	progress  *sync.Cond
+	pending   []mcp.JSONRPCNotification
+	accepted  uint64
+	delivered uint64
+	draining  bool
+	ended     bool
 }
 
 // RequestContext returns a context for handling one client message on s and
@@ -107,41 +109,58 @@ type inProcessRequest struct {
 // relate to. deliver is called for one notification at a time, in the order
 // the notifications were sent, on the goroutine of one of the senders. A
 // notification that deliver itself sends is delivered after deliver returns.
-// end returns once every notification accepted before it has been delivered.
-// After end, notifications are queued on the notification channel.
+//
+// end returns once every notification sent before it has been delivered. A
+// notification sent after end while earlier ones are still being delivered
+// joins them and keeps its place in that order. Any other notification sent
+// after end is queued on the notification channel.
 func (s *InProcessSession) RequestContext(ctx context.Context, deliver func(mcp.JSONRPCNotification)) (context.Context, func()) {
 	r := &inProcessRequest{session: s, deliver: deliver}
-	r.idle = sync.NewCond(&r.mu)
+	r.progress = sync.NewCond(&r.mu)
 	return context.WithValue(ctx, inProcessRequestKey{}, r), r.end
 }
 
+// end waits for the notifications accepted so far, not for ones accepted
+// later, so a sender that outlives the request cannot hold the response back.
 func (r *inProcessRequest) end() {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.ended = true
-	for r.draining {
-		r.idle.Wait()
+	for accepted := r.accepted; r.delivered < accepted; {
+		r.progress.Wait()
 	}
 }
 
-// tryDeliver accepts notification for in-order delivery and reports false once
-// the request has ended. When another call is already delivering, that call
-// delivers this notification too and this one returns at once, which is what
-// lets deliver send a notification for the request it is running under.
+// tryDeliver accepts notification for in-order delivery. It reports false
+// once the request has ended and nothing is being delivered. When another
+// call is already delivering, that call delivers this notification too and
+// this one returns at once, which is what lets deliver send a notification
+// for the request it is running under.
 func (r *inProcessRequest) tryDeliver(notification mcp.JSONRPCNotification) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.ended {
+	if r.ended && !r.draining {
 		return false
 	}
 	r.pending = append(r.pending, notification)
+	r.accepted++
 	if r.draining {
 		return true
 	}
 	r.draining = true
+	defer func() { r.draining = false }()
+	r.drain()
+	return true
+}
+
+// drain delivers the pending notifications until none are left. The caller
+// holds mu. When deliver panics, the rest is delivered before the panic
+// continues, so an accepted notification is not dropped.
+func (r *inProcessRequest) drain() {
 	defer func() {
-		r.draining = false
-		r.idle.Broadcast()
+		if len(r.pending) > 0 {
+			r.drain()
+		}
 	}()
 	for len(r.pending) > 0 {
 		next := r.pending[0]
@@ -149,14 +168,17 @@ func (r *inProcessRequest) tryDeliver(notification mcp.JSONRPCNotification) bool
 		r.deliverUnlocked(next)
 	}
 	r.pending = nil
-	return true
 }
 
-// deliverUnlocked calls deliver with mu released and takes it again before
-// returning, also when deliver panics.
+// deliverUnlocked calls deliver with mu released. It takes mu again and
+// counts the delivery before returning, also when deliver panics.
 func (r *inProcessRequest) deliverUnlocked(notification mcp.JSONRPCNotification) {
 	r.mu.Unlock()
-	defer r.mu.Lock()
+	defer func() {
+		r.mu.Lock()
+		r.delivered++
+		r.progress.Broadcast()
+	}()
 	r.deliver(notification)
 }
 
