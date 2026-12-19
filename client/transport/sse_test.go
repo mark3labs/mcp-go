@@ -1136,6 +1136,8 @@ func TestSSE_SendRequest_Unauthorized_StaticToken(t *testing.T) {
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte("event: endpoint\ndata: " + endpointURL + "\n\n"))
 			endpointReceived = true
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
 			return
 		}
 		// Regular request to endpoint - return 401
@@ -1198,6 +1200,8 @@ func TestSSE_SendNotification_Unauthorized_StaticToken(t *testing.T) {
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte("event: endpoint\ndata: " + endpointURL + "\n\n"))
 			endpointReceived = true
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
 			return
 		}
 		// Regular request to endpoint - return 401
