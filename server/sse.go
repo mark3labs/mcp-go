@@ -31,6 +31,7 @@ type sseSession struct {
 	sessionID           string
 	requestID           atomic.Int64
 	notificationChannel chan mcp.JSONRPCNotification
+	notifyFlush         *notificationFlusher // nil until the stream forwards notifications
 	initialized         atomic.Bool
 	loggingLevel        atomic.Value
 	toolsMu             sync.RWMutex // Protects tools.
@@ -581,6 +582,10 @@ func (s *SSEServer) handleSSE(w http.ResponseWriter, r *http.Request) {
 		eventQueue:          make(chan string, 100), // Buffer for events
 		sessionID:           sessionID,
 		notificationChannel: make(chan mcp.JSONRPCNotification, 100),
+		notifyFlush: &notificationFlusher{
+			requests: make(chan chan struct{}),
+			stopped:  make(chan struct{}),
+		},
 	}
 	// Whichever way the stream ends, release the goroutines waiting to
 	// queue a response for it.
@@ -616,18 +621,39 @@ func (s *SSEServer) handleSSE(w http.ResponseWriter, r *http.Request) {
 
 	// Start notification handler for this session
 	go func() {
+		defer close(session.notifyFlush.stopped)
+		queue := func(notification mcp.JSONRPCNotification) bool {
+			eventData, err := json.Marshal(notification)
+			if err == nil {
+				select {
+				case session.eventQueue <- fmt.Sprintf("event: message\ndata: %s\n\n", eventData):
+					// Event queued successfully
+				case <-session.done:
+					return false
+				}
+			}
+			return true
+		}
 		for {
 			select {
 			case notification := <-session.notificationChannel:
-				eventData, err := json.Marshal(notification)
-				if err == nil {
+				if !queue(notification) {
+					return
+				}
+			case done := <-session.notifyFlush.requests:
+				// A response is about to be queued: queue the
+				// notifications its handler sent first.
+				for drained := false; !drained; {
 					select {
-					case session.eventQueue <- fmt.Sprintf("event: message\ndata: %s\n\n", eventData):
-						// Event queued successfully
-					case <-session.done:
-						return
+					case notification := <-session.notificationChannel:
+						if !queue(notification) {
+							return
+						}
+					default:
+						drained = true
 					}
 				}
+				close(done)
 			case <-session.done:
 				return
 			case <-r.Context().Done():
@@ -820,6 +846,7 @@ func (s *SSEServer) handleMessage(w http.ResponseWriter, r *http.Request) {
 		response := s.server.HandleMessage(ctx, rawMessage)
 		// Only send response if there is one (not for notifications)
 		if response != nil {
+			session.notifyFlush.flush()
 			var message string
 			if eventData, err := marshalResponse(response); err != nil {
 				// If there is an error marshalling the response, send a generic error response
