@@ -128,28 +128,45 @@ func TestStreamableHTTPSession_ServerRequestWaitsForQueueRoom(t *testing.T) {
 }
 
 func TestStreamableHTTPSession_ServerRequestStopsWaitingWhenSessionCloses(t *testing.T) {
+	terminate := func(ctx context.Context, srv *StreamableHTTPServer, session *streamableHttpSession) {
+		srv.cleanupSessionState(ctx, session.SessionID())
+	}
+	requireTerminated := func(t *testing.T, err error) {
+		require.ErrorContains(t, err, "was terminated")
+	}
 	closers := []struct {
-		name  string
-		close func(ctx context.Context, srv *StreamableHTTPServer, session *streamableHttpSession)
+		name       string
+		active     bool
+		close      func(ctx context.Context, srv *StreamableHTTPServer, session *streamableHttpSession)
+		requireErr func(t *testing.T, err error)
 	}{
-		{name: "closed", close: func(_ context.Context, _ *StreamableHTTPServer, session *streamableHttpSession) {
-			session.closeDone()
-		}},
-		{name: "terminated", close: func(ctx context.Context, srv *StreamableHTTPServer, session *streamableHttpSession) {
-			srv.cleanupSessionState(ctx, session.SessionID())
-		}},
+		{
+			name:   "closed",
+			active: true,
+			close: func(_ context.Context, _ *StreamableHTTPServer, session *streamableHttpSession) {
+				session.closeDone()
+			},
+			requireErr: func(t *testing.T, err error) {
+				require.ErrorIs(t, err, errSessionClosed)
+			},
+		},
+		{name: "terminated", active: true, close: terminate, requireErr: requireTerminated},
+		{name: "terminated outside activeSessions", close: terminate, requireErr: requireTerminated},
 	}
 	for _, tt := range serverRequestQueueCases() {
 		for _, closer := range closers {
 			t.Run(tt.name+"/"+closer.name, func(t *testing.T) {
 				srv := NewStreamableHTTPServer(NewMCPServer("test-server", "1.0.0"))
 				session := srv.newSession("session-1")
-				srv.activeSessions.Store(session.SessionID(), session)
+				if closer.active {
+					srv.activeSessions.Store(session.SessionID(), session)
+				}
 				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 				defer cancel()
 
 				_, capacity := tt.queue(session)
-				fillServerRequestQueue(t, ctx, tt, session, make(chan error, capacity))
+				queued := make(chan error, capacity)
+				fillServerRequestQueue(t, ctx, tt, session, queued)
 
 				extra := make(chan error, 1)
 				go func() { extra <- tt.send(ctx, session) }()
@@ -158,9 +175,17 @@ func TestStreamableHTTPSession_ServerRequestStopsWaitingWhenSessionCloses(t *tes
 
 				select {
 				case err := <-extra:
-					require.ErrorIs(t, err, errSessionClosed)
+					closer.requireErr(t, err)
 				case <-time.After(time.Second):
 					t.Fatal("request waiting for queue room did not return when the session ended")
+				}
+				for range capacity {
+					select {
+					case err := <-queued:
+						closer.requireErr(t, err)
+					case <-time.After(time.Second):
+						t.Fatal("queued request did not return when the session ended")
+					}
 				}
 			})
 		}
