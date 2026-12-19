@@ -72,7 +72,14 @@ func TestInProcessSession_RequestEndWaitsForAcceptedNotifications(t *testing.T) 
 		got = append(got, n.Method)
 	})
 
-	go func() { _ = srv.SendNotificationToClient(ctx, "notifications/first", nil) }()
+	first := make(chan error, 1)
+	go func() { first <- srv.SendNotificationToClient(ctx, "notifications/first", nil) }()
+	select {
+	case err := <-first:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("send waited for its own delivery")
+	}
 	select {
 	case <-entered:
 	case <-time.After(5 * time.Second):
@@ -110,31 +117,28 @@ func TestInProcessSession_RequestEndWaitsForAcceptedNotifications(t *testing.T) 
 	require.Equal(t, []string{"notifications/first", "notifications/second"}, got)
 }
 
-func TestInProcessSession_RequestDeliversQueuedNotificationAfterPanic(t *testing.T) {
+func TestInProcessSession_RequestEndStopsWaitingWhenContextIsDone(t *testing.T) {
 	entered := make(chan struct{})
 	release := make(chan struct{})
 	var releaseOnce sync.Once
 	releaseDeliver := func() { releaseOnce.Do(func() { close(release) }) }
 	t.Cleanup(releaseDeliver)
 
-	var mu sync.Mutex
-	var got []string
-	srv, ctx, end := newInProcessRequest(t, func(n mcp.JSONRPCNotification) {
+	srv := NewMCPServer("test", "1.0.0")
+	session := NewInProcessSession("request-cancel", nil)
+	session.Initialize()
+	parent, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	delivered := make(chan string, 2)
+	ctx, end := session.RequestContext(srv.WithContext(parent, session), func(n mcp.JSONRPCNotification) {
 		if n.Method == "notifications/first" {
 			close(entered)
 			<-release
-			panic("handler failed")
 		}
-		mu.Lock()
-		defer mu.Unlock()
-		got = append(got, n.Method)
+		delivered <- n.Method
 	})
 
-	panicked := make(chan any, 1)
-	go func() {
-		defer func() { panicked <- recover() }()
-		_ = srv.SendNotificationToClient(ctx, "notifications/first", nil)
-	}()
+	require.NoError(t, srv.SendNotificationToClient(ctx, "notifications/first", nil))
 	select {
 	case <-entered:
 	case <-time.After(5 * time.Second):
@@ -147,20 +151,27 @@ func TestInProcessSession_RequestDeliversQueuedNotificationAfterPanic(t *testing
 		defer close(ended)
 		end()
 	}()
-	releaseDeliver()
+	select {
+	case <-ended:
+		t.Fatal("end returned while the context was live and a delivery was blocked")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	cancel()
 	select {
 	case <-ended:
 	case <-time.After(5 * time.Second):
-		t.Fatal("end did not return after the handler panicked")
+		t.Fatal("end kept waiting for a blocked delivery after the context was done")
 	}
-	mu.Lock()
-	require.Equal(t, []string{"notifications/second"}, got)
-	mu.Unlock()
-	select {
-	case value := <-panicked:
-		require.Equal(t, "handler failed", value)
-	case <-time.After(5 * time.Second):
-		t.Fatal("the handler's panic did not reach the sender")
+
+	releaseDeliver()
+	for _, want := range []string{"notifications/first", "notifications/second"} {
+		select {
+		case method := <-delivered:
+			require.Equal(t, want, method)
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s was not delivered after the context was done", want)
+		}
 	}
 }
 
@@ -175,17 +186,20 @@ func TestInProcessSession_RequestKeepsOrderForSendWhileEnding(t *testing.T) {
 	var ctx context.Context
 	var nestedErr error
 	var got []string
+	nested := make(chan struct{})
 	srv, ctx, end := newInProcessRequest(t, func(n mcp.JSONRPCNotification) {
 		got = append(got, n.Method)
-		if n.Method == "notifications/first" {
+		switch n.Method {
+		case "notifications/first":
 			close(entered)
 			<-release
 			nestedErr = srv.SendNotificationToClient(ctx, "notifications/nested", nil)
+		case "notifications/nested":
+			close(nested)
 		}
 	})
 
-	sent := make(chan error, 1)
-	go func() { sent <- srv.SendNotificationToClient(ctx, "notifications/first", nil) }()
+	require.NoError(t, srv.SendNotificationToClient(ctx, "notifications/first", nil))
 	select {
 	case <-entered:
 	case <-time.After(5 * time.Second):
@@ -206,15 +220,14 @@ func TestInProcessSession_RequestKeepsOrderForSendWhileEnding(t *testing.T) {
 
 	releaseDeliver()
 	select {
-	case err := <-sent:
-		require.NoError(t, err)
-	case <-time.After(5 * time.Second):
-		t.Fatal("send did not return")
-	}
-	select {
 	case <-ended:
 	case <-time.After(5 * time.Second):
 		t.Fatal("end did not return")
+	}
+	select {
+	case <-nested:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the notification sent while ending was not delivered")
 	}
 	require.NoError(t, nestedErr)
 	require.Equal(t, []string{"notifications/first", "notifications/nested"}, got)

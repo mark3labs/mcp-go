@@ -164,7 +164,8 @@ func (c *InProcessTransport) deliverNotification(notification mcp.JSONRPCNotific
 }
 
 // handleMessage passes msg to the server under session. Notifications the
-// server sends while handling it reach the client handler before this returns.
+// server sends while handling it reach the client handler before this
+// returns, unless ctx ends first.
 func (c *InProcessTransport) handleMessage(ctx context.Context, session *server.InProcessSession, msg []byte) mcp.JSONRPCMessage {
 	if session == nil {
 		return c.server.HandleMessage(ctx, msg)
@@ -238,12 +239,14 @@ func (c *InProcessTransport) SendNotification(ctx context.Context, notification 
 
 // SetNotificationHandler sets the handler for server notifications. A
 // notification sent while the server handles a client message is passed to
-// the handler on a goroutine of that message's handling, so the handler can
+// the handler on a goroutine that belongs to that message, so the handler can
 // run on several goroutines at once and must guard any state it shares. The
 // notifications of one message are delivered one at a time in the order they
 // were sent. The handler may send for the same message, for example through a
 // server it shares with the transport: that notification is delivered after
-// the handler returns, so the handler must not wait for it.
+// the handler returns, so the handler must not wait for it. The message's
+// send returns once the handler has returned for its notifications or its
+// context is done, whichever comes first.
 func (c *InProcessTransport) SetNotificationHandler(handler func(notification mcp.JSONRPCNotification)) {
 	c.notifyMu.Lock()
 	defer c.notifyMu.Unlock()

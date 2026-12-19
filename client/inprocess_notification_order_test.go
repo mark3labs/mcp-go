@@ -146,11 +146,17 @@ func TestInProcessClient_NotificationHandlerCanSendForSameRequest(t *testing.T) 
 		return server.ServerFromContext(ctx).SendNotificationToClient(ctx, string(mcp.MethodNotificationProgress), map[string]any{"progressToken": "p", "progress": n})
 	}
 	requestCtx := make(chan context.Context, 1)
+	handlerSent := make(chan struct{})
 	s := server.NewMCPServer("test", "1")
 	s.AddTool(mcp.NewTool("work"), func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 		requestCtx <- ctx
 		if err := progress(ctx, 1); err != nil {
 			return nil, err
+		}
+		select {
+		case <-handlerSent:
+		case <-ctx.Done():
+			return nil, ctx.Err()
 		}
 		return mcp.NewToolResultText("done"), progress(ctx, 4)
 	})
@@ -174,6 +180,7 @@ func TestInProcessClient_NotificationHandlerCanSendForSameRequest(t *testing.T) 
 			sendErrs = append(sendErrs, err)
 			mu.Unlock()
 		}
+		close(handlerSent)
 	})
 
 	done := make(chan struct{})
@@ -191,6 +198,47 @@ func TestInProcessClient_NotificationHandlerCanSendForSameRequest(t *testing.T) 
 	defer mu.Unlock()
 	require.Equal(t, []error{nil, nil}, sendErrs)
 	require.Equal(t, []any{1, 2, 3, 4}, got)
+}
+
+func TestInProcessClient_BlockedNotificationHandlerDoesNotOutliveContext(t *testing.T) {
+	s := server.NewMCPServer("test", "1")
+	s.AddTool(mcp.NewTool("work"), func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		err := server.ServerFromContext(ctx).SendNotificationToClient(ctx, string(mcp.MethodNotificationProgress), map[string]any{"progressToken": "p", "progress": 1})
+		return mcp.NewToolResultText("done"), err
+	})
+	c := startInProcessOrderClient(t, s)
+
+	callReturned := make(chan struct{})
+	var unblockOnce sync.Once
+	unblock := func() { unblockOnce.Do(func() { close(callReturned) }) }
+	t.Cleanup(unblock)
+	handled := make(chan struct{})
+	c.OnNotification(func(mcp.JSONRPCNotification) {
+		<-callReturned
+		close(handled)
+	})
+
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		req := mcp.CallToolRequest{}
+		req.Params.Name = "work"
+		_, _ = c.CallTool(ctx, req)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("CallTool waited for a blocked notification handler after its context was done")
+	}
+
+	unblock()
+	select {
+	case <-handled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the notification handler did not finish")
+	}
 }
 
 func TestInProcessClient_NotificationAfterRequestEndsIsQueued(t *testing.T) {
