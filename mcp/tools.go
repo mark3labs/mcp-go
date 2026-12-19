@@ -1009,7 +1009,7 @@ func (tis *ToolOutputSchema) UnmarshalJSON(data []byte) error {
 
 // UnmarshalJSON implements the json.Unmarshaler interface for ToolArgumentsSchema.
 func (tis *ToolArgumentsSchema) UnmarshalJSON(data []byte) error {
-	return toolArgumentsSchemaUnmarshalJSON(data, tis)
+	return toolArgumentsSchemaUnmarshalJSON(data, tis, json.Unmarshal)
 }
 
 // isModeledToolSchemaKeyword identifies names reserved for structured fields.
@@ -1160,7 +1160,7 @@ func propertyOrder(raw json.RawMessage) []string {
 
 // It preserves declared dialects and only normalizes legacy definitions to
 // Defs when no dialect or $defs is provided.
-func toolArgumentsSchemaUnmarshalJSON(data []byte, tis *ToolArgumentsSchema) error {
+func toolArgumentsSchemaUnmarshalJSON(data []byte, tis *ToolArgumentsSchema, unmarshal func([]byte, any) error) error {
 	// Use a temporary type to avoid infinite recursion
 	type Alias ToolArgumentsSchema
 	aux := &struct {
@@ -1173,7 +1173,7 @@ func toolArgumentsSchemaUnmarshalJSON(data []byte, tis *ToolArgumentsSchema) err
 		Alias: (*Alias)(tis),
 	}
 
-	if err := json.Unmarshal(data, aux); err != nil {
+	if err := unmarshal(data, aux); err != nil {
 		return err
 	}
 	if err := unmarshalAdditionalSchemaKeywords(data, tis); err != nil {
@@ -1196,7 +1196,7 @@ func toolArgumentsSchemaUnmarshalJSON(data []byte, tis *ToolArgumentsSchema) err
 	}
 
 	if aux.Properties != nil {
-		if err := json.Unmarshal(aux.Properties, &tis.Properties); err != nil {
+		if err := unmarshal(aux.Properties, &tis.Properties); err != nil {
 			return err
 		}
 		tis.PropertyOrder = propertyOrder(aux.Properties)
@@ -1208,9 +1208,7 @@ func toolArgumentsSchemaUnmarshalJSON(data []byte, tis *ToolArgumentsSchema) err
 	_, declaredDialect := tis.AdditionalFields["$schema"]
 	if !declaredDialect && tis.Defs == nil && aux.Definitions != nil {
 		var definitions map[string]any
-		decoder := json.NewDecoder(bytes.NewReader(aux.Definitions))
-		decoder.UseNumber()
-		if err := decoder.Decode(&definitions); err != nil {
+		if err := decodeSchemaWithNumbers(aux.Definitions, &definitions); err != nil {
 			return err
 		}
 		if definitions == nil {
@@ -1232,6 +1230,12 @@ func toolArgumentsSchemaUnmarshalJSON(data []byte, tis *ToolArgumentsSchema) err
 	}
 
 	return nil
+}
+
+func decodeSchemaWithNumbers(data []byte, dst any) error {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	return decoder.Decode(dst)
 }
 
 // declaresDraft04OrEarlier reports whether a $schema value names JSON Schema
@@ -1261,9 +1265,7 @@ func unmarshalAdditionalSchemaKeywords(data []byte, tis *ToolArgumentsSchema) er
 	tis.AdditionalFields = make(map[string]any, len(keywords))
 	for name, raw := range keywords {
 		var value any
-		decoder := json.NewDecoder(bytes.NewReader(raw))
-		decoder.UseNumber()
-		if err := decoder.Decode(&value); err != nil {
+		if err := decodeSchemaWithNumbers(raw, &value); err != nil {
 			return err
 		}
 		tis.AdditionalFields[name] = value
@@ -1456,6 +1458,7 @@ func WithRawInputSchema(schema json.RawMessage) ToolOption {
 
 // WithOutputSchema creates a ToolOption that sets the output schema for a tool.
 // It accepts any Go type, usually a struct, and automatically generates a JSON schema from it.
+// Numeric schema values are preserved as [json.Number].
 func WithOutputSchema[T any]() ToolOption {
 	return func(t *Tool) {
 		schema, err := schemaFor[T]()
@@ -1469,19 +1472,21 @@ func WithOutputSchema[T any]() ToolOption {
 			return
 		}
 
-		var outputSchema ToolOutputSchema
-		if err := json.Unmarshal(mcpSchema, &outputSchema); err != nil {
-			return
-		}
-		t.OutputSchema = outputSchema
-
-		// Always set the type to "object" as of the current MCP spec
-		// https://modelcontextprotocol.io/specification/2025-06-18/server/tools#output-schema
-		t.OutputSchema.Type = "object"
-		// Decoding the generated schema recorded struct field order. Clear it
-		// so these tools keep emitting properties sorted by name.
-		t.OutputSchema.PropertyOrder = nil
+		setGeneratedOutputSchema(t, mcpSchema)
 	}
+}
+
+func setGeneratedOutputSchema(t *Tool, data []byte) {
+	var schema ToolArgumentsSchema
+	if err := toolArgumentsSchemaUnmarshalJSON(data, &schema, decodeSchemaWithNumbers); err != nil {
+		return
+	}
+
+	// The MCP tool output schema must have an object root.
+	schema.Type = "object"
+	// Keep generated properties sorted by name.
+	schema.PropertyOrder = nil
+	t.OutputSchema = ToolOutputSchema(schema)
 }
 
 // WithRawOutputSchema sets a raw JSON schema for the tool's output.

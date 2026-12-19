@@ -13,6 +13,13 @@ import (
 	"github.com/google/jsonschema-go/jsonschema"
 )
 
+var (
+	jsonMarshalerType  = reflect.TypeFor[json.Marshaler]()
+	jsonNumberType     = reflect.TypeFor[json.Number]()
+	jsonRawMessageType = reflect.TypeFor[json.RawMessage]()
+	textMarshalerType  = reflect.TypeFor[encoding.TextMarshaler]()
+)
+
 // schemaFor generates a JSON schema for T, applying mcp-go struct field tag
 // conventions on top of github.com/google/jsonschema-go/jsonschema.
 //
@@ -215,15 +222,72 @@ func (s *schemaFallbackState) schemaForFieldType(
 	}
 }
 
-// reconcileNativeSchema preserves native leaf schemas and rebuilds struct
-// properties only when Go-name visibility disagrees with JSON field selection.
+// Apply encoding/json's wire types after inference. jsonschema-go strips
+// pointers before looking up overrides and would narrow an unrestricted
+// RawMessage override to null for pointer fields.
+func jsonEncodingSchema(t reflect.Type, native *jsonschema.Schema, addressable bool) *jsonschema.Schema {
+	base := t
+	for base.Kind() == reflect.Pointer {
+		base = base.Elem()
+	}
+
+	var typ string
+	switch {
+	case base == jsonRawMessageType:
+		return &jsonschema.Schema{}
+	case base == jsonNumberType:
+		typ = "number"
+	case base.Kind() == reflect.Slice && base.Elem().Kind() == reflect.Uint8:
+		ptr, elem := reflect.PointerTo(base), reflect.PointerTo(base.Elem())
+		pointerJSON := ptr.Implements(jsonMarshalerType)
+		if base.Implements(jsonMarshalerType) || (pointerJSON && (base != t || addressable)) {
+			return nil
+		}
+
+		var encoded *jsonschema.Schema
+		switch {
+		case hasCustomJSONEncoding(base, base != t || addressable):
+			encoded = &jsonschema.Schema{Type: "string"}
+			if base != t || !base.Implements(textMarshalerType) {
+				encoded = &jsonschema.Schema{Types: []string{"null", "string"}}
+			}
+		case elem.Implements(jsonMarshalerType):
+			return nil
+		case elem.Implements(textMarshalerType):
+			encoded = &jsonschema.Schema{Types: []string{"null", "array"}, Items: &jsonschema.Schema{Type: "string"}}
+		default:
+			encoded = &jsonschema.Schema{Types: []string{"null", "string"}, ContentEncoding: "base64"}
+		}
+		if pointerJSON {
+			// Both encoding a value and encoding its address are valid.
+			return &jsonschema.Schema{AnyOf: []*jsonschema.Schema{native, encoded}}
+		}
+		return encoded
+	default:
+		return nil
+	}
+	if base != t {
+		return &jsonschema.Schema{Types: []string{"null", typ}}
+	}
+	return &jsonschema.Schema{Type: typ}
+}
+
+// reconcileNativeSchema adjusts JSON encodings and rebuilds struct properties
+// only when Go-name visibility disagrees with JSON field selection.
 func (s *schemaFallbackState) reconcileNativeSchema(
 	t reflect.Type,
 	schema *jsonschema.Schema,
 	opts *jsonschema.ForOptions,
 	addressable bool,
 ) (*jsonschema.Schema, error) {
-	if schema == nil || hasCustomJSONEncoding(t, addressable) {
+	if schema == nil {
+		return nil, nil
+	}
+	if encoded := jsonEncodingSchema(t, schema, addressable); encoded != nil {
+		encoded.Description = schema.Description
+		return encoded, nil
+	}
+	if hasCustomJSONEncoding(t, addressable) {
 		return schema, nil
 	}
 	var err error
@@ -349,6 +413,22 @@ func applyStructFieldTags(t reflect.Type, schema *jsonschema.Schema) {
 			prop.Description = description
 		}
 		if len(enums) > 0 {
+			numberType := field.field.Type
+			for numberType.Kind() == reflect.Pointer {
+				numberType = numberType.Elem()
+			}
+			if numberType == jsonNumberType && !field.info.settings["string"] {
+				for i, value := range enums {
+					number := json.Number(strings.TrimSpace(value.(string)))
+					// The zero value of json.Number marshals as 0, but an
+					// empty enum tag does not specify zero.
+					if number != "" {
+						if _, err := json.Marshal(number); err == nil {
+							enums[i] = number
+						}
+					}
+				}
+			}
 			prop.Enum = enums
 		}
 		applyStructFieldTagsToType(field.field.Type, prop, applyStructFieldTags)

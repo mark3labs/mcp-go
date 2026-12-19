@@ -22,6 +22,69 @@ type schemaCacheTestOutput struct {
 	Message string `json:"message"`
 }
 
+func TestSchemaFor_RawMessageCache(t *testing.T) {
+	raw, err := SchemaForRaw[json.RawMessage]()
+	require.NoError(t, err)
+	require.JSONEq(t, `true`, string(raw))
+
+	cache := NewSchemaCache()
+	cache.Warm("payload", map[string]any{"type": "string"})
+	cache.Warm("payload", SchemaFor[json.RawMessage]())
+	cached, ok := cache.GetRaw("payload")
+	require.True(t, ok)
+	require.JSONEq(t, `{}`, string(cached))
+
+	type envelope struct {
+		Payload json.RawMessage `json:"payload"`
+	}
+
+	nested, err := json.Marshal(SchemaFor[envelope]())
+	require.NoError(t, err)
+	require.Contains(t, string(nested), `"properties":{"payload":true}`)
+}
+
+func TestSchemaFor_CachePreservesNumberEnum(t *testing.T) {
+	type input struct {
+		Number json.Number `json:"number" jsonschema:"enum=9007199254740993,enum=-1.25e-1"`
+	}
+
+	cache := NewSchemaCache()
+	cache.Warm("input", SchemaFor[input]())
+	raw, ok := cache.GetRaw("input")
+	require.True(t, ok)
+	require.Contains(t, string(raw), `"enum":[9007199254740993,-1.25e-1]`)
+
+	schema, ok := cache.Get("input")
+	require.True(t, ok)
+	roundTrip, err := json.Marshal(schema)
+	require.NoError(t, err)
+	require.Contains(t, string(roundTrip), `"enum":[9007199254740993,-1.25e-1]`)
+}
+
+func TestWithOutputSchema_PreservesNumberEnum(t *testing.T) {
+	type output struct {
+		Number json.Number `json:"number" jsonschema:"enum=9007199254740993,enum=1e400"`
+	}
+
+	cache := NewSchemaCache()
+	require.NoError(t, WarmFor[output](cache))
+	tests := []struct {
+		name   string
+		option ToolOption
+	}{
+		{"without cache", WithOutputSchema[output]()},
+		{"cache miss", WithCachedOutputSchema[output](NewSchemaCache())},
+		{"cache hit", WithCachedOutputSchema[output](cache)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			raw, err := NewTool("test", tt.option).OutputSchemaJSON()
+			require.NoError(t, err)
+			require.Contains(t, string(raw), `"enum":[9007199254740993,1e400]`)
+		})
+	}
+}
+
 func TestSchemaCache_WarmAndGet(t *testing.T) {
 	c := NewSchemaCache()
 	require.Equal(t, 0, c.Len())

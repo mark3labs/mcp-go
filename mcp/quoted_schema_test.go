@@ -593,13 +593,9 @@ func TestSchemaFor_QuotedNativeFieldSelection(t *testing.T) {
 			gotTime, err := json.Marshal(props["when"])
 			require.NoError(t, err)
 			assert.JSONEq(t, string(wantTime), string(gotTime))
-			nativeRaw, err := jsonschema.For[json.RawMessage](nil)
-			require.NoError(t, err)
-			wantRaw, err := json.Marshal(nativeRaw)
-			require.NoError(t, err)
 			gotRaw, err := json.Marshal(props["raw"])
 			require.NoError(t, err)
-			assert.JSONEq(t, string(wantRaw), string(gotRaw))
+			assert.JSONEq(t, "true", string(gotRaw))
 		})
 	}
 	type Embedded struct {
