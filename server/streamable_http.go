@@ -418,7 +418,7 @@ type StreamableHTTPServer struct {
 	tlsKeyFile  string
 
 	sessionIdleTTL    time.Duration
-	sessionLastActive sync.Map // sessionID → *atomic.Int64 (unix nanos)
+	sessionLastActive sync.Map // sessionID → *atomic.Int64 (unix nanos, zero during initialize)
 	sweeperCancel     context.CancelFunc
 
 	// sessionOwner, when non-nil, binds a stateful session to the principal
@@ -900,6 +900,16 @@ func (s *StreamableHTTPServer) handlePost(w HTTPResponseWriter, r *HTTPRequest) 
 				ownerBound = !loaded
 				sessionOwnerBound = true
 			}
+			if sessionID != "" && s.sessionIdleTTL > 0 {
+				// A new session isn't idle until initialize returns. Arm the
+				// original entry even on disconnect, without undoing a DELETE.
+				var lastActive atomic.Int64
+				if _, loaded := s.sessionLastActive.LoadOrStore(sessionID, &lastActive); loaded {
+					s.touchSession(sessionID)
+				} else {
+					defer func() { lastActive.Store(time.Now().UnixNano()) }()
+				}
+			}
 		} else {
 			// Get session ID from header.
 			// Stateful servers need the client to carry the session ID.
@@ -930,9 +940,8 @@ func (s *StreamableHTTPServer) handlePost(w HTTPResponseWriter, r *HTTPRequest) 
 				writeHTTPError(w, "Session terminated", http.StatusNotFound)
 				return
 			}
+			s.touchSession(sessionID)
 		}
-
-		s.touchSession(sessionID)
 	}
 
 	if ownerBound {
@@ -1923,9 +1932,17 @@ func (s *StreamableHTTPServer) touchSession(sessionID string) {
 	now := time.Now().UnixNano()
 	actual, ok := s.sessionLastActive.Load(sessionID)
 	if !ok {
-		actual, _ = s.sessionLastActive.LoadOrStore(sessionID, new(atomic.Int64))
+		var first atomic.Int64
+		first.Store(now)
+		actual, ok = s.sessionLastActive.LoadOrStore(sessionID, &first)
+		if !ok {
+			return
+		}
 	}
-	actual.(*atomic.Int64).Store(now)
+	// Only the initializing POST can start the idle clock.
+	if lastActive := actual.(*atomic.Int64); lastActive.Load() != 0 {
+		lastActive.Store(now)
+	}
 }
 
 // sessionOwnerStore maps a session ID to the principal that created it. The
@@ -2100,7 +2117,7 @@ func (s *StreamableHTTPServer) sweepExpiredSessions() {
 		}
 
 		capturedLastActive := lastActive.Load()
-		if now-capturedLastActive < ttlNanos {
+		if capturedLastActive == 0 || now-capturedLastActive < ttlNanos {
 			return true
 		}
 

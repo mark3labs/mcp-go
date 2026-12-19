@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
@@ -2981,6 +2982,50 @@ func TestStreamableHTTP_NotificationUpgradeDoesNotCorruptResponse(t *testing.T) 
 			}
 		})
 	}
+}
+
+// TestStreamableHTTP_SessionIdleTTLAfterSlowInitialize checks that a client
+// can use the session it was just handed, even if initialization spanned a sweep.
+func TestStreamableHTTP_SessionIdleTTLAfterSlowInitialize(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := NewStreamableHTTPServer(NewMCPServer("test", "1.0"),
+			WithStateful(true),
+			WithSessionIdleTTL(time.Second),
+			WithHTTPContextFunc(func(ctx context.Context, r *http.Request) context.Context {
+				if r.Header.Get(HeaderKeySessionID) == "" {
+					time.Sleep(2500 * time.Millisecond)
+				}
+				return ctx
+			}),
+		)
+		defer func() { _ = s.Shutdown(t.Context()) }()
+
+		post := func(sessionID string, body []byte) *httptest.ResponseRecorder {
+			req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			if sessionID != "" {
+				req.Header.Set(HeaderKeySessionID, sessionID)
+			}
+			rec := httptest.NewRecorder()
+			s.ServeHTTP(rec, req)
+			return rec
+		}
+
+		initBody, err := json.Marshal(initRequest)
+		require.NoError(t, err)
+		resp := post("", initBody)
+		require.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
+		sessionID := resp.Header().Get(HeaderKeySessionID)
+		require.NotEmpty(t, sessionID)
+
+		ping := []byte(`{"jsonrpc":"2.0","id":2,"method":"ping"}`)
+		first := post(sessionID, ping)
+		require.Equal(t, http.StatusOK, first.Code, first.Body.String())
+		require.JSONEq(t, `{"jsonrpc":"2.0","id":2,"result":{}}`, first.Body.String())
+
+		time.Sleep(2 * time.Second)
+		require.Equal(t, http.StatusNotFound, post(sessionID, ping).Code)
+	})
 }
 
 func TestStreamableHTTP_SessionIdleTTLSweeper(t *testing.T) {
