@@ -33,7 +33,8 @@ type sseSession struct {
 	notificationChannel chan mcp.JSONRPCNotification
 	initialized         atomic.Bool
 	loggingLevel        atomic.Value
-	tools               sync.Map     // stores session-specific tools
+	toolsMu             sync.RWMutex // Protects tools.
+	tools               map[string]ServerTool
 	resourceMu          sync.RWMutex // Protects resources and resourceTemplates.
 	resources           map[string]ServerResource
 	resourceTemplates   map[string]ServerResourceTemplate
@@ -135,24 +136,15 @@ func (s *sseSession) updateSessionResourceTemplates(add map[string]ServerResourc
 }
 
 func (s *sseSession) GetSessionTools() map[string]ServerTool {
-	tools := make(map[string]ServerTool)
-	s.tools.Range(func(key, value any) bool {
-		if tool, ok := value.(ServerTool); ok {
-			tools[key.(string)] = tool
-		}
-		return true
-	})
-	return tools
+	s.toolsMu.RLock()
+	defer s.toolsMu.RUnlock()
+	return cloneSessionEntries(s.tools)
 }
 
 func (s *sseSession) SetSessionTools(tools map[string]ServerTool) {
-	// Clear existing tools
-	s.tools.Clear()
-
-	// Set new tools
-	for name, tool := range tools {
-		s.tools.Store(name, tool)
-	}
+	s.toolsMu.Lock()
+	defer s.toolsMu.Unlock()
+	s.tools = cloneSessionEntries(tools)
 }
 
 var (
@@ -213,6 +205,11 @@ type SSEServer struct {
 	// new HTTP handlers are rejected afterwards. Shutdown is a no-op until an
 	// HTTP server exists, and that case leaves the handler usable.
 	closed atomic.Bool
+
+	// tasksCtx ends when Shutdown closes the server, which cancels the
+	// tasks started through it.
+	tasksCtx    context.Context
+	cancelTasks context.CancelFunc
 
 	mu sync.RWMutex
 }
@@ -464,6 +461,7 @@ func NewSSEServer(server *MCPServer, opts ...SSEOption) *SSEServer {
 			return uuid.New().String(), nil
 		},
 	}
+	s.tasksCtx, s.cancelTasks = context.WithCancel(context.Background())
 
 	// Apply all options
 	for _, opt := range opts {
@@ -504,8 +502,9 @@ func (s *SSEServer) Start(addr string) error {
 
 // Shutdown gracefully stops the SSE server, closing all active sessions
 // and shutting down the HTTP server. Once an owned HTTP server has been
-// shut down, Start and new SSE or message requests fail. Shutdown before
-// an HTTP server exists is a no-op so a later Start can still listen.
+// shut down, Start and new SSE or message requests fail, and tasks started
+// through the server are cancelled. Shutdown before an HTTP server exists is
+// a no-op so a later Start can still listen.
 func (s *SSEServer) Shutdown(ctx context.Context) error {
 	s.mu.RLock()
 	srv := s.srv
@@ -517,6 +516,7 @@ func (s *SSEServer) Shutdown(ctx context.Context) error {
 	// Reject new work before closing sessions so a connection accepted
 	// during shutdown observes the closed server and exits.
 	s.closed.Store(true)
+	s.cancelTasks()
 	s.CloseSessions()
 	return srv.Shutdown(ctx)
 }
@@ -741,6 +741,7 @@ func (s *SSEServer) handleMessage(w http.ResponseWriter, r *http.Request) {
 
 	// Set the client context before handling the message
 	ctx := s.server.WithContext(r.Context(), session)
+	ctx = withTaskLifetime(ctx, s.tasksCtx)
 	if s.contextFunc != nil {
 		ctx = s.contextFunc(ctx, r)
 	}

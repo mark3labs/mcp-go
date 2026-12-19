@@ -8,6 +8,29 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestResultEnvelopePreservesProgressToken(t *testing.T) {
+	raw := json.RawMessage(`{"_meta":{"progressToken":9007199254740993,"vendor":"ok"},"_META":{"progressToken":42},"messages":[],"contents":[]}`)
+	prompt, err := ParseGetPromptResult(&raw)
+	require.NoError(t, err)
+	resource, err := ParseReadResourceResult(&raw)
+	require.NoError(t, err)
+	for _, meta := range []*Meta{prompt.Meta, resource.Meta} {
+		require.NotNil(t, meta)
+		assert.Equal(t, json.Number("9007199254740993"), meta.ProgressToken)
+		assert.Equal(t, "ok", meta.AdditionalFields["vendor"])
+	}
+}
+
+func TestResultEnvelopeIgnoresOtherMetaKeys(t *testing.T) {
+	raw := json.RawMessage(`{"_META":{"progressToken":42},"messages":[],"contents":[]}`)
+	prompt, err := ParseGetPromptResult(&raw)
+	require.NoError(t, err)
+	assert.Nil(t, prompt.Meta)
+	resource, err := ParseReadResourceResult(&raw)
+	require.NoError(t, err)
+	assert.Nil(t, resource.Meta)
+}
+
 func TestParseGetPromptResultEnvelope(t *testing.T) {
 	tests := []struct {
 		name          string

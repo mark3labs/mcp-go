@@ -305,6 +305,24 @@ func parseRawInt(rawVal json.RawMessage, value float64) (int, bool) {
 	return i, true
 }
 
+// floatToInt converts a float argument the way int(v) does, truncating
+// toward zero, but reports false for values int cannot hold. Converting
+// those directly is implementation-defined in Go: on amd64 a count of 1e30
+// from a client silently became math.MinInt instead of an error or the
+// caller's default. The upper bound is exclusive because float64(math.MaxInt)
+// rounds up to 2^63, which no int holds; exact raw JSON integers at the
+// boundary still arrive through parseRawInt before this is consulted.
+func floatToInt(v float64) (int, bool) {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0, false
+	}
+	n := math.Trunc(v)
+	if n < float64(math.MinInt) || n >= math.Ldexp(1, strconv.IntSize-1) {
+		return 0, false
+	}
+	return int(n), true
+}
+
 // GetInt returns an int argument by key, or the default value if not found
 func (r CallToolRequest) GetInt(key string, defaultValue int) int {
 	args := r.GetArguments()
@@ -316,7 +334,9 @@ func (r CallToolRequest) GetInt(key string, defaultValue int) int {
 			if i, ok := r.rawIntArgument(key, v); ok {
 				return i
 			}
-			return int(v)
+			if i, ok := floatToInt(v); ok {
+				return i
+			}
 		case string:
 			if i, err := strconv.Atoi(v); err == nil {
 				return i
@@ -337,7 +357,10 @@ func (r CallToolRequest) RequireInt(key string) (int, error) {
 			if i, ok := r.rawIntArgument(key, v); ok {
 				return i, nil
 			}
-			return int(v), nil
+			if i, ok := floatToInt(v); ok {
+				return i, nil
+			}
+			return 0, fmt.Errorf("argument %q cannot be converted to int", key)
 		case string:
 			if i, err := strconv.Atoi(v); err == nil {
 				return i, nil
@@ -498,7 +521,9 @@ func (r CallToolRequest) GetIntSlice(key string, defaultValue []int) []int {
 							continue
 						}
 					}
-					result = append(result, int(num))
+					if converted, ok := floatToInt(num); ok {
+						result = append(result, converted)
+					}
 				case string:
 					if i, err := strconv.Atoi(num); err == nil {
 						result = append(result, i)
@@ -533,7 +558,11 @@ func (r CallToolRequest) RequireIntSlice(key string) ([]int, error) {
 							continue
 						}
 					}
-					result = append(result, int(num))
+					converted, ok := floatToInt(num)
+					if !ok {
+						return nil, fmt.Errorf("item %d in argument %q cannot be converted to int", i, key)
+					}
+					result = append(result, converted)
 				case string:
 					if n, err := strconv.Atoi(num); err == nil {
 						result = append(result, n)
