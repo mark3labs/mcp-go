@@ -2575,6 +2575,51 @@ func (s *StreamableHTTPServer) newSession(sessionID string) *streamableHttpSessi
 	return session
 }
 
+var errSessionClosed = errors.New("session closed")
+
+// awaitClientResponse queues item for the session's GET stream and waits for
+// the client's response. A nil queue means the request already went out on a
+// POST stream, so only the response is awaited. Both waits end when ctx ends,
+// when the session is closed, or when session cleanup releases the pending
+// request. Cleanup reports through response, which also reaches a session that
+// is not in activeSessions.
+func awaitClientResponse[T any](
+	ctx context.Context,
+	s *streamableHttpSession,
+	name string,
+	queue chan<- T,
+	item T,
+	response <-chan samplingResponseItem,
+) (samplingResponseItem, error) {
+	closed := func(stage string) (samplingResponseItem, error) {
+		select {
+		case r := <-response:
+			return r, nil
+		default:
+			return samplingResponseItem{}, fmt.Errorf("%s request %s: %w", name, stage, errSessionClosed)
+		}
+	}
+	if queue != nil {
+		select {
+		case queue <- item:
+		case r := <-response:
+			return r, nil
+		case <-s.done:
+			return closed("not sent")
+		case <-ctx.Done():
+			return samplingResponseItem{}, ctx.Err()
+		}
+	}
+	select {
+	case r := <-response:
+		return r, nil
+	case <-s.done:
+		return closed("not answered")
+	case <-ctx.Done():
+		return samplingResponseItem{}, ctx.Err()
+	}
+}
+
 // closeDone safely closes the session's done channel exactly once,
 // allowing long-lived GET handlers to exit during server shutdown.
 func (s *streamableHttpSession) closeDone() {
@@ -2720,42 +2765,35 @@ func (s *streamableHttpSession) RequestSampling(ctx context.Context, request mcp
 		},
 		Params: request.CreateMessageParams,
 	}
+	// The caller waits for the response until ctx ends anyway, so a full
+	// queue is waited out rather than reported as overload.
+	var queue chan<- samplingRequestItem
 	scoped, hasScoped := ctx.Value(requestScopedSSEKey{}).(*requestScopedSSE)
 	if !hasScoped || !scoped.trySend(ctx, jsonrpcRequest) {
-		// Send the sampling request via the channel (non-blocking)
-		select {
-		case s.samplingRequestChan <- samplingRequest:
-			// Request queued successfully
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		default:
-			return nil, fmt.Errorf("sampling request queue is full - server overloaded")
-		}
+		queue = s.samplingRequestChan
 	}
 
-	// Wait for response or context cancellation
-	select {
-	case response := <-responseChan:
-		if response.err != nil {
-			return nil, response.err
-		}
-		var result mcp.CreateMessageResult
-		if err := json.Unmarshal(response.result, &result); err != nil {
-			return nil, fmt.Errorf("failed to unmarshal sampling response: %v", err)
-		}
-
-		// Parse content from map[string]any to proper Content type (TextContent, ImageContent, AudioContent)
-		// HTTP transport unmarshals Content as map[string]any, we need to convert it to the proper type
-		content, err := mcp.ParseSamplingContent(result.Content)
-		if err != nil {
-			return nil, fmt.Errorf("failed to parse sampling response content: %w", err)
-		}
-		result.Content = content
-
-		return &result, nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	response, err := awaitClientResponse(ctx, s, "sampling", queue, samplingRequest, responseChan)
+	if err != nil {
+		return nil, err
 	}
+	if response.err != nil {
+		return nil, response.err
+	}
+	var result mcp.CreateMessageResult
+	if err := json.Unmarshal(response.result, &result); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal sampling response: %v", err)
+	}
+
+	// Parse content from map[string]any to proper Content type (TextContent, ImageContent, AudioContent)
+	// HTTP transport unmarshals Content as map[string]any, we need to convert it to the proper type
+	content, err := mcp.ParseSamplingContent(result.Content)
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse sampling response content: %w", err)
+	}
+	result.Content = content
+
+	return &result, nil
 }
 
 // ListRoots implements SessionWithRoots interface for HTTP transport.
@@ -2796,33 +2834,25 @@ func (s *streamableHttpSession) ListRoots(ctx context.Context, request mcp.ListR
 			Method: string(mcp.MethodListRoots),
 		},
 	}
+	// See RequestSampling: wait for room instead of failing.
+	var queue chan<- rootsRequestItem
 	scoped, hasScoped := ctx.Value(requestScopedSSEKey{}).(*requestScopedSSE)
 	if !hasScoped || !scoped.trySend(ctx, jsonrpcRequest) {
-		// Send the list roots request via the channel (non-blocking)
-		select {
-		case s.rootsRequestChan <- rootsRequest:
-			// Request queued successfully
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		default:
-			return nil, fmt.Errorf("list roots request queue is full - server overloaded")
-		}
+		queue = s.rootsRequestChan
 	}
 
-	// Wait for response or context cancellation
-	select {
-	case response := <-responseChan:
-		if response.err != nil {
-			return nil, response.err
-		}
-		var result mcp.ListRootsResult
-		if err := json.Unmarshal(response.result, &result); err != nil {
-			return nil, fmt.Errorf("failed to unmarshal list roots response: %v", err)
-		}
-		return &result, nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	response, err := awaitClientResponse(ctx, s, "list roots", queue, rootsRequest, responseChan)
+	if err != nil {
+		return nil, err
 	}
+	if response.err != nil {
+		return nil, response.err
+	}
+	var result mcp.ListRootsResult
+	if err := json.Unmarshal(response.result, &result); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal list roots response: %v", err)
+	}
+	return &result, nil
 }
 
 // RequestElicitation implements SessionWithElicitation interface for HTTP transport
@@ -2864,33 +2894,25 @@ func (s *streamableHttpSession) RequestElicitation(ctx context.Context, request 
 		},
 		Params: request.Params,
 	}
+	// See RequestSampling: wait for room instead of failing.
+	var queue chan<- elicitationRequestItem
 	scoped, hasScoped := ctx.Value(requestScopedSSEKey{}).(*requestScopedSSE)
 	if !hasScoped || !scoped.trySend(ctx, jsonrpcRequest) {
-		// Send the elicitation request via the channel (non-blocking)
-		select {
-		case s.elicitationRequestChan <- elicitationRequest:
-			// Request queued successfully
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		default:
-			return nil, fmt.Errorf("elicitation request queue is full - server overloaded")
-		}
+		queue = s.elicitationRequestChan
 	}
 
-	// Wait for response or context cancellation
-	select {
-	case response := <-responseChan:
-		if response.err != nil {
-			return nil, response.err
-		}
-		var result mcp.ElicitationResult
-		if err := json.Unmarshal(response.result, &result); err != nil {
-			return nil, fmt.Errorf("failed to unmarshal elicitation response: %v", err)
-		}
-		return &result, nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	response, err := awaitClientResponse(ctx, s, "elicitation", queue, elicitationRequest, responseChan)
+	if err != nil {
+		return nil, err
 	}
+	if response.err != nil {
+		return nil, response.err
+	}
+	var result mcp.ElicitationResult
+	if err := json.Unmarshal(response.result, &result); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal elicitation response: %v", err)
+	}
+	return &result, nil
 }
 
 var _ SessionWithSampling = (*streamableHttpSession)(nil)
