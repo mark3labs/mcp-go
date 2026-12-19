@@ -115,6 +115,45 @@ func TestResourceTemplateDispatchDeterministic(t *testing.T) {
 	}
 }
 
+// TestSessionResourceTemplateDispatchDeterministic is the session counterpart
+// of TestResourceTemplateDispatchDeterministic. Session templates live in a
+// map with no registration order, so when two of them match a URI the
+// template whose URI template string sorts first must always answer, rather
+// than a winner that varies between calls with Go's map iteration order.
+func TestSessionResourceTemplateDispatchDeterministic(t *testing.T) {
+	s := NewMCPServer("test", "1.0", WithResourceCapabilities(false, false))
+	handler := func(name string) ResourceTemplateHandlerFunc {
+		return func(_ context.Context, request mcp.ReadResourceRequest) ([]mcp.ResourceContents, error) {
+			return []mcp.ResourceContents{mcp.TextResourceContents{URI: request.Params.URI, Text: name}}, nil
+		}
+	}
+	session := &sessionTestClientWithResourceTemplates{
+		sessionID:           "template-order-session",
+		notificationChannel: make(chan mcp.JSONRPCNotification, 10),
+	}
+	require.NoError(t, s.RegisterSession(t.Context(), session))
+	require.NoError(t, s.AddSessionResourceTemplates(session.SessionID(),
+		ServerResourceTemplate{Template: mcp.NewResourceTemplate("test://{+path}", "files"), Handler: handler("files")},
+		ServerResourceTemplate{Template: mcp.NewResourceTemplate("test://logs/{name}", "logs"), Handler: handler("logs")},
+	))
+	ctx := s.WithContext(t.Context(), session)
+
+	for i := range 200 {
+		request, err := json.Marshal(map[string]any{
+			"jsonrpc": "2.0", "id": 1, "method": "resources/read",
+			"params": map[string]string{"uri": "test://logs/today.txt"},
+		})
+		require.NoError(t, err)
+		response := s.HandleMessage(ctx, request)
+		result, ok := response.(mcp.JSONRPCResponse)
+		require.True(t, ok, "expected a resource result, got %T", response)
+		readResult, ok := result.Result.(mcp.ReadResourceResult)
+		require.True(t, ok)
+		text := readResult.Contents[0].(mcp.TextResourceContents).Text
+		require.Equal(t, "logs", text, "the matching session template that sorts first must always win (iteration %d)", i)
+	}
+}
+
 func TestResourceTemplateDispatchPrecedence(t *testing.T) {
 	s := NewMCPServer("test", "1.0", WithResourceCapabilities(false, false))
 	handler := func(name string) ResourceTemplateHandlerFunc {

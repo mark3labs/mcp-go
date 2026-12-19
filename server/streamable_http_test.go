@@ -1726,6 +1726,45 @@ func TestStreamableHTTP_SessionValidation(t *testing.T) {
 	})
 }
 
+// A GET carrying a terminated or unknown session ID must get 404, like a POST.
+func TestStreamableHTTP_GetRejectsTerminatedSession(t *testing.T) {
+	server := NewTestStreamableHTTPServer(NewMCPServer("test-server", "1.0.0"), WithStateful(true))
+	defer server.Close()
+
+	resp, err := server.Client().Post(server.URL, "application/json", strings.NewReader(
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test-client","version":"1.0.0"}}}`))
+	require.NoError(t, err)
+	resp.Body.Close()
+	sessionID := resp.Header.Get(HeaderKeySessionID)
+	require.NotEmpty(t, sessionID)
+
+	req, err := http.NewRequest(http.MethodDelete, server.URL, nil)
+	require.NoError(t, err)
+	req.Header.Set(HeaderKeySessionID, sessionID)
+	resp, err = server.Client().Do(req)
+	require.NoError(t, err)
+	resp.Body.Close()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+
+	for name, id := range map[string]string{
+		"terminated": sessionID,
+		"unknown":    "mcp-session-00000000-0000-0000-0000-000000000000",
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, server.URL, nil)
+			require.NoError(t, err)
+			req.Header.Set("Accept", "text/event-stream")
+			req.Header.Set(HeaderKeySessionID, id)
+			resp, err := server.Client().Do(req)
+			require.NoError(t, err)
+			defer resp.Body.Close()
+			assert.Equal(t, http.StatusNotFound, resp.StatusCode)
+		})
+	}
+}
+
 func TestStreamableHTTP_ProtocolVersionHeader(t *testing.T) {
 	mcpServer := NewMCPServer("test-server", "1.0.0", WithToolCapabilities(true))
 	server := NewTestStreamableHTTPServer(mcpServer, WithStateful(true))
