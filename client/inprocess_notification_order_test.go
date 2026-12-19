@@ -141,6 +141,58 @@ func TestInProcessClient_NotificationHandlerCanCallServer(t *testing.T) {
 	}
 }
 
+func TestInProcessClient_NotificationHandlerCanSendForSameRequest(t *testing.T) {
+	progress := func(ctx context.Context, n int) error {
+		return server.ServerFromContext(ctx).SendNotificationToClient(ctx, string(mcp.MethodNotificationProgress), map[string]any{"progressToken": "p", "progress": n})
+	}
+	requestCtx := make(chan context.Context, 1)
+	s := server.NewMCPServer("test", "1")
+	s.AddTool(mcp.NewTool("work"), func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		requestCtx <- ctx
+		if err := progress(ctx, 1); err != nil {
+			return nil, err
+		}
+		return mcp.NewToolResultText("done"), progress(ctx, 4)
+	})
+	c := startInProcessOrderClient(t, s)
+
+	var mu sync.Mutex
+	var got []any
+	var sendErrs []error
+	c.OnNotification(func(n mcp.JSONRPCNotification) {
+		mu.Lock()
+		got = append(got, n.Params.AdditionalFields["progress"])
+		first := len(got) == 1
+		mu.Unlock()
+		if !first {
+			return
+		}
+		ctx := <-requestCtx
+		for _, next := range []int{2, 3} {
+			err := progress(ctx, next)
+			mu.Lock()
+			sendErrs = append(sendErrs, err)
+			mu.Unlock()
+		}
+	})
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		callTool(t, c, "work")
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("CallTool did not return after the handler sent for the same request")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Equal(t, []error{nil, nil}, sendErrs)
+	require.Equal(t, []any{1, 2, 3, 4}, got)
+}
+
 func TestInProcessClient_NotificationAfterRequestEndsIsQueued(t *testing.T) {
 	release := make(chan struct{})
 	s := server.NewMCPServer("test", "1")

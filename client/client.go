@@ -270,9 +270,10 @@ func (c *Client) Close() error {
 // Multiple handlers can be registered and will be called in the order they were added.
 // Handlers registered during dispatch receive subsequent notifications.
 // Notifications from concurrent requests can reach the handlers on several
-// goroutines at once, so handlers must guard any state they share. A handler
-// must not block waiting for server work that sends notifications for the
-// same request, because those sends wait for the handler call in progress.
+// goroutines at once, so handlers must guard any state they share. With the
+// in-process transport, the notifications of one request are delivered one at
+// a time in the order they were sent, so a handler must not wait for a later
+// notification of the same request: it is delivered after the handler returns.
 func (c *Client) OnNotification(
 	handler func(notification mcp.JSONRPCNotification),
 ) {
