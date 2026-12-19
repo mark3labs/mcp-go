@@ -4,11 +4,13 @@ package mcptest
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/mark3labs/mcp-go/client"
 	"github.com/mark3labs/mcp-go/client/transport"
@@ -43,9 +45,41 @@ type Server struct {
 	transport transport.Interface
 	client    *client.Client
 
-	wg        sync.WaitGroup
-	closeOnce sync.Once
+	wg sync.WaitGroup
+
+	// errorf reports a failure to the test the server was created for.
+	errorf func(format string, args ...any)
+	// closeTimeout is how long Close waits for the server goroutine.
+	closeTimeout time.Duration
+
+	// mu guards state and the configuration above. Start and Close hold
+	// it for their whole run, so they never overlap and each sees the
+	// state the other left.
+	mu    sync.Mutex
+	state serverState
 }
+
+// serverState is where a Server is in its life. It only moves forward:
+// a server is started at most once, and a closed server stays closed.
+type serverState int
+
+const (
+	stateUnstarted serverState = iota
+	stateStarted
+	stateClosed
+)
+
+var (
+	// ErrServerStarted is returned by Start when the server is already started.
+	ErrServerStarted = errors.New("mcptest: server already started")
+	// ErrServerClosed is returned by Start when the server has been closed.
+	ErrServerClosed = errors.New("mcptest: server is closed")
+)
+
+// defaultCloseTimeout is long enough for a handler that honours its
+// context on a slow machine, and short enough that a handler which ignores
+// it fails its test long before the go test timeout.
+const defaultCloseTimeout = 30 * time.Second
 
 // syncBuffer is a bytes.Buffer guarded by a mutex. The server error
 // logger writes to it from the server goroutine while the client
@@ -69,8 +103,9 @@ func (b *syncBuffer) Read(p []byte) (int, error) {
 }
 
 // NewServer starts a new MCP server with the provided tools and returns the server instance.
-// The server's lifetime is managed by Close(), not by the test context, so it can be
-// safely created in setup helpers and used across multiple subtests.
+// The server runs until Close() is called or the test that t belongs to ends,
+// whichever comes first. A server created in a setup helper and used across
+// multiple subtests must be given the parent test's t, not a subtest's.
 func NewServer(t *testing.T, tools ...server.ServerTool) (*Server, error) {
 	server := NewUnstartedServer(t)
 	server.AddTools(tools...)
@@ -84,81 +119,126 @@ func NewServer(t *testing.T, tools ...server.ServerTool) (*Server, error) {
 
 // NewUnstartedServer creates a new MCP server instance with the given name, but does not start the server.
 // Useful for tests where you need to add tools before starting the server.
+// Close is registered with t.Cleanup, so the server is closed when the test
+// that t belongs to ends, also when the test does not call Close itself.
+//
+// The Add and Set methods configure the server and are read once, by Start.
+// They panic when called after Start or Close, because the change would
+// otherwise be ignored without a word.
 func NewUnstartedServer(t *testing.T) *Server {
 	server := &Server{
-		name: t.Name(),
+		name:         t.Name(),
+		errorf:       t.Errorf,
+		closeTimeout: defaultCloseTimeout,
 	}
 
 	// Set up pipes for client-server communication
 	server.serverReader, server.clientWriter = io.Pipe()
 	server.clientReader, server.serverWriter = io.Pipe()
 
+	t.Cleanup(server.Close)
+
 	// Return the configured server
 	return server
 }
 
+// configure applies a configuration change while the server is unstarted
+// and panics otherwise. method is the name of the exported method, for the
+// panic message.
+func (s *Server) configure(method string, apply func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch s.state {
+	case stateStarted:
+		panic("mcptest: " + method + " called after Start; configure the server before starting it")
+	case stateClosed:
+		panic("mcptest: " + method + " called after Close; configure the server before starting it")
+	}
+	apply()
+}
+
 // AddTools adds multiple tools to an unstarted server.
 func (s *Server) AddTools(tools ...server.ServerTool) {
-	s.tools = append(s.tools, tools...)
+	s.configure("AddTools", func() {
+		s.tools = append(s.tools, tools...)
+	})
 }
 
 // AddTool adds a tool to an unstarted server.
 func (s *Server) AddTool(tool mcp.Tool, handler server.ToolHandlerFunc) {
-	s.tools = append(s.tools, server.ServerTool{
-		Tool:    tool,
-		Handler: handler,
+	s.configure("AddTool", func() {
+		s.tools = append(s.tools, server.ServerTool{
+			Tool:    tool,
+			Handler: handler,
+		})
 	})
 }
 
 // AddPrompt adds a prompt to an unstarted server.
 func (s *Server) AddPrompt(prompt mcp.Prompt, handler server.PromptHandlerFunc) {
-	s.prompts = append(s.prompts, server.ServerPrompt{
-		Prompt:  prompt,
-		Handler: handler,
+	s.configure("AddPrompt", func() {
+		s.prompts = append(s.prompts, server.ServerPrompt{
+			Prompt:  prompt,
+			Handler: handler,
+		})
 	})
 }
 
 // AddPrompts adds multiple prompts to an unstarted server.
 func (s *Server) AddPrompts(prompts ...server.ServerPrompt) {
-	s.prompts = append(s.prompts, prompts...)
+	s.configure("AddPrompts", func() {
+		s.prompts = append(s.prompts, prompts...)
+	})
 }
 
 // AddResource adds a resource to an unstarted server.
 func (s *Server) AddResource(resource mcp.Resource, handler server.ResourceHandlerFunc) {
-	s.resources = append(s.resources, server.ServerResource{
-		Resource: resource,
-		Handler:  handler,
+	s.configure("AddResource", func() {
+		s.resources = append(s.resources, server.ServerResource{
+			Resource: resource,
+			Handler:  handler,
+		})
 	})
 }
 
 // AddResources adds multiple resources to an unstarted server.
 func (s *Server) AddResources(resources ...server.ServerResource) {
-	s.resources = append(s.resources, resources...)
+	s.configure("AddResources", func() {
+		s.resources = append(s.resources, resources...)
+	})
 }
 
 // AddResourceTemplate adds a resource template to an unstarted server.
 func (s *Server) AddResourceTemplate(template mcp.ResourceTemplate, handler server.ResourceTemplateHandlerFunc) {
-	s.resourceTemplates = append(s.resourceTemplates, server.ServerResourceTemplate{
-		Template: template,
-		Handler:  handler,
+	s.configure("AddResourceTemplate", func() {
+		s.resourceTemplates = append(s.resourceTemplates, server.ServerResourceTemplate{
+			Template: template,
+			Handler:  handler,
+		})
 	})
 }
 
 // AddResourceTemplates adds multiple resource templates to an unstarted server.
 func (s *Server) AddResourceTemplates(templates ...server.ServerResourceTemplate) {
-	s.resourceTemplates = append(s.resourceTemplates, templates...)
+	s.configure("AddResourceTemplates", func() {
+		s.resourceTemplates = append(s.resourceTemplates, templates...)
+	})
 }
 
 // AddServerOptions adds server options to an unstarted server.
 // These options are passed to server.NewMCPServer when the server is started,
 // allowing configuration of hooks, middleware, tool filters, and other server settings.
 func (s *Server) AddServerOptions(opts ...server.ServerOption) {
-	s.serverOpts = append(s.serverOpts, opts...)
+	s.configure("AddServerOptions", func() {
+		s.serverOpts = append(s.serverOpts, opts...)
+	})
 }
 
-// SetClientInfo sets the client info for the test client.
+// SetClientInfo sets the client info for the test client. Must be called before Start().
 func (s *Server) SetClientInfo(info mcp.Implementation) {
-	s.clientInfo = info
+	s.configure("SetClientInfo", func() {
+		s.clientInfo = info
+	})
 }
 
 // SetSamplingHandler registers a handler that responds to sampling requests
@@ -166,7 +246,9 @@ func (s *Server) SetClientInfo(info mcp.Implementation) {
 // The test client will advertise the sampling capability during initialization so
 // that the server is allowed to issue sampling requests.
 func (s *Server) SetSamplingHandler(h client.SamplingHandler) {
-	s.samplingHandler = h
+	s.configure("SetSamplingHandler", func() {
+		s.samplingHandler = h
+	})
 }
 
 // SetElicitationHandler registers a handler that responds to elicitation requests
@@ -174,22 +256,39 @@ func (s *Server) SetSamplingHandler(h client.SamplingHandler) {
 // The test client will advertise the elicitation capability during initialization so
 // that the server is allowed to issue elicitation requests.
 func (s *Server) SetElicitationHandler(h client.ElicitationHandler) {
-	s.elicitationHandler = h
+	s.configure("SetElicitationHandler", func() {
+		s.elicitationHandler = h
+	})
 }
 
 // SetRootsHandler registers a handler that responds to roots/list requests
 // (server.RequestRoots) made by tools under test. Must be called before Start().
 // The test client will advertise the roots capability during initialization.
 func (s *Server) SetRootsHandler(h client.RootsHandler) {
-	s.rootsHandler = h
+	s.configure("SetRootsHandler", func() {
+		s.rootsHandler = h
+	})
 }
 
 // Start starts the server in a goroutine. Make sure to defer Close() after Start().
 // When using NewServer(), the returned server is already started.
-// If Start returns an error, it has already cleaned up after itself:
-// the server goroutine, transport, and pipes are shut down, and a
-// later Close() is a no-op.
+// A server can be started once. Start returns ErrServerStarted or
+// ErrServerClosed, and changes nothing, when the server is already
+// started or has been closed.
+// If starting fails, Start has already cleaned up after itself:
+// the server goroutine, transport, and pipes are shut down, the server
+// is closed, and a later Close() is a no-op.
 func (s *Server) Start(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	switch s.state {
+	case stateStarted:
+		return ErrServerStarted
+	case stateClosed:
+		return ErrServerClosed
+	}
+	s.state = stateStarted
+
 	s.wg.Add(1)
 
 	ctx, s.cancel = context.WithCancel(ctx)
@@ -259,7 +358,7 @@ func (s *Server) Start(ctx context.Context) error {
 	// Use client.Start instead of transport.Start so that bidirectional request
 	// handlers (sampling, elicitation, roots) are registered before the Initialize handshake.
 	if err := s.client.Start(ctx); err != nil {
-		s.Close()
+		s.closeLocked()
 		return fmt.Errorf("client.Start(): %w", err)
 	}
 
@@ -267,7 +366,7 @@ func (s *Server) Start(ctx context.Context) error {
 	initReq.Params.ProtocolVersion = mcp.LATEST_PROTOCOL_VERSION
 	initReq.Params.ClientInfo = s.clientInfo
 	if _, err := s.client.Initialize(ctx, initReq); err != nil {
-		s.Close()
+		s.closeLocked()
 		return fmt.Errorf("client.Initialize(): %w", err)
 	}
 
@@ -276,45 +375,73 @@ func (s *Server) Start(ctx context.Context) error {
 
 // Close stops the server and cleans up resources like temporary directories.
 // It is safe to call Close multiple times, including concurrently and
-// after a failed Start; only the first call does the cleanup.
+// after a failed Start; only the first call does the cleanup. A Close
+// that overlaps a Start waits for it to finish.
+//
+// Close waits for the server goroutine, which waits for the handlers that
+// are still running. A handler that ignores its context would hold Close
+// forever, so after a while Close stops waiting, fails the test the server
+// was created for with a message that names the server, and returns.
 func (s *Server) Close() {
-	s.closeOnce.Do(func() {
-		if s.transport != nil {
-			s.transport.Close()
-			s.transport = nil
-			s.client = nil
-		}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.closeLocked()
+}
 
-		if s.cancel != nil {
-			s.cancel()
-			s.cancel = nil
-		}
+// closeLocked is Close for a caller that holds mu.
+func (s *Server) closeLocked() {
+	if s.state == stateClosed {
+		return
+	}
+	s.state = stateClosed
 
-		// Close the pipes before waiting: the server goroutine may be
-		// blocked writing its response to serverWriter (or reading from
-		// serverReader), and only closing the pipe releases it. Waiting
-		// first can deadlock a failed Start's cleanup.
-		if s.serverWriter != nil {
-			s.serverWriter.Close()
-		}
-		if s.serverReader != nil {
-			s.serverReader.Close()
-		}
-		if s.clientWriter != nil {
-			s.clientWriter.Close()
-		}
-		if s.clientReader != nil {
-			s.clientReader.Close()
-		}
+	if s.transport != nil {
+		s.transport.Close()
+		s.transport = nil
+		s.client = nil
+	}
 
-		// Wait for server goroutine to finish
+	if s.cancel != nil {
+		s.cancel()
+		s.cancel = nil
+	}
+
+	// Close the pipes before waiting: the server goroutine may be
+	// blocked writing its response to serverWriter (or reading from
+	// serverReader), and only closing the pipe releases it. Waiting
+	// first can deadlock a failed Start's cleanup.
+	if s.serverWriter != nil {
+		s.serverWriter.Close()
+	}
+	if s.serverReader != nil {
+		s.serverReader.Close()
+	}
+	if s.clientWriter != nil {
+		s.clientWriter.Close()
+	}
+	if s.clientReader != nil {
+		s.clientReader.Close()
+	}
+
+	// Wait for server goroutine to finish
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
 		s.wg.Wait()
+	}()
+	timer := time.NewTimer(s.closeTimeout)
+	defer timer.Stop()
+	select {
+	case <-stopped:
+	case <-timer.C:
+		s.errorf("mcptest: server %q did not stop within %s of Close; a handler is probably still running and ignoring its context", s.name, s.closeTimeout)
+	}
 
-		// Clear the pipe fields only after the goroutine is done, so
-		// the assignments cannot race with it.
-		s.serverReader, s.serverWriter = nil, nil
-		s.clientReader, s.clientWriter = nil, nil
-	})
+	// The server goroutine works on its own copies of the pipes, so
+	// clearing the fields cannot race with it, also when it is still
+	// running.
+	s.serverReader, s.serverWriter = nil, nil
+	s.clientReader, s.clientWriter = nil, nil
 }
 
 // Client returns an MCP client connected to the server.
