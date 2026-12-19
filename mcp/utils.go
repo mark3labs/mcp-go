@@ -1061,6 +1061,26 @@ func ParseBoolean(request CallToolRequest, key string, defaultValue bool) bool {
 	return cast.ToBool(v)
 }
 
+// integerArgument returns an argument for the integer helpers. A float64 that
+// encoding/json decoded from a JSON integer literal is replaced by that literal
+// from RawArguments, as GetInt does, so integers beyond 2^53 keep their value.
+func integerArgument(request CallToolRequest, key string, defaultValue any) any {
+	value := ParseArgument(request, key, defaultValue)
+	decoded, ok := value.(float64)
+	if !ok {
+		return value
+	}
+	raw := strings.TrimSpace(string(request.rawArgument(key)))
+	digits := strings.TrimPrefix(raw, "-")
+	if digits == "" || strings.TrimLeft(digits, "0123456789") != "" {
+		return value
+	}
+	if parsed, err := strconv.ParseFloat(raw, 64); err != nil || parsed != decoded {
+		return value
+	}
+	return json.Number(raw)
+}
+
 // checkedSignedInteger validates before narrowing or crossing signedness. Float
 // bounds are exact powers of two with an exclusive upper bound, since converting
 // MaxInt64 or MaxUint64 to float64 rounds up to an unrepresentable integer.
@@ -1179,7 +1199,7 @@ func checkedUnsignedInteger(value any, bits int) (uint64, bool) {
 // Missing, nil, unsupported (including pointers and named types), invalid or
 // out-of-range values (including non-finite floats) return defaultValue.
 func ParseInt64(request CallToolRequest, key string, defaultValue int64) int64 {
-	v, ok := checkedSignedInteger(ParseArgument(request, key, defaultValue), 64)
+	v, ok := checkedSignedInteger(integerArgument(request, key, defaultValue), 64)
 	if !ok {
 		return defaultValue
 	}
@@ -1193,7 +1213,7 @@ func ParseInt64(request CallToolRequest, key string, defaultValue int64) int64 {
 // Missing, nil, unsupported (including pointers and named types), invalid or
 // out-of-range values (including non-finite floats) return defaultValue.
 func ParseInt32(request CallToolRequest, key string, defaultValue int32) int32 {
-	v, ok := checkedSignedInteger(ParseArgument(request, key, defaultValue), 32)
+	v, ok := checkedSignedInteger(integerArgument(request, key, defaultValue), 32)
 	if !ok {
 		return defaultValue
 	}
@@ -1207,7 +1227,7 @@ func ParseInt32(request CallToolRequest, key string, defaultValue int32) int32 {
 // Missing, nil, unsupported (including pointers and named types), invalid or
 // out-of-range values (including non-finite floats) return defaultValue.
 func ParseInt16(request CallToolRequest, key string, defaultValue int16) int16 {
-	v, ok := checkedSignedInteger(ParseArgument(request, key, defaultValue), 16)
+	v, ok := checkedSignedInteger(integerArgument(request, key, defaultValue), 16)
 	if !ok {
 		return defaultValue
 	}
@@ -1221,7 +1241,7 @@ func ParseInt16(request CallToolRequest, key string, defaultValue int16) int16 {
 // Missing, nil, unsupported (including pointers and named types), invalid or
 // out-of-range values (including non-finite floats) return defaultValue.
 func ParseInt8(request CallToolRequest, key string, defaultValue int8) int8 {
-	v, ok := checkedSignedInteger(ParseArgument(request, key, defaultValue), 8)
+	v, ok := checkedSignedInteger(integerArgument(request, key, defaultValue), 8)
 	if !ok {
 		return defaultValue
 	}
@@ -1235,7 +1255,7 @@ func ParseInt8(request CallToolRequest, key string, defaultValue int8) int8 {
 // Missing, nil, unsupported (including pointers and named types), invalid or
 // out-of-range values (including non-finite floats) return defaultValue.
 func ParseInt(request CallToolRequest, key string, defaultValue int) int {
-	v, ok := checkedSignedInteger(ParseArgument(request, key, defaultValue), strconv.IntSize)
+	v, ok := checkedSignedInteger(integerArgument(request, key, defaultValue), strconv.IntSize)
 	if !ok {
 		return defaultValue
 	}
@@ -1250,7 +1270,7 @@ func ParseInt(request CallToolRequest, key string, defaultValue int) int {
 // Missing, nil, unsupported (including pointers and named types), invalid or
 // out-of-range values (including non-finite floats) return defaultValue.
 func ParseUInt(request CallToolRequest, key string, defaultValue uint) uint {
-	v, ok := checkedUnsignedInteger(ParseArgument(request, key, defaultValue), strconv.IntSize)
+	v, ok := checkedUnsignedInteger(integerArgument(request, key, defaultValue), strconv.IntSize)
 	if !ok {
 		return defaultValue
 	}
@@ -1265,7 +1285,7 @@ func ParseUInt(request CallToolRequest, key string, defaultValue uint) uint {
 // Missing, nil, unsupported (including pointers and named types), invalid or
 // out-of-range values (including non-finite floats) return defaultValue.
 func ParseUInt64(request CallToolRequest, key string, defaultValue uint64) uint64 {
-	v, ok := checkedUnsignedInteger(ParseArgument(request, key, defaultValue), 64)
+	v, ok := checkedUnsignedInteger(integerArgument(request, key, defaultValue), 64)
 	if !ok {
 		return defaultValue
 	}
@@ -1280,7 +1300,7 @@ func ParseUInt64(request CallToolRequest, key string, defaultValue uint64) uint6
 // Missing, nil, unsupported (including pointers and named types), invalid or
 // out-of-range values (including non-finite floats) return defaultValue.
 func ParseUInt32(request CallToolRequest, key string, defaultValue uint32) uint32 {
-	v, ok := checkedUnsignedInteger(ParseArgument(request, key, defaultValue), 32)
+	v, ok := checkedUnsignedInteger(integerArgument(request, key, defaultValue), 32)
 	if !ok {
 		return defaultValue
 	}
@@ -1295,7 +1315,7 @@ func ParseUInt32(request CallToolRequest, key string, defaultValue uint32) uint3
 // Missing, nil, unsupported (including pointers and named types), invalid or
 // out-of-range values (including non-finite floats) return defaultValue.
 func ParseUInt16(request CallToolRequest, key string, defaultValue uint16) uint16 {
-	v, ok := checkedUnsignedInteger(ParseArgument(request, key, defaultValue), 16)
+	v, ok := checkedUnsignedInteger(integerArgument(request, key, defaultValue), 16)
 	if !ok {
 		return defaultValue
 	}
@@ -1310,7 +1330,7 @@ func ParseUInt16(request CallToolRequest, key string, defaultValue uint16) uint1
 // Missing, nil, unsupported (including pointers and named types), invalid or
 // out-of-range values (including non-finite floats) return defaultValue.
 func ParseUInt8(request CallToolRequest, key string, defaultValue uint8) uint8 {
-	v, ok := checkedUnsignedInteger(ParseArgument(request, key, defaultValue), 8)
+	v, ok := checkedUnsignedInteger(integerArgument(request, key, defaultValue), 8)
 	if !ok {
 		return defaultValue
 	}
