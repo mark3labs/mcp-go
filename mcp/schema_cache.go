@@ -239,10 +239,11 @@ func LoadSchemaCache(path string) (*SchemaCache, error) {
 
 // TypeKey returns the canonical cache key for the Go type T as derived from
 // reflection. Named types use their full import path, including inside
-// pointers, slices, arrays, maps, and anonymous structs. Renaming or moving
-// the type will change this key, so callers that need a stable identifier
-// across refactors should pass an explicit key to [SchemaCache.Warm] and
-// [WithCachedInputSchemaKey].
+// pointers, slices, arrays, maps, and anonymous structs. A named struct also
+// lists its fields, so function-local types with the same name get distinct
+// keys. Renaming or moving the type, or changing its fields, will change this
+// key, so callers that need a stable identifier across refactors should pass
+// an explicit key to [SchemaCache.Warm] and [WithCachedInputSchemaKey].
 // Caches saved with the old package-name-only keys are still loadable; a
 // lookup using the new key misses and regenerates the schema.
 func TypeKey[T any]() string {
@@ -250,49 +251,65 @@ func TypeKey[T any]() string {
 }
 
 func schemaTypeKey(t reflect.Type) string {
+	return schemaTypeKeyFor(t, true)
+}
+
+// schemaTypeKeyFor builds the key for t. Function-local types share their
+// package path and name, so with expand a named struct also records its
+// fields; types inside those fields are only named, which keeps keys short
+// and finite for recursive types.
+func schemaTypeKeyFor(t reflect.Type, expand bool) string {
 	if t.Name() != "" {
+		key := t.Name()
 		if t.PkgPath() != "" {
-			return t.PkgPath() + "." + t.Name()
+			key = t.PkgPath() + "." + key
 		}
-		return t.Name()
+		if expand && t.Kind() == reflect.Struct {
+			key += " " + structTypeKey(t)
+		}
+		return key
 	}
 	switch t.Kind() {
 	case reflect.Pointer:
-		return "*" + schemaTypeKey(t.Elem())
+		return "*" + schemaTypeKeyFor(t.Elem(), expand)
 	case reflect.Slice:
-		return "[]" + schemaTypeKey(t.Elem())
+		return "[]" + schemaTypeKeyFor(t.Elem(), expand)
 	case reflect.Array:
-		return "[" + strconv.Itoa(t.Len()) + "]" + schemaTypeKey(t.Elem())
+		return "[" + strconv.Itoa(t.Len()) + "]" + schemaTypeKeyFor(t.Elem(), expand)
 	case reflect.Map:
-		return "map[" + schemaTypeKey(t.Key()) + "]" + schemaTypeKey(t.Elem())
+		return "map[" + schemaTypeKeyFor(t.Key(), expand) + "]" + schemaTypeKeyFor(t.Elem(), expand)
 	case reflect.Struct:
-		var key strings.Builder
-		key.WriteString("struct {")
-		for i := range t.NumField() {
-			field := t.Field(i)
-			if i > 0 {
-				key.WriteString(";")
-			}
-			key.WriteString(" ")
-			if !field.Anonymous {
-				if field.PkgPath != "" {
-					key.WriteString(field.PkgPath)
-					key.WriteString(".")
-				}
-				key.WriteString(field.Name)
-				key.WriteString(" ")
-			}
-			key.WriteString(schemaTypeKey(field.Type))
-			if field.Tag != "" {
-				key.WriteString(" ")
-				key.WriteString(strconv.Quote(string(field.Tag)))
-			}
-		}
-		key.WriteString(" }")
-		return key.String()
+		return structTypeKey(t)
 	default:
 		return t.String()
 	}
+}
+
+func structTypeKey(t reflect.Type) string {
+	var key strings.Builder
+	key.WriteString("struct {")
+	for i := range t.NumField() {
+		field := t.Field(i)
+		if i > 0 {
+			key.WriteString(";")
+		}
+		key.WriteString(" ")
+		if !field.Anonymous {
+			if field.PkgPath != "" {
+				key.WriteString(field.PkgPath)
+				key.WriteString(".")
+			}
+			key.WriteString(field.Name)
+			key.WriteString(" ")
+		}
+		key.WriteString(schemaTypeKeyFor(field.Type, false))
+		if field.Tag != "" {
+			key.WriteString(" ")
+			key.WriteString(strconv.Quote(string(field.Tag)))
+		}
+	}
+	key.WriteString(" }")
+	return key.String()
 }
 
 // SchemaFor returns the JSON schema generated for the Go type T, formatted as
