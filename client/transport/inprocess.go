@@ -144,14 +144,35 @@ func (c *InProcessTransport) forwardNotifications() {
 			if !ok {
 				return
 			}
-			c.notifyMu.RLock()
-			handler := c.onNotification
-			c.notifyMu.RUnlock()
-			if handler != nil {
-				handler(notification)
-			}
+			c.deliverNotification(notification)
 		}
 	}
+}
+
+func (c *InProcessTransport) deliverNotification(notification mcp.JSONRPCNotification) {
+	select {
+	case <-c.done:
+		return
+	default:
+	}
+	c.notifyMu.RLock()
+	handler := c.onNotification
+	c.notifyMu.RUnlock()
+	if handler != nil {
+		handler(notification)
+	}
+}
+
+// handleMessage passes msg to the server under session. Notifications the
+// server sends while handling it reach the client handler before this
+// returns, unless ctx ends first.
+func (c *InProcessTransport) handleMessage(ctx context.Context, session *server.InProcessSession, msg []byte) mcp.JSONRPCMessage {
+	if session == nil {
+		return c.server.HandleMessage(ctx, msg)
+	}
+	ctx, end := session.RequestContext(c.server.WithContext(ctx, session), c.deliverNotification)
+	defer end()
+	return c.server.HandleMessage(ctx, msg)
 }
 
 // sessionForSend reports whether the transport is closed and returns the
@@ -186,12 +207,7 @@ func (c *InProcessTransport) SendRequest(ctx context.Context, request JSONRPCReq
 	}
 	requestBytes = append(requestBytes, '\n')
 
-	// Add session to context if available
-	if session != nil {
-		ctx = c.server.WithContext(ctx, session)
-	}
-
-	respMessage := c.server.HandleMessage(ctx, requestBytes)
+	respMessage := c.handleMessage(ctx, session, requestBytes)
 	respByte, err := json.Marshal(respMessage)
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal response message: %w", err)
@@ -216,14 +232,21 @@ func (c *InProcessTransport) SendNotification(ctx context.Context, notification 
 		return fmt.Errorf("failed to marshal notification: %w", err)
 	}
 	notificationBytes = append(notificationBytes, '\n')
-	if session != nil {
-		ctx = c.server.WithContext(ctx, session)
-	}
-	c.server.HandleMessage(ctx, notificationBytes)
+	c.handleMessage(ctx, session, notificationBytes)
 
 	return nil
 }
 
+// SetNotificationHandler sets the handler for server notifications. A
+// notification sent while the server handles a client message is passed to
+// the handler on a goroutine that belongs to that message, so the handler can
+// run on several goroutines at once and must guard any state it shares. The
+// notifications of one message are delivered one at a time in the order they
+// were sent. The handler may send for the same message, for example through a
+// server it shares with the transport: that notification is delivered after
+// the handler returns, so the handler must not wait for it. The message's
+// send returns once the handler has returned for its notifications or its
+// context is done, whichever comes first.
 func (c *InProcessTransport) SetNotificationHandler(handler func(notification mcp.JSONRPCNotification)) {
 	c.notifyMu.Lock()
 	defer c.notifyMu.Unlock()
