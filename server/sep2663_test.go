@@ -142,6 +142,9 @@ func modernTaskMeta() map[string]any {
 			"extensions": map[string]any{
 				"io.modelcontextprotocol/tasks": map[string]any{},
 			},
+			"elicitation": map[string]any{"form": map[string]any{}, "url": map[string]any{}},
+			"sampling":    map[string]any{"tools": map[string]any{}},
+			"roots":       map[string]any{},
 		},
 	}
 }
@@ -357,7 +360,12 @@ func buildModernContext(ctx context.Context, _ *MCPServer) context.Context {
 		Modern:          true,
 		ProtocolVersion: "2026-07-28",
 		ClientCapabilities: &mcp.ClientCapabilities{
-			Extensions: map[string]any{mcp.ExtensionTasks: map[string]any{}},
+			Extensions:  map[string]any{mcp.ExtensionTasks: map[string]any{}},
+			Elicitation: &mcp.ElicitationCapability{Form: &struct{}{}, URL: &struct{}{}},
+			Sampling:    &mcp.SamplingCapability{Tools: &struct{}{}},
+			Roots: &struct {
+				ListChanged bool `json:"listChanged,omitempty"`
+			}{},
 		},
 	})
 }

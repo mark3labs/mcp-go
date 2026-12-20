@@ -3017,6 +3017,42 @@ func (s *MCPServer) executeRegularToolAsTask(
 	}
 }
 
+func validateTaskInputCapabilities(ctx context.Context, requests mcp.InputRequests) error {
+	info := RequestProtocolInfoFromContext(ctx)
+	if info == nil || !info.Modern {
+		return nil
+	}
+	caps := info.ClientCapabilities
+	if caps == nil {
+		caps = &mcp.ClientCapabilities{}
+	}
+	for key, request := range requests {
+		supported := false
+		switch request.Method {
+		case mcp.MethodElicitationCreate:
+			if caps.Elicitation != nil && request.Elicitation != nil {
+				switch request.Elicitation.Mode {
+				case "", mcp.ElicitationModeForm:
+					supported = caps.Elicitation.Form != nil
+				case mcp.ElicitationModeURL:
+					supported = caps.Elicitation.URL != nil
+				}
+			}
+		case mcp.MethodSamplingCreateMessage:
+			supported = caps.Sampling != nil && request.Sampling != nil
+			if supported && (len(request.Sampling.Tools) > 0 || request.Sampling.ToolChoice != nil) {
+				supported = caps.Sampling.Tools != nil
+			}
+		case mcp.MethodListRoots:
+			supported = caps.Roots != nil
+		}
+		if !supported {
+			return fmt.Errorf("task input %q (%s) requires undeclared client capabilities", key, request.Method)
+		}
+	}
+	return nil
+}
+
 // awaitTaskInput parks a task in input_required, publishing requests for the
 // client to answer via tasks/update, and blocks until all answers arrive or the
 // task is cancelled/expired (taskCtx done).
@@ -3030,6 +3066,10 @@ func (s *MCPServer) awaitTaskInput(
 	pending, err := copyTaskInputRequests(requests)
 	if err != nil {
 		s.completeTask(entry, nil, fmt.Errorf("tool %q input requests cannot be copied: %w", entry.toolName, err))
+		return nil, false
+	}
+	if err := validateTaskInputCapabilities(taskCtx, pending); err != nil {
+		s.completeTask(entry, nil, err)
 		return nil, false
 	}
 	s.tasksMu.Lock()

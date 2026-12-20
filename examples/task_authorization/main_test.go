@@ -40,7 +40,8 @@ func postTaskRequest(t *testing.T, srv *httptest.Server, token string, modern bo
 		params["_meta"] = map[string]any{
 			mcp.MetaKeyProtocolVersion: mcp.ProtocolVersion20260728,
 			mcp.MetaKeyClientCapabilities: map[string]any{
-				"extensions": map[string]any{mcp.ExtensionTasks: map[string]any{}},
+				"extensions":  map[string]any{mcp.ExtensionTasks: map[string]any{}},
+				"elicitation": map[string]any{"form": map[string]any{}},
 			},
 		}
 	}
