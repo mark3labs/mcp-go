@@ -113,26 +113,25 @@ func TestClient_ListingStartedBeforeAnInvalidationIsNotCached(t *testing.T) {
 	assert.False(t, c.knowsEvent("incident.created"))
 }
 
-func TestClient_PollEventsReturnsEventsErrors(t *testing.T) {
+func TestClient_PollEventsReturnsTypedErrors(t *testing.T) {
 	srv := server.NewMCPServer("events", "1.0.0", server.WithEvents(server.EventsOptions{}))
 	srv.AddEvent(server.ServerEvent{
 		Event: mcp.EventDescriptor{Name: "private", Description: "Private"},
 		OnSubscribe: func(context.Context, server.EventContext, map[string]any) error {
-			return server.NewHandlerError(mcp.NewEventsError(mcp.FORBIDDEN, "Forbidden", map[string]any{"reason": "no access"}))
+			return server.NewHandlerError(mcp.ForbiddenError{Message: "Forbidden", Reason: "no access"})
 		},
 	})
 	c := newEventsClient(t, srv)
 
 	_, err := c.PollEvents(t.Context(), mcp.PollEventsRequest{Params: mcp.PollEventsParams{Name: "missing"}})
-	var eventsErr *mcp.EventsError
-	require.ErrorAs(t, err, &eventsErr)
-	assert.Equal(t, mcp.NOT_FOUND, eventsErr.Code)
-	assert.Equal(t, "event", eventsErr.Data["kind"])
+	var notFound mcp.NotFoundError
+	require.ErrorAs(t, err, &notFound)
+	assert.Equal(t, "event", notFound.Kind)
 
 	_, err = c.PollEvents(t.Context(), mcp.PollEventsRequest{Params: mcp.PollEventsParams{Name: "private"}})
-	require.ErrorAs(t, err, &eventsErr)
-	assert.Equal(t, mcp.FORBIDDEN, eventsErr.Code)
-	assert.Equal(t, "no access", eventsErr.Data["reason"])
+	var forbidden mcp.ForbiddenError
+	require.ErrorAs(t, err, &forbidden)
+	assert.Equal(t, "no access", forbidden.Reason)
 }
 
 func TestClient_ListEventsExcludesInvalidHeaderAnnotations(t *testing.T) {
@@ -192,7 +191,7 @@ func TestClient_SubscribeToEventEndsWhenTheServerRefuses(t *testing.T) {
 			mu.Lock()
 			defer mu.Unlock()
 			if !allowed {
-				return nil, server.NewHandlerError(mcp.NewEventsError(mcp.FORBIDDEN, "Forbidden", nil))
+				return nil, server.NewHandlerError(mcp.ForbiddenError{Message: "Forbidden"})
 			}
 			return &server.EventResult{Cursor: new(string)}, nil
 		},
@@ -213,9 +212,8 @@ func TestClient_SubscribeToEventEndsWhenTheServerRefuses(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("the subscription did not end")
 	}
-	var eventsErr *mcp.EventsError
-	require.ErrorAs(t, sub.Err(), &eventsErr)
-	assert.Equal(t, mcp.FORBIDDEN, eventsErr.Code)
+	var forbidden mcp.ForbiddenError
+	require.ErrorAs(t, sub.Err(), &forbidden)
 }
 
 func TestClient_SubscribeToEventChoosesADeliveryMode(t *testing.T) {
@@ -227,9 +225,8 @@ func TestClient_SubscribeToEventChoosesADeliveryMode(t *testing.T) {
 	require.ErrorIs(t, err, ErrNoCompatibleDeliveryMode)
 
 	_, err = c.SubscribeToEvent(t.Context(), EventSubscriptionOptions{Name: "missing"})
-	var eventsErr *mcp.EventsError
-	require.ErrorAs(t, err, &eventsErr)
-	assert.Equal(t, mcp.NOT_FOUND, eventsErr.Code)
+	var notFound mcp.NotFoundError
+	require.ErrorAs(t, err, &notFound)
 
 	_, err = chooseDeliveryMode(mcp.EventDescriptor{Name: "x", Delivery: []mcp.DeliveryMode{mcp.DeliveryModeWebhook}}, "")
 	require.ErrorIs(t, err, ErrNoCompatibleDeliveryMode)
@@ -244,12 +241,11 @@ func TestClient_SubscribeToEventStopsOnPermanentPollErrors(t *testing.T) {
 		{
 			name: "forbidden",
 			stop: func(_ *testing.T, srv *server.MCPServer, _ *Client) {
-				srv.TerminateEvent(regionEvent().Name, "", server.NewHandlerError(mcp.NewEventsError(mcp.FORBIDDEN, "access revoked", nil)))
+				srv.TerminateEventSubscriptions(regionEvent().Name, "", server.NewHandlerError(mcp.ForbiddenError{Message: "access revoked"}))
 			},
 			assertError: func(t *testing.T, err error) {
-				var eventsErr *mcp.EventsError
-				require.ErrorAs(t, err, &eventsErr)
-				assert.Equal(t, mcp.FORBIDDEN, eventsErr.Code)
+				var forbidden mcp.ForbiddenError
+				require.ErrorAs(t, err, &forbidden)
 			},
 		},
 		{
@@ -319,11 +315,82 @@ func TestEventDedupeForgetsTheOldestIDs(t *testing.T) {
 }
 
 func TestTerminalPollError(t *testing.T) {
-	assert.True(t, terminalPollError(mcp.NewEventsError(mcp.FORBIDDEN, "Forbidden", nil)))
+	assert.True(t, terminalPollError(mcp.ForbiddenError{Message: "Forbidden"}))
 	assert.True(t, terminalPollError(mcp.ErrInvalidParams))
 	assert.True(t, terminalPollError(mcp.HeaderMismatchError{Header: "Mcp-Param-Zone"}))
-	assert.False(t, terminalPollError(mcp.NewEventsError(mcp.RESOURCE_EXHAUSTED, "too many subscriptions", nil)))
+	assert.False(t, terminalPollError(mcp.ResourceExhaustedError{Message: "too many subscriptions", Limit: "subscriptions"}))
+	assert.True(t, terminalPollError(mcp.NotFoundError{Kind: "event"}))
+	assert.True(t, terminalPollError(mcp.UnsupportedError{Feature: "deliveryMode"}))
 	assert.False(t, terminalPollError(errors.New("connection reset")))
+}
+
+func TestClient_EventsNeedAModernConnection(t *testing.T) {
+	srv := server.NewMCPServer("events", "1.0.0", server.WithEvents(server.EventsOptions{}))
+	srv.AddEvent(server.ServerEvent{Event: regionEvent()})
+	httpServer := httptest.NewServer(server.NewStreamableHTTPServer(srv))
+	t.Cleanup(httpServer.Close)
+	tr, err := transport.NewStreamableHTTP(httpServer.URL)
+	require.NoError(t, err)
+	c := NewClient(tr)
+	t.Cleanup(func() { _ = c.Close() })
+	require.NoError(t, c.Start(t.Context()))
+	_, err = c.Initialize(t.Context(), mcp.InitializeRequest{Params: mcp.InitializeParams{
+		ProtocolVersion: mcp.LATEST_LEGACY_PROTOCOL_VERSION,
+		ClientInfo:      mcp.Implementation{Name: "legacy", Version: "1.0.0"},
+	}})
+	require.NoError(t, err)
+	require.False(t, c.isModern())
+
+	_, ok := c.EventsCapability()
+	assert.False(t, ok, "the server does not advertise events on a legacy connection")
+	_, err = c.SubscribeToEvent(t.Context(), EventSubscriptionOptions{Name: regionEvent().Name})
+	require.ErrorIs(t, err, ErrEventsUnsupported)
+}
+
+func TestClient_SubscribeToEventResubscribesAfterASchemaChange(t *testing.T) {
+	var mu sync.Mutex
+	stale := false
+	srv := server.NewMCPServer("events", "1.0.0", server.WithEvents(server.EventsOptions{DefaultNextPoll: 10 * time.Millisecond}))
+	srv.AddEvent(server.ServerEvent{
+		Event: mcp.EventDescriptor{Name: "tick", Description: "Tick"},
+		Check: func(_ context.Context, request server.EventCheckRequest) (*server.EventResult, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			if stale && request.Cursor != nil && *request.Cursor == "old" {
+				return nil, server.NewHandlerError(mcp.UnsupportedError{Feature: "inputSchema", Reason: "schema_changed"})
+			}
+			if request.Cursor == nil {
+				cursor := "old"
+				if stale {
+					cursor = "new"
+				}
+				return &server.EventResult{Cursor: &cursor}, nil
+			}
+			return &server.EventResult{Cursor: request.Cursor}, nil
+		},
+	})
+	c := newEventsClient(t, srv)
+
+	gaps := make(chan string, 4)
+	sub, err := c.SubscribeToEvent(t.Context(), EventSubscriptionOptions{
+		Name:      "tick",
+		PollFloor: 10 * time.Millisecond,
+		OnGap:     func(cursor *string) { gaps <- *cursor },
+	})
+	require.NoError(t, err)
+	defer sub.Close()
+	require.Eventually(t, func() bool { return sub.Cursor() != nil && *sub.Cursor() == "old" }, 2*time.Second, 5*time.Millisecond)
+
+	mu.Lock()
+	stale = true
+	mu.Unlock()
+	select {
+	case cursor := <-gaps:
+		assert.Equal(t, "new", cursor, "the subscription starts again from now and reports the gap")
+	case <-time.After(2 * time.Second):
+		t.Fatal("the subscription did not resubscribe")
+	}
+	assert.NoError(t, sub.Err())
 }
 
 func TestClient_SubscribeToEventRecoversFromAHeaderMismatch(t *testing.T) {
@@ -362,7 +429,7 @@ func TestClient_SubscribeToEventRetriesResourceExhausted(t *testing.T) {
 			defer mu.Unlock()
 			if exhausted > 0 {
 				exhausted--
-				return nil, server.NewHandlerError(mcp.NewEventsError(mcp.RESOURCE_EXHAUSTED, "quota", map[string]any{"limit": "quota"}))
+				return nil, server.NewHandlerError(mcp.ResourceExhaustedError{Message: "quota", Limit: "quota"})
 			}
 			return &server.EventResult{Cursor: new(string)}, nil
 		},

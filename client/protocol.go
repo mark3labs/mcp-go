@@ -183,11 +183,6 @@ func (c *Client) applyStandardHeaders(header http.Header, method string, params 
 			}
 		}
 	}
-	if mcp.MCPMethod(method) == mcp.MethodEventsPoll {
-		for name, value := range mcp.GenerateParamHeadersWithBindings(c.eventHeaderBindings(encoded), encoded) {
-			header.Set(name, value)
-		}
-	}
 
 	return header
 }

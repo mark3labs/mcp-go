@@ -2,7 +2,6 @@ package mcp
 
 import (
 	"encoding/json"
-	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -32,21 +31,57 @@ func TestEventOccurrence_AbsentCursorIsNil(t *testing.T) {
 	assert.Nil(t, occurrence.Cursor)
 }
 
-func TestJSONRPCErrorDetails_AsErrorReturnsEventsErrors(t *testing.T) {
-	for _, code := range []int{NOT_FOUND, FORBIDDEN, RESOURCE_EXHAUSTED, UNSUPPORTED, CALLBACK_ENDPOINT_ERROR} {
-		details := &JSONRPCErrorDetails{Code: code, Message: "m", Data: map[string]any{"kind": "event"}}
-		var eventsErr *EventsError
-		require.True(t, errors.As(details.AsError(), &eventsErr), "code %d", code)
-		assert.Equal(t, code, eventsErr.Code)
-		assert.Equal(t, "event", eventsErr.Data["kind"])
+func TestJSONRPCErrorDetails_AsErrorReturnsTypedGeneralErrors(t *testing.T) {
+	tests := []struct {
+		name    string
+		details JSONRPCErrorDetails
+		want    error
+	}{
+		{"not found", JSONRPCErrorDetails{Code: NOT_FOUND, Message: "m", Data: map[string]any{"kind": "event"}}, NotFoundError{Message: "m", Kind: "event"}},
+		{"forbidden", JSONRPCErrorDetails{Code: FORBIDDEN, Message: "m", Data: map[string]any{"reason": "Access revoked"}}, ForbiddenError{Message: "m", Reason: "Access revoked"}},
+		{"resource exhausted", JSONRPCErrorDetails{Code: RESOURCE_EXHAUSTED, Message: "m", Data: map[string]any{"limit": "subscriptions", "max": float64(8)}}, ResourceExhaustedError{Message: "m", Limit: "subscriptions", Max: 8}},
+		{"unsupported", JSONRPCErrorDetails{Code: UNSUPPORTED, Message: "m", Data: map[string]any{"feature": "inputSchema", "reason": "schema_changed"}}, UnsupportedError{Message: "m", Feature: "inputSchema", Reason: "schema_changed"}},
+		{"callback endpoint", JSONRPCErrorDetails{Code: CALLBACK_ENDPOINT_ERROR, Message: "m", Data: map[string]any{"reason": "timeout"}}, CallbackEndpointError{Message: "m", Reason: "timeout"}},
+		{"data of another shape", JSONRPCErrorDetails{Code: NOT_FOUND, Message: "m", Data: "text"}, NotFoundError{Message: "m"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, tt.details.AsError())
+		})
 	}
 }
 
-func TestEventsError_JSONRPCError(t *testing.T) {
-	response := NewEventsError(UNSUPPORTED, "Unsupported", map[string]any{"feature": "deliveryMode", "value": "push"}).JSONRPCError()
-	assert.Equal(t, UNSUPPORTED, response.Error.Code)
-	assert.Equal(t, "Unsupported", response.Error.Message)
-	assert.Equal(t, map[string]any{"feature": "deliveryMode", "value": "push"}, response.Error.Data)
+func TestGeneralErrors_JSONRPCErrorRoundTrips(t *testing.T) {
+	for _, err := range []interface {
+		error
+		JSONRPCError() JSONRPCError
+	}{
+		NotFoundError{Message: "unknown event", Kind: "event"},
+		ForbiddenError{Message: "Forbidden", Reason: "Access revoked"},
+		ResourceExhaustedError{Message: "limit", Limit: "subscriptions", Max: 4},
+		UnsupportedError{Message: "Unsupported", Feature: "deliveryMode", Value: "push"},
+		CallbackEndpointError{Message: "unreachable", Reason: "timeout"},
+	} {
+		encoded, marshalErr := json.Marshal(err.JSONRPCError())
+		require.NoError(t, marshalErr)
+		var response JSONRPCError
+		require.NoError(t, json.Unmarshal(encoded, &response))
+		assert.Equal(t, err, response.Error.AsError())
+	}
+}
+
+func TestGeneralErrors_DefaultMessageIsTheSpecName(t *testing.T) {
+	assert.Equal(t, "Forbidden", ForbiddenError{}.JSONRPCError().Error.Message)
+	assert.Equal(t, `{"code":-32025,"message":"ResourceExhausted","data":{"limit":"subscriptions"}}`,
+		mustJSON(t, ResourceExhaustedError{Limit: "subscriptions"}.JSONRPCError().Error))
+	assert.Equal(t, `{"code":-32023,"message":"NotFound"}`, mustJSON(t, NotFoundError{}.JSONRPCError().Error))
+}
+
+func mustJSON(t *testing.T, v any) string {
+	t.Helper()
+	encoded, err := json.Marshal(v)
+	require.NoError(t, err)
+	return string(encoded)
 }
 
 func TestEventsPollCarriesTheEventNameHeader(t *testing.T) {

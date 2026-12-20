@@ -13,8 +13,9 @@ import (
 )
 
 // ErrEventsUnsupported is returned by the events methods when the server did
-// not advertise the SEP-3415 events extension ([mcp.ExtensionEvents]). A
-// client must not send events/* requests to such a server.
+// not advertise the SEP-3415 events extension ([mcp.ExtensionEvents]), or the
+// connection does not use protocol version 2026-07-28 or later, for which the
+// extension is defined. A client must not send events/* requests then.
 var ErrEventsUnsupported = errors.New("server does not support the events extension")
 
 // EventsCapability returns the server's settings for the SEP-3415 events
@@ -32,7 +33,7 @@ func (c *Client) EventsCapability() (mcp.EventsCapability, bool) {
 }
 
 func (c *Client) requireEvents() error {
-	if _, ok := c.EventsCapability(); !ok {
+	if _, ok := c.EventsCapability(); !ok || !c.isModern() {
 		return ErrEventsUnsupported
 	}
 	return nil
@@ -108,8 +109,8 @@ func (c *Client) ListEvents(
 // cached, such as after notifications/events/list_changed, it lists the event
 // types first with the poll's outbound headers and uses the descriptor listed.
 //
-// Errors defined by SEP-3415, such as NOT_FOUND or FORBIDDEN, are returned
-// as *mcp.EventsError.
+// The errors SEP-3415 defines are returned as their types, such as
+// [mcp.NotFoundError] or [mcp.ForbiddenError].
 func (c *Client) PollEvents(
 	ctx context.Context,
 	request mcp.PollEventsRequest,
@@ -254,23 +255,4 @@ func (c *Client) forgetEvents() {
 	defer c.eventsMu.Unlock()
 	c.knownEvents = nil
 	c.eventsGen++
-}
-
-// eventHeaderBindings returns the x-mcp-header bindings of the cached event
-// type named by an events/poll request, or nil when the client has not
-// listed it.
-func (c *Client) eventHeaderBindings(params json.RawMessage) []mcp.ParamHeaderBinding {
-	var poll struct {
-		Name string `json:"name"`
-	}
-	if err := json.Unmarshal(params, &poll); err != nil || poll.Name == "" {
-		return nil
-	}
-	c.eventsMu.RLock()
-	event, ok := c.knownEvents[poll.Name]
-	c.eventsMu.RUnlock()
-	if !ok {
-		return nil
-	}
-	return mcp.ExtractSchemaParamHeaderBindings(event.InputSchema)
 }

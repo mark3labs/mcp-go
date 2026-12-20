@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"net/http"
 	"strconv"
 	"sync"
 	"testing"
@@ -163,7 +162,7 @@ func TestEvents_AddEventRejectsInvalidDefinitions(t *testing.T) {
 		{name: "no name"},
 		{name: "bad schema", event: ServerEvent{Event: mcp.EventDescriptor{Name: "x", InputSchema: json.RawMessage(`{`)}}},
 		{name: "match+check", event: ServerEvent{Event: mcp.EventDescriptor{Name: "x"}, Check: (&counterCheck{}).check, Match: func(EventContext, EventInput, map[string]any) bool { return true }}},
-		{name: "noReplay without check", event: ServerEvent{Event: mcp.EventDescriptor{Name: "x"}, NoReplay: true}},
+		{name: "input schema not an object", event: ServerEvent{Event: mcp.EventDescriptor{Name: "x", InputSchema: json.RawMessage(`{"type":"string"}`)}}},
 		{name: "empty header", event: ServerEvent{Event: mcp.EventDescriptor{Name: "x", InputSchema: json.RawMessage(`{"type":"object","properties":{"r":{"type":"string","x-mcp-header":""}}}`)}}},
 	}
 	for _, tt := range tests {
@@ -236,7 +235,7 @@ func TestEvents_PollCheckWithoutACursorFails(t *testing.T) {
 	})
 
 	rpcErr := pollError(t, srv, map[string]any{"name": "push.only"})
-	assert.Equal(t, mcp.INTERNAL_ERROR, rpcErr.Code, "a check without replay sets NoReplay")
+	assert.Equal(t, mcp.INTERNAL_ERROR, rpcErr.Code, "an upstream without replay is served as emit-only")
 }
 
 func TestEvents_PollErrors(t *testing.T) {
@@ -250,7 +249,7 @@ func TestEvents_PollErrors(t *testing.T) {
 		Check: func(_ context.Context, request EventCheckRequest) (*EventResult, error) {
 			switch request.Arguments["severity"] {
 			case "P1":
-				return nil, NewHandlerError(mcp.NewEventsError(mcp.FORBIDDEN, "Forbidden", map[string]any{"reason": "no access"}))
+				return nil, NewHandlerError(mcp.ForbiddenError{Message: "Forbidden", Reason: "no access"})
 			default:
 				return nil, errors.New("upstream failed")
 			}
@@ -466,7 +465,7 @@ func TestEvents_PollLeasesDriveSubscribeHooks(t *testing.T) {
 		var subscribed, unsubscribed []string
 		srv := NewMCPServer("events", "1.0.0", WithEvents(EventsOptions{
 			PollSubscriptionTTL: time.Minute,
-			GetPrincipal:        func(context.Context) (string, bool) { return "alice", true },
+			PrincipalFunc:       func(context.Context) (string, bool) { return "alice", true },
 		}))
 		srv.AddEvent(ServerEvent{
 			Event: mcp.EventDescriptor{Name: "slack.message", Description: "Message"},
@@ -516,7 +515,7 @@ func TestEvents_RefusedSubscriptionKeepsNoLease(t *testing.T) {
 		Event: mcp.EventDescriptor{Name: "private", Description: "Private"},
 		OnSubscribe: func(context.Context, EventContext, map[string]any) error {
 			attempts++
-			return NewHandlerError(mcp.NewEventsError(mcp.FORBIDDEN, "Forbidden", nil))
+			return NewHandlerError(mcp.ForbiddenError{Message: "Forbidden"})
 		},
 	})
 
@@ -555,7 +554,7 @@ func TestEvents_PollNeverSubscribesThroughADeletedEntry(t *testing.T) {
 	var srv *MCPServer
 	var replace sync.Once
 	srv = NewMCPServer("events", "1.0.0", WithEvents(EventsOptions{
-		GetPrincipal: func(context.Context) (string, bool) {
+		PrincipalFunc: func(context.Context) (string, bool) {
 			replace.Do(func() {
 				srv.DeleteEvents("tick")
 				srv.AddEvent(ServerEvent{Event: mcp.EventDescriptor{Name: "tick"}})
@@ -688,7 +687,7 @@ func TestEvents_PrincipalsGetTheirOwnSubscriptions(t *testing.T) {
 	var mu sync.Mutex
 	ids := map[string][]string{}
 	srv := NewMCPServer("events", "1.0.0", WithEvents(EventsOptions{
-		GetPrincipal: func(ctx context.Context) (string, bool) { return callerFrom(ctx), true },
+		PrincipalFunc: func(ctx context.Context) (string, bool) { return callerFrom(ctx), true },
 	}))
 	srv.AddEvent(ServerEvent{
 		Event: mcp.EventDescriptor{Name: "slack.message", Description: "Message"},
@@ -697,7 +696,7 @@ func TestEvents_PrincipalsGetTheirOwnSubscriptions(t *testing.T) {
 			defer mu.Unlock()
 			ids[ec.Principal] = append(ids[ec.Principal], ec.SubscriptionID)
 			if ec.Principal != "alice" {
-				return NewHandlerError(mcp.NewEventsError(mcp.FORBIDDEN, "Forbidden", nil))
+				return NewHandlerError(mcp.ForbiddenError{Message: "Forbidden"})
 			}
 			return nil
 		},
@@ -732,7 +731,7 @@ func TestEvents_TerminateEndsASubscription(t *testing.T) {
 	var mu sync.Mutex
 	var subscribed, unsubscribed []string
 	srv := NewMCPServer("events", "1.0.0", WithEvents(EventsOptions{
-		GetPrincipal: func(ctx context.Context) (string, bool) { return callerFrom(ctx), true },
+		PrincipalFunc: func(ctx context.Context) (string, bool) { return callerFrom(ctx), true },
 	}))
 	srv.AddEvent(ServerEvent{
 		Event: mcp.EventDescriptor{Name: "tick", Description: "Tick"},
@@ -756,7 +755,7 @@ func TestEvents_TerminateEndsASubscription(t *testing.T) {
 	alice := subscribed[0]
 	mu.Unlock()
 
-	srv.TerminateEvent("tick", alice, NewHandlerError(mcp.NewEventsError(mcp.FORBIDDEN, "access revoked", nil)))
+	srv.TerminateEventSubscriptions("tick", alice, NewHandlerError(mcp.ForbiddenError{Message: "access revoked"}))
 	mu.Lock()
 	assert.Equal(t, []string{"alice"}, unsubscribed)
 	mu.Unlock()
@@ -774,50 +773,10 @@ func TestEvents_TerminateEndsASubscription(t *testing.T) {
 	assert.Len(t, subscribed, 3)
 }
 
-func TestEvents_NoReplayCheckFeedsEveryClientOfASubscription(t *testing.T) {
-	var mu sync.Mutex
-	var calls int
-	srv := NewMCPServer("events", "1.0.0", WithEvents(EventsOptions{}))
-	srv.AddEvent(ServerEvent{
-		Event:    mcp.EventDescriptor{Name: "push.only", Description: "No replay"},
-		NoReplay: true,
-		Check: func(_ context.Context, request EventCheckRequest) (*EventResult, error) {
-			mu.Lock()
-			defer mu.Unlock()
-			assert.Nil(t, request.Cursor)
-			calls++
-			return &EventResult{Events: []EventInput{{EventID: "evt_" + strconv.Itoa(calls)}}}, nil
-		},
-	})
-
-	a := poll(t, srv, map[string]any{"name": "push.only"})
-	assert.Empty(t, a.Events, "a subscription starts from now")
-	require.NotNil(t, a.Cursor)
-	b := poll(t, srv, map[string]any{"name": "push.only"})
-	assert.Empty(t, b.Events)
-
-	a = poll(t, srv, map[string]any{"name": "push.only", "cursor": *a.Cursor})
-	b = poll(t, srv, map[string]any{"name": "push.only", "cursor": *b.Cursor})
-	ids := func(result mcp.PollEventsResult) []string {
-		var out []string
-		for _, event := range result.Events {
-			out = append(out, event.EventID)
-		}
-		return out
-	}
-	assert.Equal(t, []string{"evt_2", "evt_3"}, ids(a))
-	assert.Equal(t, []string{"evt_3", "evt_4"}, ids(b), "clients sharing a subscription each get every event")
-	assert.False(t, b.Truncated)
-
-	stale := poll(t, srv, map[string]any{"name": "push.only", "cursor": "0000000000000000-1"})
-	assert.True(t, stale.Truncated, "a cursor of another process or lease is a gap")
-	assert.Empty(t, stale.Events)
-}
-
 func TestEvents_PrincipalsGetAShareOfTheSubscriptions(t *testing.T) {
 	srv := NewMCPServer("events", "1.0.0", WithEvents(EventsOptions{
-		MaxPollSubscriptions: 8,
-		GetPrincipal:         func(ctx context.Context) (string, bool) { return callerFrom(ctx), callerFrom(ctx) != "" },
+		MaxSubscriptions: 8,
+		PrincipalFunc:    func(ctx context.Context) (string, bool) { return callerFrom(ctx), callerFrom(ctx) != "" },
 	}))
 	srv.AddEvent(ServerEvent{Event: mcp.EventDescriptor{Name: "tick", Description: "Tick"}})
 	for _, n := range []int{1, 2} {
@@ -880,7 +839,7 @@ func TestEvents_ConcurrentFirstPollsSubscribeOnce(t *testing.T) {
 
 func TestEvents_PollSubscriptionsAreCapped(t *testing.T) {
 	var subscribes int
-	srv := NewMCPServer("events", "1.0.0", WithEvents(EventsOptions{MaxPollSubscriptions: 2}))
+	srv := NewMCPServer("events", "1.0.0", WithEvents(EventsOptions{MaxSubscriptions: 2}))
 	srv.AddEvent(ServerEvent{
 		Event:       mcp.EventDescriptor{Name: "tick", Description: "Tick"},
 		OnSubscribe: func(context.Context, EventContext, map[string]any) error { subscribes++; return nil },
@@ -1006,16 +965,42 @@ func TestEvents_TerminateWithoutAnErrorSendsForbidden(t *testing.T) {
 			OnUnsubscribe: func(context.Context, EventContext, map[string]any) { unsubscribes++ },
 		})
 		poll(t, srv, map[string]any{"name": "tick"})
-		srv.TerminateEvent("tick", "", nil)
+		srv.TerminateEventSubscriptions("tick", "", nil)
 		time.Sleep(2 * time.Minute)
 		synctest.Wait()
 		assert.Equal(t, 1, unsubscribes, "expiry does not end a terminated lease again")
 
 		poll(t, srv, map[string]any{"name": "tick"})
-		srv.TerminateEvent("tick", "", nil)
+		srv.TerminateEventSubscriptions("tick", "", nil)
 		rpcErr := pollError(t, srv, map[string]any{"name": "tick"})
 		assert.Equal(t, mcp.FORBIDDEN, rpcErr.Code)
 	})
+}
+
+func TestEvents_CompatibleReplacementKeepsSubscriptions(t *testing.T) {
+	var subscribes, oldUnsubscribes, newUnsubscribes int
+	srv := NewMCPServer("events", "1.0.0", WithEvents(EventsOptions{}))
+	srv.AddEvent(ServerEvent{
+		Event:         mcp.EventDescriptor{Name: "tick", Description: "Tick"},
+		OnSubscribe:   func(context.Context, EventContext, map[string]any) error { subscribes++; return nil },
+		OnUnsubscribe: func(context.Context, EventContext, map[string]any) { oldUnsubscribes++ },
+	})
+	start := poll(t, srv, map[string]any{"name": "tick"})
+	require.NoError(t, srv.EmitEvent(t.Context(), "tick", EventInput{EventID: "e1"}))
+
+	srv.AddEvent(ServerEvent{
+		Event:         mcp.EventDescriptor{Name: "tick", Description: "A tick, described again", InputSchema: json.RawMessage(`{ "type": "object" }`)},
+		OnSubscribe:   func(context.Context, EventContext, map[string]any) error { subscribes++; return nil },
+		OnUnsubscribe: func(context.Context, EventContext, map[string]any) { newUnsubscribes++ },
+	})
+	assert.Equal(t, 0, oldUnsubscribes, "a description change does not end subscriptions")
+	next := poll(t, srv, map[string]any{"name": "tick", "cursor": *start.Cursor})
+	require.Len(t, next.Events, 1, "the buffer carries over")
+	assert.Equal(t, 1, subscribes, "the subscription is not started again")
+
+	srv.DeleteEvents("tick")
+	assert.Equal(t, 0, oldUnsubscribes)
+	assert.Equal(t, 1, newUnsubscribes, "the definition in place when it ends runs OnUnsubscribe")
 }
 
 func TestEvents_ReplacingADefinitionSubscribesAgain(t *testing.T) {
@@ -1028,9 +1013,9 @@ func TestEvents_ReplacingADefinitionSubscribesAgain(t *testing.T) {
 	start := poll(t, srv, map[string]any{"name": "tick"})
 
 	srv.AddEvent(ServerEvent{
-		Event: mcp.EventDescriptor{Name: "tick", Description: "Tick"},
+		Event: mcp.EventDescriptor{Name: "tick", Description: "Tick", InputSchema: json.RawMessage(`{"type":"object","properties":{"n":{"type":"integer"}}}`)},
 		OnSubscribe: func(context.Context, EventContext, map[string]any) error {
-			return NewHandlerError(mcp.NewEventsError(mcp.FORBIDDEN, "Forbidden", nil))
+			return NewHandlerError(mcp.ForbiddenError{Message: "Forbidden"})
 		},
 	})
 	assert.Equal(t, 1, unsubscribes, "the old definition's subscriptions end")
@@ -1091,39 +1076,10 @@ func TestEvents_DeleteDuringOnSubscribeFencesTheNextLease(t *testing.T) {
 	})
 }
 
-func TestEvents_NoReplayGapsReachEveryCursor(t *testing.T) {
-	var mu sync.Mutex
-	truncated := false
-	srv := NewMCPServer("events", "1.0.0", WithEvents(EventsOptions{}))
-	srv.AddEvent(ServerEvent{
-		Event:    mcp.EventDescriptor{Name: "push.only", Description: "No replay"},
-		NoReplay: true,
-		Check: func(context.Context, EventCheckRequest) (*EventResult, error) {
-			mu.Lock()
-			defer mu.Unlock()
-			result := &EventResult{Truncated: truncated}
-			truncated = false
-			return result, nil
-		},
-	})
-	a := poll(t, srv, map[string]any{"name": "push.only"})
-	b := poll(t, srv, map[string]any{"name": "push.only"})
-
-	mu.Lock()
-	truncated = true
-	mu.Unlock()
-	a = poll(t, srv, map[string]any{"name": "push.only", "cursor": *a.Cursor})
-	assert.True(t, a.Truncated, "the poll that saw the loss reports it")
-	b = poll(t, srv, map[string]any{"name": "push.only", "cursor": *b.Cursor})
-	assert.True(t, b.Truncated, "so does another cursor reading past it")
-	a = poll(t, srv, map[string]any{"name": "push.only", "cursor": *a.Cursor})
-	assert.False(t, a.Truncated, "a gap is reported once per cursor")
-}
-
 func TestEvents_CallersWithoutAPrincipalShareOneAllowance(t *testing.T) {
 	srv := NewMCPServer("events", "1.0.0", WithEvents(EventsOptions{
-		MaxPollSubscriptions: 4,
-		GetPrincipal:         func(ctx context.Context) (string, bool) { return callerFrom(ctx), false },
+		MaxSubscriptions: 4,
+		PrincipalFunc:    func(ctx context.Context) (string, bool) { return callerFrom(ctx), false },
 	}))
 	srv.AddEvent(ServerEvent{Event: mcp.EventDescriptor{Name: "tick", Description: "Tick"}})
 	_, rpcErr := pollAs(t, srv, "unverified-a", map[string]any{"name": "tick"})
@@ -1144,26 +1100,24 @@ func TestEvents_StaleDefinitionCannotSubscribe(t *testing.T) {
 	})
 	stale, ok := srv.eventEntry("tick")
 	require.True(t, ok)
-	srv.AddEvent(ServerEvent{Event: mcp.EventDescriptor{Name: "tick", Description: "Tick"}})
+	srv.AddEvent(ServerEvent{Event: mcp.EventDescriptor{Name: "tick", Description: "Tick", InputSchema: json.RawMessage(`{"type":"object","required":["n"]}`)}})
 
 	key, err := newEventLeaseKey("", false, "tick", map[string]any{})
 	require.NoError(t, err)
 	_, err = srv.pollEventEntry(t.Context(), stale, key, map[string]any{}, nil, 10, 0, srv.eventsOptions())
 	require.ErrorIs(t, err, errEventReplaced)
-	assert.NotNil(t, poll(t, srv, map[string]any{"name": "tick"}).Cursor, "the request retries with the replacement")
+	assert.NotNil(t, poll(t, srv, map[string]any{"name": "tick", "arguments": map[string]any{"n": 1}}).Cursor, "the request retries with the replacement")
 }
 
 func TestEvents_CheckMayEndItsOwnSubscription(t *testing.T) {
 	tests := []struct {
-		name     string
-		noReplay bool
-		end      func(srv *MCPServer)
-		code     int
+		name string
+		end  func(srv *MCPServer)
+		code int
 	}{
-		{name: "replay check deletes", end: func(srv *MCPServer) { srv.DeleteEvents("tick") }, code: mcp.NOT_FOUND},
-		{name: "noReplay check deletes", noReplay: true, end: func(srv *MCPServer) { srv.DeleteEvents("tick") }, code: mcp.NOT_FOUND},
-		{name: "noReplay check terminates", noReplay: true, end: func(srv *MCPServer) {
-			srv.TerminateEvent("tick", "", nil)
+		{name: "check deletes", end: func(srv *MCPServer) { srv.DeleteEvents("tick") }, code: mcp.NOT_FOUND},
+		{name: "check terminates", end: func(srv *MCPServer) {
+			srv.TerminateEventSubscriptions("tick", "", nil)
 		}, code: mcp.FORBIDDEN},
 	}
 	for _, tt := range tests {
@@ -1173,8 +1127,7 @@ func TestEvents_CheckMayEndItsOwnSubscription(t *testing.T) {
 				var unsubscribes, checks int
 				srv = NewMCPServer("events", "1.0.0", WithEvents(EventsOptions{}))
 				srv.AddEvent(ServerEvent{
-					Event:    mcp.EventDescriptor{Name: "tick", Description: "Tick"},
-					NoReplay: tt.noReplay,
+					Event: mcp.EventDescriptor{Name: "tick", Description: "Tick"},
 					Check: func(context.Context, EventCheckRequest) (*EventResult, error) {
 						checks++
 						if checks == 2 {
@@ -1203,7 +1156,7 @@ func TestEvents_CheckForbiddenEndsTheSubscription(t *testing.T) {
 		Check: func(context.Context, EventCheckRequest) (*EventResult, error) {
 			if forbidden {
 				forbidden = false
-				return nil, NewHandlerError(mcp.NewEventsError(mcp.FORBIDDEN, "access revoked", nil))
+				return nil, NewHandlerError(mcp.ForbiddenError{Message: "access revoked"})
 			}
 			return &EventResult{Cursor: ptr("0")}, nil
 		},
@@ -1218,41 +1171,45 @@ func TestEvents_CheckForbiddenEndsTheSubscription(t *testing.T) {
 	assert.Equal(t, 2, subscribes, "the next poll subscribes again")
 }
 
-func TestEvents_GapsOutliveEvictionByCount(t *testing.T) {
-	b := newEmitBuffer(time.Hour, 3)
-	now := time.Now()
-	b.append(now, EventInput{EventID: "1"})
-	b.markGap()
-	b.append(now, EventInput{EventID: "3"})
-	b.append(now, EventInput{EventID: "4"})
-	for range 4 {
-		b.markGap()
-	}
-	b.append(now, EventInput{EventID: "6"})
-	start := b.cursor(1)
-	result := b.poll(now, ServerEvent{Event: mcp.EventDescriptor{Name: "tick"}}, &eventLease{}, start, 1, 0)
-	require.Len(t, result.Events, 1)
-	assert.Equal(t, "3", result.Events[0].EventID)
-	assert.True(t, result.Truncated, "the page crossed a recorded gap")
-
-	result = b.poll(now, ServerEvent{Event: mcp.EventDescriptor{Name: "tick"}}, &eventLease{}, result.Cursor, 1, 0)
-	require.Len(t, result.Events, 1)
-	assert.False(t, result.Truncated, "a page before the next gap reports none")
+func TestEvents_LegacyInitializeDoesNotAdvertiseEvents(t *testing.T) {
+	srv := NewMCPServer("events", "1.0.0",
+		WithExtensions(map[string]any{"io.modelcontextprotocol/ui": map[string]any{}}),
+		WithEvents(EventsOptions{ListChanged: true}))
+	message, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": mcp.MethodInitialize, "params": map[string]any{
+		"protocolVersion": mcp.LATEST_LEGACY_PROTOCOL_VERSION,
+		"capabilities":    map[string]any{},
+		"clientInfo":      map[string]any{"name": "legacy", "version": "1.0.0"},
+	}})
+	require.NoError(t, err)
+	response, ok := srv.HandleMessage(t.Context(), message).(mcp.JSONRPCResponse)
+	require.True(t, ok)
+	result, ok := response.Result.(mcp.InitializeResult)
+	require.True(t, ok)
+	assert.NotContains(t, result.Capabilities.Extensions, mcp.ExtensionEvents, "events/* answers -32601 on this version")
+	assert.Contains(t, result.Capabilities.Extensions, "io.modelcontextprotocol/ui")
+	assert.Contains(t, srv.serverCapabilitiesSnapshot().Extensions, mcp.ExtensionEvents, "server/discover still advertises it")
 }
 
-func TestEvents_PollHeadersAreCheckedAgainstTheServingDefinition(t *testing.T) {
-	entry, err := newEventEntry(ServerEvent{Event: mcp.EventDescriptor{
-		Name:        "incident",
-		InputSchema: json.RawMessage(`{"type":"object","properties":{"region":{"type":"string","x-mcp-header":"Region"}}}`),
-	}}, EventsOptions{}.withDefaults())
-	require.NoError(t, err)
-	params := mcp.PollEventsParams{Name: "incident", Arguments: map[string]any{"region": "eu"}}
-	headers := http.Header{}
-	headers.Set(mcp.HeaderProtocolVersion, mcp.ProtocolVersion20260728)
-	ctx := context.WithValue(t.Context(), requestHeader, headers)
+func TestEvents_PanickingCheckReleasesItsLease(t *testing.T) {
+	var unsubscribes int
+	panics := false
+	srv := NewMCPServer("events", "1.0.0", WithEvents(EventsOptions{}))
+	srv.AddEvent(ServerEvent{
+		Event: mcp.EventDescriptor{Name: "tick", Description: "Tick"},
+		Check: func(context.Context, EventCheckRequest) (*EventResult, error) {
+			if panics {
+				panic("check failed")
+			}
+			return &EventResult{Cursor: ptr("0")}, nil
+		},
+		OnUnsubscribe: func(context.Context, EventContext, map[string]any) { unsubscribes++ },
+	})
+	start := poll(t, srv, map[string]any{"name": "tick"})
+	panics = true
+	assert.Panics(t, func() {
+		eventsCall(t, srv, mcp.MethodEventsPoll, map[string]any{"name": "tick", "cursor": *start.Cursor})
+	})
 
-	assert.True(t, mcp.IsHeaderMismatch(validateEventParamHeaders(ctx, entry, params)))
-	headers.Set("Mcp-Param-Region", "eu")
-	assert.NoError(t, validateEventParamHeaders(ctx, entry, params))
-	assert.NoError(t, validateEventParamHeaders(t.Context(), entry, params), "a request without HTTP headers is not checked")
+	srv.DeleteEvents("tick")
+	assert.Equal(t, 1, unsubscribes, "the lease ends although its check panicked")
 }

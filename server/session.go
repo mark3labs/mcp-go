@@ -279,12 +279,28 @@ func (s *MCPServer) broadcastToSession(session ClientSession, notification mcp.J
 }
 
 func prepareSubscriptionNotification(session ClientSession, notification mcp.JSONRPCNotification) (mcp.JSONRPCNotification, bool) {
+	// notifications/events/list_changed exists only on a subscriptions/listen
+	// stream: a session that never opened one does not get it.
+	if notification.Method == mcp.MethodNotificationEventsListChanged && !hasSubscriptionStream(session) {
+		return notification, false
+	}
 	if filtered, ok := session.(interface {
 		subscriptionNotification(mcp.JSONRPCNotification) (mcp.JSONRPCNotification, bool)
 	}); ok {
 		return filtered.subscriptionNotification(notification)
 	}
 	return notification, subscriptionAllowsNotification(session, notification.Method)
+}
+
+// hasSubscriptionStream reports whether session has an open
+// subscriptions/listen stream.
+func hasSubscriptionStream(session ClientSession) bool {
+	filtered, ok := session.(SessionWithSubscriptionFilter)
+	if !ok {
+		return false
+	}
+	_, active := filtered.SubscriptionFilter()
+	return active
 }
 
 func (s *MCPServer) sendNotificationToSpecificClient(session ClientSession, notification mcp.JSONRPCNotification) error {

@@ -40,8 +40,10 @@ type EventSubscriptionOptions struct {
 	// PollFloor is the shortest wait between polls, whatever the server
 	// suggests. It defaults to one second.
 	PollFloor time.Duration
-	// OnGap is called when the server reports skipped events (truncated),
-	// with the fresh cursor delivery continues from. To stop from OnGap,
+	// OnGap is called when events may have been skipped: the server reported
+	// truncated, or the event type's schema changed and the subscription
+	// started again from now. It gets the fresh cursor delivery continues
+	// from. To stop from OnGap,
 	// cancel the context passed to SubscribeToEvent. Close waits for OnGap
 	// to return and must be called outside the callback.
 	OnGap func(cursor *string)
@@ -83,8 +85,8 @@ func (s *EventSubscription) Cursor() *string {
 }
 
 // Err returns why the subscription ended, once Events is closed: nil after
-// Close, and the server's error, such as an *mcp.EventsError with code
-// FORBIDDEN, when the server ended it.
+// Close, and the server's error, such as an [mcp.ForbiddenError], when the
+// server ended it.
 func (s *EventSubscription) Err() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -147,22 +149,21 @@ func (c *Client) SubscribeToEvent(ctx context.Context, options EventSubscription
 }
 
 func (c *Client) eventDescriptor(ctx context.Context, name string) (mcp.EventDescriptor, error) {
-	c.eventsMu.RLock()
-	descriptor, ok := c.knownEvents[name]
-	c.eventsMu.RUnlock()
-	if ok {
+	if descriptor, ok := c.cachedEvent(name); ok {
 		return descriptor, nil
 	}
 	listed, err := c.ListEvents(ctx, mcp.ListEventsRequest{})
 	if err != nil {
 		return mcp.EventDescriptor{}, err
 	}
-	for _, event := range listed.Events {
-		if event.Name == name {
-			return event, nil
-		}
+	if descriptor, ok := findEvent(listed.Events, name); ok {
+		return descriptor, nil
 	}
-	return mcp.EventDescriptor{}, mcp.NewEventsError(mcp.NOT_FOUND, fmt.Sprintf("unknown event type %q", name), map[string]any{"kind": "event"})
+	return mcp.EventDescriptor{}, unknownEvent(name)
+}
+
+func unknownEvent(name string) error {
+	return mcp.NotFoundError{Message: fmt.Sprintf("unknown event type %q", name), Kind: "event"}
 }
 
 // chooseDeliveryMode picks the delivery mode for a subscription. Only poll
@@ -191,6 +192,9 @@ func (c *Client) runPollSubscription(ctx context.Context, sub *EventSubscription
 	}
 	retryDelay := floor
 	relisted := false
+	// gap reports that the next result starts later than the events already
+	// delivered: the subscription started again from now.
+	gap := false
 
 	for {
 		result, err := c.PollEvents(ctx, mcp.PollEventsRequest{Params: mcp.PollEventsParams{
@@ -204,16 +208,22 @@ func (c *Client) runPollSubscription(ctx context.Context, sub *EventSubscription
 				sub.finish(nil)
 				return
 			}
-			if mcp.IsHeaderMismatch(err) && !relisted {
-				// The event type's x-mcp-header annotations changed: list
-				// again and retry with the headers its current schema needs.
-				// A failed listing, or one a list change discarded, is
-				// retried like a failed poll.
+			if needsRelisting(err) && !relisted {
+				// The event type changed: list it again, then retry with the
+				// headers its current schema needs or, for a changed schema,
+				// subscribe again from now. A failed listing, or one a list
+				// change discarded, is retried like a failed poll.
+				schemaChanged := !mcp.IsHeaderMismatch(err)
 				_, listErr := c.ListEvents(ctx, mcp.ListEventsRequest{})
 				switch {
 				case listErr == nil && c.knowsEvent(options.Name):
 					relisted = true
+					if schemaChanged {
+						cursor, maxAge, gap = nil, nil, true
+					}
 					continue
+				case listErr == nil && schemaChanged:
+					err = unknownEvent(options.Name)
 				case listErr == nil:
 					err = nil
 				default:
@@ -234,7 +244,7 @@ func (c *Client) runPollSubscription(ctx context.Context, sub *EventSubscription
 		retryDelay = floor
 		relisted = false
 
-		if result.Truncated && options.OnGap != nil {
+		if (result.Truncated || gap) && options.OnGap != nil {
 			options.OnGap(result.Cursor)
 			if ctx.Err() != nil {
 				sub.finish(nil)
@@ -252,6 +262,7 @@ func (c *Client) runPollSubscription(ctx context.Context, sub *EventSubscription
 				return
 			}
 		}
+		gap = false
 		cursor = result.Cursor
 		sub.setCursor(cursor)
 
@@ -268,16 +279,30 @@ func (c *Client) runPollSubscription(ctx context.Context, sub *EventSubscription
 	}
 }
 
+// needsRelisting reports whether a poll error means the event type's
+// descriptor changed: its x-mcp-header headers or its schema.
+func needsRelisting(err error) bool {
+	var unsupported mcp.UnsupportedError
+	return mcp.IsHeaderMismatch(err) ||
+		(errors.As(err, &unsupported) && unsupported.Reason == "schema_changed")
+}
+
 // terminalPollError reports whether a poll error ends the subscription
 // rather than being retried. RESOURCE_EXHAUSTED is a server limit that may
-// clear, so it is retried with backoff. A header mismatch is terminal once
-// listing the event types again did not resolve it.
+// clear, so it is retried with backoff. A header mismatch or a schema change
+// is terminal once listing the event types again did not resolve it.
 func terminalPollError(err error) bool {
-	var eventsErr *mcp.EventsError
-	if errors.As(err, &eventsErr) {
-		return eventsErr.Code != mcp.RESOURCE_EXHAUSTED
-	}
-	return mcp.IsHeaderMismatch(err) ||
+	var (
+		notFound    mcp.NotFoundError
+		forbidden   mcp.ForbiddenError
+		unsupported mcp.UnsupportedError
+		callback    mcp.CallbackEndpointError
+	)
+	return errors.As(err, &notFound) ||
+		errors.As(err, &forbidden) ||
+		errors.As(err, &unsupported) ||
+		errors.As(err, &callback) ||
+		mcp.IsHeaderMismatch(err) ||
 		errors.Is(err, mcp.ErrInvalidParams) ||
 		errors.Is(err, mcp.ErrMethodNotFound) ||
 		errors.Is(err, transport.ErrTransportClosed) ||

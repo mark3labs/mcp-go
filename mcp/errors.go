@@ -219,8 +219,26 @@ func (e *JSONRPCErrorDetails) AsError() error {
 			Version:   data.Requested,
 			Supported: data.Supported,
 		}
-	case NOT_FOUND, FORBIDDEN, RESOURCE_EXHAUSTED, UNSUPPORTED, CALLBACK_ENDPOINT_ERROR:
-		return eventsErrorFromDetails(e)
+	case NOT_FOUND:
+		var data notFoundData
+		decodeErrorData(e.Data, &data)
+		return NotFoundError{Message: e.Message, Kind: data.Kind}
+	case FORBIDDEN:
+		var data forbiddenData
+		decodeErrorData(e.Data, &data)
+		return ForbiddenError{Message: e.Message, Reason: data.Reason}
+	case RESOURCE_EXHAUSTED:
+		var data resourceExhaustedData
+		decodeErrorData(e.Data, &data)
+		return ResourceExhaustedError{Message: e.Message, Limit: data.Limit, Max: data.Max}
+	case UNSUPPORTED:
+		var data unsupportedData
+		decodeErrorData(e.Data, &data)
+		return UnsupportedError{Message: e.Message, Feature: data.Feature, Value: data.Value, Reason: data.Reason}
+	case CALLBACK_ENDPOINT_ERROR:
+		var data callbackEndpointData
+		decodeErrorData(e.Data, &data)
+		return CallbackEndpointError{Message: e.Message, Reason: data.Reason}
 	case URL_ELICITATION_REQUIRED:
 		// Attempt to reconstruct URLElicitationRequiredError from Data
 		if e.Data != nil {
@@ -249,4 +267,161 @@ func (e *JSONRPCErrorDetails) AsError() error {
 	}
 
 	return err
+}
+
+// The errors below carry the general-purpose codes SEP-3415 allocated. Any
+// method may return them: each names its condition in the error's data.
+
+// NotFoundError reports that a referenced entity does not exist ([NOT_FOUND]).
+type NotFoundError struct {
+	// Message is a short description of the error.
+	Message string
+	// Kind names what was not found, such as "event" or "subscription"
+	// (data.kind).
+	Kind string
+}
+
+type notFoundData struct {
+	Kind string `json:"kind,omitempty"`
+}
+
+func (e NotFoundError) Error() string {
+	return errorMessage(e.Message, "NotFound")
+}
+
+// JSONRPCError renders the error as a JSON-RPC error response body.
+func (e NotFoundError) JSONRPCError() JSONRPCError {
+	var data any
+	if e.Kind != "" {
+		data = notFoundData{Kind: e.Kind}
+	}
+	return errorResponse(NOT_FOUND, e.Error(), data)
+}
+
+// ForbiddenError reports that the principal is not permitted for the request,
+// or that its access was revoked ([FORBIDDEN]).
+type ForbiddenError struct {
+	// Message is a short description of the error.
+	Message string
+	// Reason says why access was refused (data.reason), when given.
+	Reason string
+}
+
+type forbiddenData struct {
+	Reason string `json:"reason,omitempty"`
+}
+
+func (e ForbiddenError) Error() string {
+	return errorMessage(e.Message, "Forbidden")
+}
+
+// JSONRPCError renders the error as a JSON-RPC error response body.
+func (e ForbiddenError) JSONRPCError() JSONRPCError {
+	var data any
+	if e.Reason != "" {
+		data = forbiddenData{Reason: e.Reason}
+	}
+	return errorResponse(FORBIDDEN, e.Error(), data)
+}
+
+// ResourceExhaustedError reports that a server limit or quota was reached
+// ([RESOURCE_EXHAUSTED]).
+type ResourceExhaustedError struct {
+	// Message is a short description of the error.
+	Message string
+	// Limit names the limit that was reached, such as "subscriptions"
+	// (data.limit).
+	Limit string
+	// Max is the limit's ceiling (data.max), or zero when not given.
+	Max int
+}
+
+type resourceExhaustedData struct {
+	Limit string `json:"limit"`
+	Max   int    `json:"max,omitempty"`
+}
+
+func (e ResourceExhaustedError) Error() string {
+	return errorMessage(e.Message, "ResourceExhausted")
+}
+
+// JSONRPCError renders the error as a JSON-RPC error response body.
+func (e ResourceExhaustedError) JSONRPCError() JSONRPCError {
+	return errorResponse(RESOURCE_EXHAUSTED, e.Error(), resourceExhaustedData{Limit: e.Limit, Max: e.Max})
+}
+
+// UnsupportedError reports a well-formed request for a capability or option
+// the server does not offer ([UNSUPPORTED]).
+type UnsupportedError struct {
+	// Message is a short description of the error.
+	Message string
+	// Feature names the unsupported capability or option (data.feature),
+	// such as "deliveryMode" or "inputSchema".
+	Feature string
+	// Value is the requested value of Feature (data.value), when given.
+	Value any
+	// Reason qualifies the error (data.reason), such as "schema_changed".
+	Reason string
+}
+
+type unsupportedData struct {
+	Feature string `json:"feature"`
+	Value   any    `json:"value,omitempty"`
+	Reason  string `json:"reason,omitempty"`
+}
+
+func (e UnsupportedError) Error() string {
+	return errorMessage(e.Message, "Unsupported")
+}
+
+// JSONRPCError renders the error as a JSON-RPC error response body.
+func (e UnsupportedError) JSONRPCError() JSONRPCError {
+	return errorResponse(UNSUPPORTED, e.Error(), unsupportedData{Feature: e.Feature, Value: e.Value, Reason: e.Reason})
+}
+
+// CallbackEndpointError reports a callback endpoint that failed verification
+// or could not be reached ([CALLBACK_ENDPOINT_ERROR]).
+type CallbackEndpointError struct {
+	// Message is a short description of the error.
+	Message string
+	// Reason is the failure category (data.reason), such as "timeout" or
+	// "challenge_failed".
+	Reason string
+}
+
+type callbackEndpointData struct {
+	Reason string `json:"reason"`
+}
+
+func (e CallbackEndpointError) Error() string {
+	return errorMessage(e.Message, "CallbackEndpointError")
+}
+
+// JSONRPCError renders the error as a JSON-RPC error response body.
+func (e CallbackEndpointError) JSONRPCError() JSONRPCError {
+	return errorResponse(CALLBACK_ENDPOINT_ERROR, e.Error(), callbackEndpointData{Reason: e.Reason})
+}
+
+func errorMessage(message, fallback string) string {
+	if message == "" {
+		return fallback
+	}
+	return message
+}
+
+func errorResponse(code int, message string, data any) JSONRPCError {
+	return JSONRPCError{JSONRPC: JSONRPC_VERSION, Error: JSONRPCErrorDetails{Code: code, Message: message, Data: data}}
+}
+
+// decodeErrorData reads a JSON-RPC error's data, decoded as any form, into
+// out. Data of another shape leaves out unchanged.
+func decodeErrorData(data, out any) {
+	if data == nil {
+		return
+	}
+	encoded, err := json.Marshal(data)
+	if err != nil {
+		return
+	}
+	_ = json.Unmarshal(encoded, out)
 }

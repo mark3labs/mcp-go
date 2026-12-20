@@ -30,30 +30,6 @@ const (
 	MethodNotificationEventsListChanged = "notifications/events/list_changed"
 )
 
-// Error codes defined by SEP-3415. They are general-purpose: each carries its
-// specifics in the error's data.
-const (
-	// NOT_FOUND reports an unknown event name, or no subscription matching
-	// the key on events/unsubscribe. data.kind is "event" or "subscription".
-	NOT_FOUND = -32023
-
-	// FORBIDDEN reports that the principal is not permitted for this event
-	// and arguments, or that its access was revoked.
-	FORBIDDEN = -32024
-
-	// RESOURCE_EXHAUSTED reports a server limit or quota. data.limit names
-	// it and data.max may give the ceiling.
-	RESOURCE_EXHAUSTED = -32025
-
-	// UNSUPPORTED reports a well-formed request for a capability or option
-	// the server does not offer. data.feature names it.
-	UNSUPPORTED = -32026
-
-	// CALLBACK_ENDPOINT_ERROR reports a webhook callback endpoint that failed
-	// verification or could not be reached. data.reason names the failure.
-	CALLBACK_ENDPOINT_ERROR = -32027
-)
-
 // EventsCapability is the server's settings object for [ExtensionEvents] in
 // capabilities.extensions.
 type EventsCapability struct {
@@ -203,52 +179,4 @@ func (r *PollEventsResult) UnmarshalJSON(data []byte) error {
 	*r = PollEventsResult(raw.plain)
 	r.Events = *raw.Events
 	return nil
-}
-
-// EventsError is an error defined by SEP-3415. Servers return it from event
-// callbacks, wrapped with server.NewHandlerError, to answer a request with
-// its code; clients get it back from [JSONRPCErrorDetails.AsError].
-type EventsError struct {
-	// Code is one of [NOT_FOUND], [FORBIDDEN], [RESOURCE_EXHAUSTED],
-	// [UNSUPPORTED], [CALLBACK_ENDPOINT_ERROR] or [INVALID_PARAMS].
-	Code int
-	// Message is a short description of the error.
-	Message string
-	// Data carries the code's details, such as kind, feature or reason.
-	Data map[string]any
-}
-
-// NewEventsError returns an [EventsError] with the given code, message and
-// data.
-func NewEventsError(code int, message string, data map[string]any) *EventsError {
-	return &EventsError{Code: code, Message: message, Data: data}
-}
-
-// Error returns the error message.
-func (e *EventsError) Error() string {
-	return e.Message
-}
-
-// JSONRPCError returns the error as a JSON-RPC error response.
-func (e *EventsError) JSONRPCError() JSONRPCError {
-	details := JSONRPCErrorDetails{Code: e.Code, Message: e.Message}
-	if e.Data != nil {
-		details.Data = e.Data
-	}
-	return JSONRPCError{JSONRPC: JSONRPC_VERSION, Error: details}
-}
-
-func eventsErrorFromDetails(e *JSONRPCErrorDetails) *EventsError {
-	out := &EventsError{Code: e.Code, Message: e.Message}
-	if data, ok := e.Data.(map[string]any); ok {
-		out.Data = data
-	} else if e.Data != nil {
-		if encoded, err := json.Marshal(e.Data); err == nil {
-			var decoded map[string]any
-			if json.Unmarshal(encoded, &decoded) == nil {
-				out.Data = decoded
-			}
-		}
-	}
-	return out
 }
