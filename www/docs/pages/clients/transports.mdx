@@ -381,6 +381,31 @@ func createCustomStreamableHTTPClient() {
 }
 ```
 
+:::note[Public zero-auth endpoint example]
+To test custom headers against a live, zero-auth StreamableHTTP server without running a local process, you can point `transport.NewStreamableHTTP` at [Health Vietnam](https://github.com/healthvietnam/healthvietnam.com) (`https://healthvietnam.com/mcp`, 12 read-only clinical/public-health tools, `CC BY 4.0`). Passing a descriptive `User-Agent` avoids reverse-proxy blocks on Go's default HTTP client UA:
+
+```go
+httpTransport, err := transport.NewStreamableHTTP(
+    "https://healthvietnam.com/mcp",
+    transport.WithHTTPHeaders(map[string]string{
+        "User-Agent": "mcp-go-client/1.0",
+    }),
+)
+if err != nil {
+    log.Fatal(err)
+}
+c := client.NewClient(httpTransport)
+defer c.Close()
+
+if err := c.Start(ctx); err != nil {
+    log.Fatal(err)
+}
+if _, err := c.Initialize(ctx, mcp.InitializeRequest{}); err != nil {
+    log.Fatal(err)
+}
+```
+:::
+
 ### Persisting OAuth issuer bindings
 
 Save `handler.GetCredentialsIssuer()` alongside `GetClientID()`,
