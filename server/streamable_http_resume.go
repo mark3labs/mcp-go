@@ -31,7 +31,7 @@ const replayWriteTimeout = 30 * time.Second
 // never both and never neither. Writes to an attached connection happen
 // outside mu so that a stalled client can never block stream takeover or
 // session cleanup; they cannot reorder because each stream has a single
-// producer (the session's listening pump, or the originating        fPOST handler
+// producer (the session's listening pump, or the originating POST handler
 // under its own mutex).
 type resumableStream struct {
 	server    *StreamableHTTPServer
@@ -195,8 +195,19 @@ func (st *resumableStream) detachIf(conn *resumableConn) {
 // whatever was attached before. Events delivered from this point on queue on
 // the connection's sink until serve starts writing them.
 func (st *resumableStream) attach() *resumableConn {
-	conn := newResumableConn()
 	st.mu.Lock()
+	if st.closed {
+		st.mu.Unlock()
+		gone := make(chan struct{})
+		close(gone)
+		return &resumableConn{
+			gone: gone,
+			closeGone: func() {
+
+			},
+		}
+	}
+	conn := newResumableConn()
 	st.detachLocked()
 	st.conn = conn
 	st.mu.Unlock()

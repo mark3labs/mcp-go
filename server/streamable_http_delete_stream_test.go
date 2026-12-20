@@ -152,4 +152,12 @@ func TestStreamableHTTP_TerminatedSessionDoesNotLeakListeningPump(t *testing.T) 
 	eventStore.mu.RUnlock()
 	require.False(t, resurrected, "deliver must not write events to eventStore for a closed stream")
 
+	// Verify that attach returns an already-closed connection so serve exits
+	// immediately instead of hanging on a terminated session's stream.
+	conn := st.attach()
+	select {
+	case <-conn.gone:
+	default:
+		t.Fatal("attach must return a closed connection for a terminated session stream")
+	}
 }
