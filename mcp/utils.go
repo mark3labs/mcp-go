@@ -693,6 +693,15 @@ func ParseContent(contentMap map[string]any) (Content, error) {
 				c.Size = &size
 			}
 		}
+		if icons := contentMap["icons"]; icons != nil {
+			raw, err := json.Marshal(icons)
+			if err != nil {
+				return nil, fmt.Errorf("encoding resource_link icons: %w", err)
+			}
+			if err := json.Unmarshal(raw, &c.Icons); err != nil {
+				return nil, fmt.Errorf("decoding resource_link icons: %w", err)
+			}
+		}
 		c.Annotations = annotations
 		c.Meta = meta
 		return c, nil
@@ -740,6 +749,8 @@ func ParseContent(contentMap map[string]any) (Content, error) {
 			if !ok {
 				return nil, fmt.Errorf("tool_result content: expected array, got %T", value)
 			}
+			// An explicitly empty array stays [] when encoded again.
+			contentItems = make([]Content, 0, len(rawContent))
 			for i, item := range rawContent {
 				itemMap, ok := item.(map[string]any)
 				if !ok {
@@ -809,6 +820,20 @@ func parseResultEnvelope(rawMessage json.RawMessage) (resultEnvelope, error) {
 	return envelope, nil
 }
 
+// parseResultMeta keeps integer progress tokens intact and matches only the
+// exact _meta key, unlike the case-insensitive matching on struct fields.
+func parseResultMeta(raw json.RawMessage) (*Meta, error) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return nil, err
+	}
+	var meta Meta
+	if err := json.Unmarshal(fields["_meta"], &meta); err != nil {
+		return nil, err
+	}
+	return &meta, nil
+}
+
 func ParseGetPromptResult(rawMessage *json.RawMessage) (*GetPromptResult, error) {
 	if rawMessage == nil {
 		return nil, fmt.Errorf("response is nil")
@@ -829,10 +854,10 @@ func ParseGetPromptResult(rawMessage *json.RawMessage) (*GetPromptResult, error)
 	result.InputRequests = envelope.InputRequests
 	result.RequestState = envelope.RequestState
 
-	meta, ok := jsonContent["_meta"]
-	if ok {
-		if metaMap, ok := meta.(map[string]any); ok {
-			result.Meta = NewMetaFromMap(metaMap)
+	if _, ok := jsonContent["_meta"].(map[string]any); ok {
+		result.Meta, err = parseResultMeta(*rawMessage)
+		if err != nil {
+			return nil, err
 		}
 	}
 
@@ -976,10 +1001,10 @@ func ParseReadResourceResult(rawMessage *json.RawMessage) (*ReadResourceResult, 
 	result.TTLMs = envelope.TTLMs
 	result.CacheScope = envelope.CacheScope
 
-	meta, ok := jsonContent["_meta"]
-	if ok {
-		if metaMap, ok := meta.(map[string]any); ok {
-			result.Meta = NewMetaFromMap(metaMap)
+	if _, ok := jsonContent["_meta"].(map[string]any); ok {
+		result.Meta, err = parseResultMeta(*rawMessage)
+		if err != nil {
+			return nil, err
 		}
 	}
 

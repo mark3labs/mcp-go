@@ -444,12 +444,6 @@ func (s *MCPServer) eventsOptions() EventsOptions {
 	return s.events.options
 }
 
-func (s *MCPServer) eventsEnabled() bool {
-	s.capabilitiesMu.RLock()
-	defer s.capabilitiesMu.RUnlock()
-	return s.capabilities.events != nil
-}
-
 func (s *MCPServer) eventsListChangedEnabled() bool {
 	s.capabilitiesMu.RLock()
 	defer s.capabilitiesMu.RUnlock()

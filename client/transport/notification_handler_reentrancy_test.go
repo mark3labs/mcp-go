@@ -21,7 +21,8 @@ func TestTransportNotificationHandlerCanReplaceItself(t *testing.T) {
 	const second = `{"jsonrpc":"2.0","method":"notifications/second"}`
 	const ignored = `{"jsonrpc":"2.0","method":"notifications/ignored"}`
 	const response = `{"jsonrpc":"2.0","id":1,"result":{}}`
-	responseID := mcp.NewRequestId(int64(1)).String()
+	requestID := mcp.NewRequestId(int64(1))
+	responseID := requestID.String()
 	messages := []string{first, second, ignored, response}
 	var sse strings.Builder
 	for _, message := range messages {
@@ -74,7 +75,7 @@ func TestTransportNotificationHandlerCanReplaceItself(t *testing.T) {
 				c, err := NewStreamableHTTP("http://localhost")
 				require.NoError(t, err)
 				return c, func() (*JSONRPCResponse, error) {
-					return c.handleSSEResponse(t.Context(), io.NopCloser(strings.NewReader(sse.String())), false)
+					return c.handleSSEResponse(t.Context(), io.NopCloser(strings.NewReader(sse.String())), &requestID)
 				}
 			},
 		},
