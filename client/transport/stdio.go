@@ -422,6 +422,16 @@ func (c *Stdio) closeDone() {
 	c.closeOnce.Do(func() { close(c.done) })
 }
 
+// isClosed reports whether the transport's done channel has been closed.
+func (c *Stdio) isClosed() bool {
+	select {
+	case <-c.done:
+		return true
+	default:
+		return false
+	}
+}
+
 // Close shuts down the stdio client, closing the stdin pipe and waiting for the subprocess to exit.
 // Returns an error if there are issues closing stdin or waiting for the subprocess to terminate.
 // Safe to call multiple times and concurrently with readResponses calling closeDone().
@@ -520,6 +530,7 @@ func (c *Stdio) GetSessionId() string {
 
 // SetNotificationHandler sets the handler function to be called when a notification is received.
 // Only one handler can be set at a time; setting a new one replaces the previous handler.
+// A handler may replace or remove itself; the change applies to subsequent notifications.
 func (c *Stdio) SetNotificationHandler(
 	handler func(notification mcp.JSONRPCNotification),
 ) {
@@ -542,6 +553,7 @@ func (c *Stdio) SetRequestHandler(handler RequestHandler) {
 // The ready channel, if non-nil, is closed once the read loop is entered, signaling
 // to Start() that the transport is actively processing responses.
 func (c *Stdio) readResponses(ready chan struct{}) {
+	var lastLine bool
 	for {
 		// Signal readiness on the first iteration, inside the loop, so that
 		// Start() only unblocks after the reader is actively processing.
@@ -553,7 +565,15 @@ func (c *Stdio) readResponses(ready chan struct{}) {
 		case <-c.done:
 			return
 		default:
+			if lastLine {
+				c.closeDone()
+				return
+			}
 			line, err := c.stdout.ReadString('\n')
+			// The final message may arrive without a trailing newline.
+			if err == io.EOF && strings.TrimSpace(line) != "" {
+				lastLine, err = true, nil
+			}
 			if err != nil {
 				if err != io.EOF && !errors.Is(err, context.Canceled) && !errors.Is(err, fs.ErrClosed) {
 					c.logger.Error("Error reading from stdout", "err", err)
@@ -582,17 +602,18 @@ func (c *Stdio) readResponses(ready chan struct{}) {
 					continue
 				}
 				c.notifyMu.RLock()
-				if c.onNotification != nil {
-					c.onNotification(notification)
-				}
+				handler := c.onNotification
 				c.notifyMu.RUnlock()
+				if handler != nil {
+					handler(notification)
+				}
 				continue
 			}
 
 			// If it has a method and an ID, it's an incoming request
 			if baseMessage.Method != "" && baseMessage.ID != nil {
-				var request JSONRPCRequest
-				if err := json.Unmarshal([]byte(line), &request); err == nil {
+				request, err := unmarshalIncomingRequest([]byte(line), nil)
+				if err == nil {
 					c.handleIncomingRequest(request)
 					continue
 				}
@@ -751,8 +772,9 @@ func (c *Stdio) handleIncomingRequest(request JSONRPCRequest) {
 		ctx := c.ctx
 		c.ctxMu.RUnlock()
 
-		// Check if context is already cancelled before processing
 		select {
+		case <-c.done:
+			return
 		case <-ctx.Done():
 			errorResponse := *NewJSONRPCErrorResponse(request.ID, mcp.INTERNAL_ERROR, ctx.Err().Error(), nil)
 			c.sendResponse(errorResponse)
@@ -760,7 +782,18 @@ func (c *Stdio) handleIncomingRequest(request JSONRPCRequest) {
 		default:
 		}
 
-		response, err := handler(ctx, request)
+		// End the handler with the transport, so it cannot outlive Close or a server exit.
+		reqCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		go func() {
+			select {
+			case <-c.done:
+				cancel()
+			case <-reqCtx.Done():
+			}
+		}()
+
+		response, err := handler(reqCtx, request)
 		if err != nil {
 			errorResponse := *NewJSONRPCErrorResponse(request.ID, mcp.INTERNAL_ERROR, err.Error(), nil)
 			c.sendResponse(errorResponse)
@@ -775,6 +808,10 @@ func (c *Stdio) handleIncomingRequest(request JSONRPCRequest) {
 
 // sendResponse sends a response back to the server.
 func (c *Stdio) sendResponse(response JSONRPCResponse) {
+	if c.isClosed() {
+		return
+	}
+
 	responseBytes, err := json.Marshal(response)
 	if err != nil {
 		c.logger.Error("Error marshaling response", "err", err)
@@ -783,9 +820,13 @@ func (c *Stdio) sendResponse(response JSONRPCResponse) {
 	responseBytes = append(responseBytes, '\n')
 
 	c.stdinMu.Lock()
+	if c.isClosed() {
+		c.stdinMu.Unlock()
+		return
+	}
 	_, err = c.stdin.Write(responseBytes)
 	c.stdinMu.Unlock()
-	if err != nil {
+	if err != nil && !c.isClosed() {
 		c.logger.Error("Error writing response", "err", err)
 	}
 }

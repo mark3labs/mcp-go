@@ -663,13 +663,56 @@ func TestStdio_StartGuaranteesReaderReady(t *testing.T) {
 	}
 }
 
+func TestStdio_FinalResponseWithoutTrailingNewline(t *testing.T) {
+	stdoutReader, stdoutWriter := io.Pipe()
+	stdinReader, stdinWriter := io.Pipe()
+	stderrReader, stderrWriter := io.Pipe()
+	t.Cleanup(func() {
+		_ = stdoutWriter.Close()
+		_ = stdinWriter.Close()
+		_ = stderrWriter.Close()
+	})
+
+	stdio := NewIO(stdoutReader, stdinWriter, stderrReader)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	t.Cleanup(cancel)
+
+	require.NoError(t, stdio.Start(ctx))
+	t.Cleanup(func() { _ = stdio.Close() })
+
+	go func() {
+		var req map[string]any
+		if err := json.NewDecoder(stdinReader).Decode(&req); err != nil {
+			return
+		}
+		b, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      req["id"],
+			"result":  map[string]any{},
+		})
+		_, _ = stdoutWriter.Write(b)
+		_ = stdoutWriter.Close()
+	}()
+
+	resp, err := stdio.SendRequest(ctx, JSONRPCRequest{
+		JSONRPC: "2.0",
+		ID:      mcp.NewRequestId(int64(1)),
+		Method:  "ping",
+	})
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	require.Equal(t, mcp.NewRequestId(int64(1)), resp.ID)
+}
+
 func TestStdio_SpawnCommand(t *testing.T) {
 	ctx := t.Context()
 	t.Setenv("TEST_ENVIRON_VAR", "true")
+	command, args := testTransportCommand(t)
 
 	// Explicitly not passing any environment, so we can see if it
 	// is picked up by spawn command merging the os.Environ.
-	stdio := NewStdio("echo", nil, "hello")
+	stdio := NewStdio(command, nil, args...)
 	require.NotNil(t, stdio)
 
 	err := stdio.spawnCommand(ctx)
@@ -679,21 +722,22 @@ func TestStdio_SpawnCommand(t *testing.T) {
 		_ = stdio.cmd.Process.Kill()
 	})
 
-	require.Equal(t, "echo", filepath.Base(stdio.cmd.Path))
-	require.Contains(t, stdio.cmd.Args, "hello")
+	require.Equal(t, filepath.Base(command), filepath.Base(stdio.cmd.Path))
+	require.Contains(t, stdio.cmd.Args, args[0])
 	require.Contains(t, stdio.cmd.Env, "TEST_ENVIRON_VAR=true")
 }
 
 func TestStdio_SpawnCommand_UsesCommandFunc(t *testing.T) {
 	ctx := t.Context()
 	t.Setenv("TEST_ENVIRON_VAR", "true")
+	command, args := testTransportCommand(t)
 
 	stdio := NewStdioWithOptions(
-		"echo",
+		command,
 		nil,
 		[]string{"test"},
-		WithCommandFunc(func(ctx context.Context, cmd string, args []string, env []string) (*exec.Cmd, error) {
-			c := exec.CommandContext(ctx, cmd, "hola")
+		WithCommandFunc(func(ctx context.Context, cmd string, env []string, args []string) (*exec.Cmd, error) {
+			c := exec.CommandContext(ctx, cmd, "-test.run=^TestTransportCommandHelperProcess$")
 			c.Env = env
 			return c, nil
 		}),
@@ -705,8 +749,8 @@ func TestStdio_SpawnCommand_UsesCommandFunc(t *testing.T) {
 		_ = stdio.cmd.Process.Kill()
 	})
 
-	require.Equal(t, "echo", filepath.Base(stdio.cmd.Path))
-	require.Contains(t, stdio.cmd.Args, "hola")
+	require.Equal(t, filepath.Base(command), filepath.Base(stdio.cmd.Path))
+	require.Contains(t, stdio.cmd.Args, args[0])
 	require.NotContains(t, stdio.cmd.Env, "TEST_ENVIRON_VAR=true")
 	require.NotNil(t, stdio.stdin)
 	require.NotNil(t, stdio.stdout)

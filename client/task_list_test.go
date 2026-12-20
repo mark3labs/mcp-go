@@ -28,24 +28,6 @@ func TestClient_ListTasksFollowsPagination(t *testing.T) {
 		},
 	)
 
-	var wantIDs []string
-	for i := range 4 {
-		response := mcpServer.HandleMessage(t.Context(), []byte(`{
-			"jsonrpc": "2.0",
-			"id": 1,
-			"method": "tools/call",
-			"params": {
-				"name": "noop",
-				"task": {"ttl": 60000}
-			}
-		}`))
-		success, ok := response.(mcp.JSONRPCResponse)
-		require.Truef(t, ok, "task %d: expected JSONRPCResponse, got %T", i, response)
-		created, ok := success.Result.(*mcp.CreateTaskResult)
-		require.Truef(t, ok, "task %d: expected *CreateTaskResult, got %T", i, success.Result)
-		wantIDs = append(wantIDs, created.Task.TaskId)
-	}
-
 	c, err := NewInProcessClient(mcpServer)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = c.Close() })
@@ -56,6 +38,20 @@ func TestClient_ListTasksFollowsPagination(t *testing.T) {
 	initReq.Params.ClientInfo = mcp.Implementation{Name: "test-client", Version: "1.0.0"}
 	_, err = c.Initialize(t.Context(), initReq)
 	require.NoError(t, err)
+
+	ttl := int64(60000)
+	var wantIDs []string
+	for i := range 4 {
+		response, err := c.sendRequest(t.Context(), "tools/call", mcp.CallToolParams{
+			Name: "noop",
+			Task: &mcp.TaskParams{TTL: &ttl},
+		}, nil)
+		require.NoErrorf(t, err, "task %d", i)
+		var created mcp.CreateTaskResult
+		require.NoError(t, json.Unmarshal(*response, &created))
+		require.NotEmpty(t, created.Task.TaskId)
+		wantIDs = append(wantIDs, created.Task.TaskId)
+	}
 
 	page, err := c.ListTasksByPage(t.Context(), mcp.ListTasksRequest{})
 	require.NoError(t, err)
@@ -117,9 +113,10 @@ func TestClient_ListTasksRejectsRepeatedCursor(t *testing.T) {
 }
 
 type listTasksPageTransport struct {
-	mu    sync.Mutex
-	pages []mcp.ListTasksResult
-	calls int
+	mu      sync.Mutex
+	pages   []mcp.ListTasksResult
+	calls   int
+	cursors []mcp.Cursor
 }
 
 func newListTasksPageTransport(pages []mcp.ListTasksResult) *listTasksPageTransport {
@@ -141,6 +138,11 @@ func (t *listTasksPageTransport) SendRequest(
 	if t.calls >= len(t.pages) {
 		return nil, errors.New("no scripted tasks/list page")
 	}
+	params, ok := request.Params.(mcp.PaginatedParams)
+	if !ok {
+		return nil, errors.New("unexpected tasks/list params")
+	}
+	t.cursors = append(t.cursors, params.Cursor)
 	page := t.pages[t.calls]
 	t.calls++
 	raw, err := json.Marshal(page)
@@ -162,4 +164,61 @@ func (t *listTasksPageTransport) callCount() int {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return t.calls
+}
+
+func TestIterTasksReadsAllPages(t *testing.T) {
+	pages := []mcp.ListTasksResult{
+		{PaginatedResult: mcp.PaginatedResult{NextCursor: "middle"}},
+		{Tasks: []mcp.Task{{TaskId: "one"}, {TaskId: "two"}}, PaginatedResult: mcp.PaginatedResult{NextCursor: "last"}},
+		{Tasks: []mcp.Task{{TaskId: "three"}}},
+	}
+	tests := []struct {
+		name  string
+		start mcp.Cursor
+	}{
+		{name: "from beginning"},
+		{name: "from supplied cursor", start: "resume"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tr := newListTasksPageTransport(pages)
+			c := NewClient(tr, WithSession())
+			request := mcp.ListTasksRequest{}
+			request.Params.Cursor = tt.start
+			var ids []string
+			for task, err := range c.IterTasks(t.Context(), request) {
+				require.NoError(t, err)
+				ids = append(ids, task.TaskId)
+			}
+			assert.Equal(t, []string{"one", "two", "three"}, ids)
+			assert.Equal(t, []mcp.Cursor{tt.start, "middle", "last"}, tr.cursors)
+		})
+	}
+}
+
+func TestIterTasksStopsBeforeFetchingNextPage(t *testing.T) {
+	pages := []mcp.ListTasksResult{
+		{Tasks: []mcp.Task{{TaskId: "first"}}, PaginatedResult: mcp.PaginatedResult{NextCursor: "next"}},
+		{Tasks: []mcp.Task{{TaskId: "second"}}},
+	}
+	tr := newListTasksPageTransport(pages)
+	c := NewClient(tr, WithSession())
+	for task, err := range c.IterTasks(t.Context(), mcp.ListTasksRequest{}) {
+		require.NoError(t, err)
+		assert.Equal(t, "first", task.TaskId)
+		break
+	}
+	assert.Equal(t, 1, tr.callCount())
+}
+
+func TestIterTasksReportsRepeatedCursor(t *testing.T) {
+	page := mcp.ListTasksResult{PaginatedResult: mcp.PaginatedResult{NextCursor: "again"}}
+	tr := newListTasksPageTransport([]mcp.ListTasksResult{page, page})
+	c := NewClient(tr, WithSession())
+	var got error
+	for _, err := range c.IterTasks(t.Context(), mcp.ListTasksRequest{}) {
+		got = err
+	}
+	assert.ErrorIs(t, got, ErrRepeatedTaskListCursor)
+	assert.Equal(t, 2, tr.callCount())
 }

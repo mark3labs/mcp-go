@@ -28,6 +28,12 @@ var ErrNoToken = errors.New("no token available")
 // ErrAuthorizationServerChanged indicates that credentials or tokens belong to another issuer.
 var ErrAuthorizationServerChanged = errors.New("authorization server changed")
 
+// errRefreshedTokenNotSaved marks a refresh that the authorization server
+// accepted but whose new token could not be saved. With refresh token
+// rotation the stored refresh token is spent by then, so the stored access
+// token must not be used in place of the new one.
+var errRefreshedTokenNotSaved = errors.New("failed to save token")
+
 // OAuthConfig holds the OAuth configuration for the client
 type OAuthConfig struct {
 	// ClientID is the OAuth client ID
@@ -72,7 +78,10 @@ type OAuthConfig struct {
 	// a mismatched issuer.
 	SkipIssuerMetadataValidation bool
 	// HTTPClient is an optional HTTP client to use for requests.
-	// If nil, a default HTTP client with a 30 second timeout will be used.
+	// If nil, a default HTTP client with a 30 second timeout is used. It
+	// follows token, refresh and registration requests only to the same
+	// scheme, host and port, and never redirects metadata discovery from
+	// https to http.
 	HTTPClient *http.Client
 }
 
@@ -123,6 +132,88 @@ func (t *Token) IsExpired() bool {
 		return false
 	}
 	return time.Now().After(t.ExpiresAt)
+}
+
+// tokenExpiryDelta is how long before its expiry a token is refreshed, so that
+// it does not expire on its way to the server, or on a server whose clock is
+// slightly ahead. golang.org/x/oauth2 uses the same margin.
+const tokenExpiryDelta = 10 * time.Second
+
+// needsRefresh reports whether the token should not be used as it is: it has
+// expired, or it can be refreshed and expires within its expiryDelta. A token
+// that cannot be refreshed is used until it expires, since the alternative is
+// a new authorization.
+func (t *Token) needsRefresh() bool {
+	if t.IsExpired() {
+		return true
+	}
+	return t.RefreshToken != "" && !t.ExpiresAt.IsZero() &&
+		!time.Now().Add(t.expiryDelta()).Before(t.ExpiresAt)
+}
+
+// expiryDelta is tokenExpiryDelta, capped at half the token's lifetime, so
+// that a token issued for tokenExpiryDelta or less is not refreshed again as
+// soon as it is issued.
+func (t *Token) expiryDelta() time.Duration {
+	if lifetime := time.Duration(t.ExpiresIn) * time.Second; lifetime > 0 && lifetime/2 < tokenExpiryDelta {
+		return lifetime / 2
+	}
+	return tokenExpiryDelta
+}
+
+// tokenResponse is a token endpoint response as it arrives on the wire
+// (RFC 6749 §5.1). It is kept apart from Token, whose expires_at is the
+// stored form: some servers add a non-standard expires_at of their own, as
+// Unix seconds, which must not fail the exchange.
+type tokenResponse struct {
+	AccessToken  string          `json:"access_token"`
+	TokenType    string          `json:"token_type"`
+	RefreshToken string          `json:"refresh_token,omitempty"`
+	ExpiresIn    int64           `json:"expires_in,omitempty"`
+	Scope        string          `json:"scope,omitempty"`
+	ExpiresAt    json.RawMessage `json:"expires_at,omitempty"`
+}
+
+// decodeTokenResponse decodes a token endpoint response and sets the
+// token's expiry. expires_in decides it; failing that, a server's own
+// expires_at, as Unix seconds or an RFC 3339 string, is used when it can be
+// read and ignored when it can't.
+func decodeTokenResponse(body []byte) (*Token, error) {
+	var resp tokenResponse
+	if err := json.Unmarshal(body, &resp); err != nil {
+		return nil, fmt.Errorf("failed to decode token response: %w", err)
+	}
+	token := &Token{
+		AccessToken:  resp.AccessToken,
+		TokenType:    resp.TokenType,
+		RefreshToken: resp.RefreshToken,
+		ExpiresIn:    resp.ExpiresIn,
+		Scope:        resp.Scope,
+	}
+	if resp.ExpiresIn > 0 {
+		token.ExpiresAt = time.Now().Add(time.Duration(resp.ExpiresIn) * time.Second)
+	} else {
+		token.ExpiresAt = parseExpiresAt(resp.ExpiresAt)
+		// Record the lifetime the token was issued with, rounded up to a
+		// second, which expiryDelta caps the refresh margin with.
+		if lifetime := time.Until(token.ExpiresAt); !token.ExpiresAt.IsZero() && lifetime > 0 {
+			token.ExpiresIn = int64((lifetime + time.Second - 1) / time.Second)
+		}
+	}
+	return token, nil
+}
+
+// parseExpiresAt reads a server's expires_at, or returns the zero time.
+func parseExpiresAt(raw json.RawMessage) time.Time {
+	var seconds int64
+	if err := json.Unmarshal(raw, &seconds); err == nil && seconds > 0 {
+		return time.Unix(seconds, 0)
+	}
+	var at time.Time
+	if err := json.Unmarshal(raw, &at); err == nil {
+		return at
+	}
+	return time.Time{}
 }
 
 // MemoryTokenStore is a simple in-memory token store
@@ -296,7 +387,7 @@ func NewOAuthHandler(config OAuthConfig) *OAuthHandler {
 		config.TokenStore = NewMemoryTokenStore()
 	}
 	if config.HTTPClient == nil {
-		config.HTTPClient = &http.Client{Timeout: 30 * time.Second}
+		config.HTTPClient = &http.Client{Timeout: 30 * time.Second, CheckRedirect: oauthRedirectPolicy}
 	}
 
 	return &OAuthHandler{
@@ -334,7 +425,7 @@ func (h *OAuthHandler) getValidToken(ctx context.Context) (*Token, error) {
 	if err != nil && !errors.Is(err, ErrNoToken) {
 		return nil, err
 	}
-	if err == nil && !token.IsExpired() && token.AccessToken != "" {
+	if err == nil && !token.needsRefresh() && token.AccessToken != "" {
 		if err := h.checkKnownTokenIssuer(token); err != nil {
 			return nil, err
 		}
@@ -359,6 +450,21 @@ func (h *OAuthHandler) getValidToken(ctx context.Context) (*Token, error) {
 		// If refresh fails, continue to authorization flow
 		if errors.Is(refresh.err, ErrAuthorizationServerChanged) || errors.Is(refresh.err, ErrOAuthAuthorizationRequired) {
 			return nil, refresh.err
+		}
+		// A token refreshed shortly before it expires is still valid. Use it
+		// if the refresh failed without the server refusing it, for example
+		// on a network error or a 5xx, rather than ask for an authorization.
+		// A refresh whose new token could not be saved is not a failed
+		// refresh: report the save error rather than hide it.
+		if errors.Is(refresh.err, errRefreshedTokenNotSaved) {
+			return nil, refresh.err
+		}
+		var oauthErr OAuthError
+		if !token.IsExpired() && token.AccessToken != "" && !errors.As(refresh.err, &oauthErr) {
+			if err := h.checkKnownTokenIssuer(token); err != nil {
+				return nil, err
+			}
+			return token, nil
 		}
 		return nil, ErrOAuthAuthorizationRequired
 	}
@@ -402,7 +508,7 @@ func (h *OAuthHandler) refreshStoredToken(ctx context.Context) (*Token, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !token.IsExpired() && token.AccessToken != "" {
+	if !token.needsRefresh() && token.AccessToken != "" {
 		if err := h.checkKnownTokenIssuer(token); err != nil {
 			return nil, err
 		}
@@ -473,14 +579,9 @@ func (h *OAuthHandler) refreshToken(ctx context.Context, refreshToken, issuer st
 		return nil, fmt.Errorf("refresh token request failed: %w", oauthErr)
 	}
 
-	var tokenResp Token
-	if err := json.Unmarshal(body, &tokenResp); err != nil {
-		return nil, fmt.Errorf("failed to decode token response: %w", err)
-	}
-
-	// Set expiration time
-	if tokenResp.ExpiresIn > 0 {
-		tokenResp.ExpiresAt = time.Now().Add(time.Duration(tokenResp.ExpiresIn) * time.Second)
+	tokenResp, err := decodeTokenResponse(body)
+	if err != nil {
+		return nil, err
 	}
 
 	// If no new refresh token is provided, keep the old one
@@ -489,11 +590,11 @@ func (h *OAuthHandler) refreshToken(ctx context.Context, refreshToken, issuer st
 	}
 
 	// Save the token
-	if err := h.saveBoundToken(ctx, metadata, credentials, &tokenResp); err != nil {
-		return nil, fmt.Errorf("failed to save token: %w", err)
+	if err := h.saveBoundToken(ctx, metadata, credentials, tokenResp); err != nil {
+		return nil, fmt.Errorf("%w: %w", errRefreshedTokenNotSaved, err)
 	}
 
-	return &tokenResp, nil
+	return tokenResp, nil
 }
 
 // RefreshToken refreshes a token with matching stored provenance. An unknown raw
@@ -898,6 +999,8 @@ func (h *OAuthHandler) fetchServerMetadata(ctx context.Context) (metadataDiscove
 	}
 	defer resp.Body.Close()
 
+	var protectedResource OAuthProtectedResource
+
 	// If we can't get the protected resource metadata, try OAuth Authorization Server discovery.
 	// However, if the resource_metadata URL was explicitly provided (via RFC 9728), don't
 	// fall back to baseURL-derived discovery — the server specifically indicated where to
@@ -906,25 +1009,32 @@ func (h *OAuthHandler) fetchServerMetadata(ctx context.Context) (metadataDiscove
 		if explicitMetadataURL {
 			return metadataDiscoveryResult{}, fmt.Errorf("protected resource metadata discovery failed for explicit URL %q: status %d", protectedResourceURL, resp.StatusCode)
 		}
-		for _, u := range authorizationServerMetadataURLs(baseURL) {
-			// Intermediate fetch errors are intentionally discarded so the caller
-			// can fall through to the next candidate URL, mirroring the prior
-			// behavior where metadataFetchErr was cleared on the first success.
-			if metadata, _ := h.fetchMetadataFromURL(ctx, u); metadata != nil {
-				return metadataDiscoveryResult{metadata: metadata}, nil
+		// The MCP authorization spec orders the well-known URIs: the one at
+		// the path of the MCP endpoint first, then the one at the root.
+		rootResource := h.fetchRootProtectedResource(ctx, baseURL, protectedResourceURL)
+		if rootResource == nil {
+			for _, u := range authorizationServerMetadataURLs(baseURL) {
+				// Intermediate fetch errors are intentionally discarded so the caller
+				// can fall through to the next candidate URL, mirroring the prior
+				// behavior where metadataFetchErr was cleared on the first success.
+				if metadata, _ := h.fetchMetadataFromURL(ctx, u); metadata != nil {
+					return metadataDiscoveryResult{metadata: metadata}, nil
+				}
 			}
+			// The errors discarded above may come from a caller that gave up.
+			// Default endpoints are kept, so they must not stand in for that.
+			if err := ctx.Err(); err != nil {
+				return metadataDiscoveryResult{}, fmt.Errorf("metadata discovery interrupted: %w", err)
+			}
+			// If that also fails, fall back to default endpoints
+			metadata, err := h.getDefaultEndpoints(baseURL)
+			if err != nil {
+				return metadataDiscoveryResult{}, fmt.Errorf("failed to get default endpoints: %w", err)
+			}
+			return metadataDiscoveryResult{metadata: metadata}, nil
 		}
-		// If that also fails, fall back to default endpoints
-		metadata, err := h.getDefaultEndpoints(baseURL)
-		if err != nil {
-			return metadataDiscoveryResult{}, fmt.Errorf("failed to get default endpoints: %w", err)
-		}
-		return metadataDiscoveryResult{metadata: metadata}, nil
-	}
-
-	// Parse the protected resource metadata
-	var protectedResource OAuthProtectedResource
-	if err := json.NewDecoder(newBoundedReader(resp.Body, maxOAuthBodyBytes)).Decode(&protectedResource); err != nil {
+		protectedResource = *rootResource
+	} else if err := json.NewDecoder(newBoundedReader(resp.Body, maxOAuthBodyBytes)).Decode(&protectedResource); err != nil {
 		return metadataDiscoveryResult{}, fmt.Errorf("failed to decode protected resource response: %w", err)
 	}
 
@@ -1014,12 +1124,72 @@ func (h *OAuthHandler) fetchServerMetadata(ctx context.Context) (metadataDiscove
 		return metadataDiscoveryResult{metadata: metadata, resourceURL: resourceURL}, nil
 	}
 
+	// As above, a caller that gave up must not leave default endpoints behind.
+	if err := ctx.Err(); err != nil {
+		return metadataDiscoveryResult{}, fmt.Errorf("metadata discovery interrupted: %w", err)
+	}
+
 	// If both discovery methods fail, use default endpoints based on the authorization server URL
 	metadata, err := h.getDefaultEndpoints(authServerURL)
 	if err != nil {
 		return metadataDiscoveryResult{}, fmt.Errorf("failed to get default endpoints: %w", err)
 	}
 	return metadataDiscoveryResult{metadata: metadata, resourceURL: resourceURL}, nil
+}
+
+// fetchRootProtectedResource fetches the protected resource metadata at the
+// root of baseURL's origin, the second well-known URI the MCP authorization
+// spec has clients try. triedURL is the one already requested; nothing is
+// fetched when the root is that same URL.
+//
+// It returns nil when there is no document there, or when the one there cannot
+// be used for baseURL: it names no resource or one baseURL does not belong to,
+// or its first authorization server is missing or not an http(s) URL.
+// Discovery then goes on as if the root had none, because a host may serve
+// another resource's metadata at its root.
+func (h *OAuthHandler) fetchRootProtectedResource(ctx context.Context, baseURL, triedURL string) *OAuthProtectedResource {
+	u, err := url.Parse(baseURL)
+	if err != nil {
+		return nil
+	}
+	rootURL := (&url.URL{Scheme: u.Scheme, Host: u.Host, Path: "/.well-known/oauth-protected-resource"}).String()
+	if rootURL == triedURL {
+		return nil
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rootURL, nil)
+	if err != nil {
+		return nil
+	}
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("MCP-Protocol-Version", mcp.LATEST_PROTOCOL_VERSION)
+
+	resp, err := h.httpClient.Do(req)
+	if err != nil {
+		return nil
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil
+	}
+
+	var doc OAuthProtectedResource
+	if err := json.NewDecoder(newBoundedReader(resp.Body, maxOAuthBodyBytes)).Decode(&doc); err != nil {
+		return nil
+	}
+	// RFC 9728 requires resource, and without it nothing ties a document at
+	// the root to this MCP endpoint.
+	if doc.Resource == "" || !resourceBindsToURL(doc.Resource, baseURL) {
+		return nil
+	}
+	if len(doc.AuthorizationServers) == 0 {
+		return nil
+	}
+	as, err := url.Parse(doc.AuthorizationServers[0])
+	if err != nil || as.Host == "" || (as.Scheme != "http" && as.Scheme != "https") {
+		return nil
+	}
+	return &doc
 }
 
 // buildWellKnownURL constructs a well-known discovery URL by inserting the
@@ -1588,18 +1758,13 @@ func (h *OAuthHandler) processAuthorizationResponse(ctx context.Context, code, s
 		return fmt.Errorf("token request failed: %w", oauthErr)
 	}
 
-	var tokenResp Token
-	if err := json.Unmarshal(body, &tokenResp); err != nil {
-		return fmt.Errorf("failed to decode token response: %w", err)
-	}
-
-	// Set expiration time
-	if tokenResp.ExpiresIn > 0 {
-		tokenResp.ExpiresAt = time.Now().Add(time.Duration(tokenResp.ExpiresIn) * time.Second)
+	tokenResp, err := decodeTokenResponse(body)
+	if err != nil {
+		return err
 	}
 
 	// Save the token
-	if err := h.saveBoundToken(ctx, metadata, credentials, &tokenResp); err != nil {
+	if err := h.saveBoundToken(ctx, metadata, credentials, tokenResp); err != nil {
 		return fmt.Errorf("failed to save token: %w", err)
 	}
 
@@ -1730,6 +1895,16 @@ func (h *OAuthHandler) GetAuthorizationURL(ctx context.Context, state, codeChall
 	}
 	authorizationEndpoint := metadata.AuthorizationEndpoint
 	h.metadataMu.Unlock()
+	// RFC 6749 section 3.1: the endpoint may carry a query, which must be
+	// retained, but must not carry a fragment.
+	endpointURL, err := url.Parse(authorizationEndpoint)
+	if err == nil && endpointURL.Fragment != "" {
+		err = errors.New("authorization endpoint must not include a fragment")
+	}
+	if err != nil {
+		h.credentialsMu.Unlock()
+		return "", fmt.Errorf("invalid authorization endpoint: %w", err)
+	}
 	h.mu.Lock()
 	h.expectedState = state
 	h.flowIssuer = metadata.Issuer
@@ -1737,7 +1912,9 @@ func (h *OAuthHandler) GetAuthorizationURL(ctx context.Context, state, codeChall
 	h.mu.Unlock()
 	h.credentialsMu.Unlock()
 
-	params := url.Values{}
+	// Start from the endpoint's own query. Every parameter set below replaces
+	// a key of the same name there, so none is sent twice.
+	params := endpointURL.Query()
 	params.Set("response_type", "code")
 	params.Set("client_id", transaction.clientID)
 	params.Set("redirect_uri", transaction.redirectURI)
@@ -1747,6 +1924,9 @@ func (h *OAuthHandler) GetAuthorizationURL(ctx context.Context, state, codeChall
 		params.Set("scope", strings.Join(h.config.Scopes, " "))
 	}
 
+	// Without PKCE, a challenge carried in the endpoint query has no verifier.
+	params.Del("code_challenge")
+	params.Del("code_challenge_method")
 	if transaction.pkceEnabled {
 		params.Set("code_challenge", codeChallenge)
 		params.Set("code_challenge_method", "S256")
@@ -1757,5 +1937,6 @@ func (h *OAuthHandler) GetAuthorizationURL(ctx context.Context, state, codeChall
 		params.Set("resource", resourceURL)
 	}
 
-	return authorizationEndpoint + "?" + params.Encode(), nil
+	endpointURL.RawQuery = params.Encode()
+	return endpointURL.String(), nil
 }
