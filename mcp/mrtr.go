@@ -179,9 +179,9 @@ func (r *InputResponse) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-// DecodeFor resolves the response against the method of the request it
-// answers, populating the matching variant.
-// Typed sampling answers are validated through JSON and may invoke custom marshalers.
+// DecodeFor populates the response variant for method. Typed sampling validation
+// may invoke custom JSON marshalers and follows mcp-go's wire rules, which reject
+// empty image or audio data.
 func (r *InputResponse) DecodeFor(method MCPMethod) error {
 	if len(r.raw) == 0 {
 		if method == MethodSamplingCreateMessage {

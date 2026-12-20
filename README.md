@@ -435,7 +435,7 @@ When the limit is reached, new task creation requests will fail with an error. C
 
 ##### Transport Considerations for Task Handlers
 
-Task handlers run as background goroutines. Their context is not cancelled when `HandleMessage` returns. Cancellation through `tasks/cancel`, TTL expiry, or shutdown of the transport that started the task cancels the handler's context. Streamable HTTP and SSE shutdown cancel their task lifetimes; stdio cancels its task lifetime when serving returns.
+Task handlers run as background goroutines. Their context is not cancelled when `HandleMessage` returns. Cancellation through `tasks/cancel` or TTL expiry cancels the handler's context. Streamable HTTP shutdown also cancels task lifetimes. SSE shutdown cancels them only when an HTTP server exists through `Start` or `WithHTTPServer`; when only `SSEHandler()` and `MessageHandler()` are mounted, `SSEServer.Shutdown` is a no-op. Stdio cancels its task lifetime when serving returns.
 
 Blocking on `ctx.Done()` is therefore safe and is the recommended way to honour cancellation:
 
