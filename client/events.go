@@ -184,11 +184,6 @@ func (c *Client) eventsNeedHeaders() bool {
 	return ok
 }
 
-func (c *Client) knowsEvent(name string) bool {
-	_, ok := c.cachedEvent(name)
-	return ok
-}
-
 func (c *Client) cachedEvent(name string) (mcp.EventDescriptor, bool) {
 	c.eventsMu.RLock()
 	defer c.eventsMu.RUnlock()

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"strconv"
 	"sync"
 	"testing"
@@ -1212,4 +1213,85 @@ func TestEvents_PanickingCheckReleasesItsLease(t *testing.T) {
 
 	srv.DeleteEvents("tick")
 	assert.Equal(t, 1, unsubscribes, "the lease ends although its check panicked")
+}
+
+func TestEvents_ReplacementComparesSchemaValues(t *testing.T) {
+	var unsubscribes int
+	srv := NewMCPServer("events", "1.0.0", WithEvents(EventsOptions{}))
+	srv.AddEvent(ServerEvent{
+		Event:         mcp.EventDescriptor{Name: "tick", Description: "Tick", InputSchema: json.RawMessage(`{"type":"object","properties":{}}`)},
+		OnUnsubscribe: func(context.Context, EventContext, map[string]any) { unsubscribes++ },
+	})
+	poll(t, srv, map[string]any{"name": "tick"})
+	srv.AddEvent(ServerEvent{
+		Event:         mcp.EventDescriptor{Name: "tick", Description: "Tick", InputSchema: json.RawMessage(`{"properties":{},"type":"object"}`)},
+		OnUnsubscribe: func(context.Context, EventContext, map[string]any) { unsubscribes++ },
+	})
+	assert.Equal(t, 0, unsubscribes, "member order does not change a schema")
+}
+
+func TestEvents_PollHeadersAreCheckedAgainstTheServingDefinition(t *testing.T) {
+	entry, err := newEventEntry(ServerEvent{Event: mcp.EventDescriptor{
+		Name:        "incident",
+		InputSchema: json.RawMessage(`{"type":"object","properties":{"region":{"type":"string","x-mcp-header":"Region"}}}`),
+	}}, EventsOptions{}.withDefaults())
+	require.NoError(t, err)
+	params := mcp.PollEventsParams{Name: "incident", Arguments: map[string]any{"region": "eu"}}
+	headers := http.Header{}
+	headers.Set(mcp.HeaderProtocolVersion, mcp.ProtocolVersion20260728)
+	ctx := context.WithValue(t.Context(), requestHeader, headers)
+
+	assert.True(t, mcp.IsHeaderMismatch(validateEventParamHeaders(ctx, entry, params)))
+	headers.Set("Mcp-Param-Region", "eu")
+	assert.NoError(t, validateEventParamHeaders(ctx, entry, params))
+	assert.NoError(t, validateEventParamHeaders(t.Context(), entry, params), "a request without HTTP headers is not checked")
+}
+
+func TestEvents_EmitBatchOfAnEndedLeaseIsNotServed(t *testing.T) {
+	srv := NewMCPServer("events", "1.0.0", WithEvents(EventsOptions{}))
+	srv.AddEvent(ServerEvent{
+		Event: mcp.EventDescriptor{Name: "tick", Description: "Tick"},
+		Match: func(ec EventContext, _ EventInput, _ map[string]any) bool {
+			srv.TerminateEventSubscriptions("tick", ec.SubscriptionID, nil)
+			return true
+		},
+	})
+	start := poll(t, srv, map[string]any{"name": "tick"})
+	require.NoError(t, srv.EmitEvent(t.Context(), "tick", EventInput{EventID: "e1"}))
+	rpcErr := pollError(t, srv, map[string]any{"name": "tick", "cursor": *start.Cursor})
+	assert.Equal(t, mcp.FORBIDDEN, rpcErr.Code, "the terminated lease's batch is not served")
+}
+
+func TestEvents_PanickingSubscribeHooksReleaseTheSubscription(t *testing.T) {
+	var subscribePanics, unsubscribePanics bool
+	srv := NewMCPServer("events", "1.0.0", WithEvents(EventsOptions{}))
+	srv.AddEvent(ServerEvent{
+		Event: mcp.EventDescriptor{Name: "tick", Description: "Tick"},
+		OnSubscribe: func(context.Context, EventContext, map[string]any) error {
+			if subscribePanics {
+				subscribePanics = false
+				panic("setup failed")
+			}
+			return nil
+		},
+		OnUnsubscribe: func(context.Context, EventContext, map[string]any) {
+			if unsubscribePanics {
+				unsubscribePanics = false
+				panic("teardown failed")
+			}
+		},
+	})
+	subscribePanics = true
+	assert.Panics(t, func() { eventsCall(t, srv, mcp.MethodEventsPoll, map[string]any{"name": "tick"}) })
+	poll(t, srv, map[string]any{"name": "tick"})
+
+	unsubscribePanics = true
+	assert.Panics(t, func() { srv.TerminateEventSubscriptions("tick", "", nil) })
+	pollError(t, srv, map[string]any{"name": "tick"})
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	message, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 2, "method": mcp.MethodEventsPoll, "params": map[string]any{"name": "tick", "_meta": modernMeta()}})
+	require.NoError(t, err)
+	_, failed := srv.HandleMessage(ctx, message).(mcp.JSONRPCError)
+	assert.False(t, failed, "a new subscription starts once the panicked teardown released its key")
 }

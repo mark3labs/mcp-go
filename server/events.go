@@ -1,7 +1,6 @@
 package server
 
 import (
-	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -12,6 +11,8 @@ import (
 	"log/slog"
 	"maps"
 	"math"
+	"net/http"
+	"reflect"
 	"slices"
 	"sort"
 	"strconv"
@@ -408,12 +409,14 @@ func compatibleEventEntries(previous, next *eventEntry) bool {
 		sameJSON(previous.event.Event.InputSchema, next.event.Event.InputSchema)
 }
 
+// sameJSON reports whether two JSON documents hold the same value, whatever
+// their formatting and member order.
 func sameJSON(a, b json.RawMessage) bool {
-	var compactA, compactB bytes.Buffer
-	if json.Compact(&compactA, a) != nil || json.Compact(&compactB, b) != nil {
+	var valueA, valueB any
+	if json.Unmarshal(a, &valueA) != nil || json.Unmarshal(b, &valueB) != nil {
 		return false
 	}
-	return bytes.Equal(compactA.Bytes(), compactB.Bytes())
+	return reflect.DeepEqual(valueA, valueB)
 }
 
 func newEventEntry(event ServerEvent, options EventsOptions) (*eventEntry, error) {
@@ -585,6 +588,9 @@ func (s *MCPServer) handlePollEvents(
 		if err := validateEventArguments(entry, arguments); err != nil {
 			return nil, eventsRequestError(id, mcp.INVALID_PARAMS, err.Error(), nil)
 		}
+		if err := validateEventParamHeaders(ctx, entry, params); err != nil {
+			return nil, eventsRequestError(id, mcp.HEADER_MISMATCH, err.Error(), nil)
+		}
 		result, err := s.pollEventEntry(ctx, entry, key, arguments, params.Cursor, maxEvents, maxAge, options)
 		if errors.Is(err, errEventReplaced) {
 			continue
@@ -595,6 +601,21 @@ func (s *MCPServer) handlePollEvents(
 		return result, nil
 	}
 	return nil, handlerError(ctx, id, fmt.Errorf("event type %q: %w during the poll", params.Name, errEventReplaced))
+}
+
+// validateEventParamHeaders checks the Mcp-Param-* headers of an HTTP poll
+// against the definition that serves it, which may have replaced the one the
+// transport checked them against.
+func validateEventParamHeaders(ctx context.Context, entry *eventEntry, params mcp.PollEventsParams) error {
+	headers, _ := ctx.Value(requestHeader).(http.Header)
+	if len(headers) == 0 || headers.Get(mcp.HeaderProtocolVersion) == "" || len(entry.bindings) == 0 {
+		return nil
+	}
+	encoded, err := json.Marshal(params)
+	if err != nil {
+		return err
+	}
+	return mcp.ValidateParamHeadersWithBindings(lookupHeader(headers), entry.bindings, encoded)
 }
 
 // pollEventEntry serves a poll from one definition of an event type. It
@@ -617,6 +638,14 @@ func (s *MCPServer) pollEventEntry(
 		return s.pollCheck(ctx, entry, lease, cursor, maxEvents, maxAge, options)
 	}
 	result := entry.buffer.poll(time.Now(), entry.event, lease, cursor, maxEvents, maxAge)
+	// Match or Transform may have ended the lease, whose batch is then not
+	// served: the poll starts over.
+	s.events.mu.Lock()
+	retired := lease.retired
+	s.events.mu.Unlock()
+	if retired {
+		return nil, errEventReplaced
+	}
 	result.NextPollMs = durationMillis(nextPollInterval(0, options))
 	return result, nil
 }
@@ -952,10 +981,7 @@ func (s *MCPServer) acquireEventLease(
 	s.events.leases[key] = lease
 	s.events.mu.Unlock()
 
-	var err error
-	if entry.event.OnSubscribe != nil {
-		err = entry.event.OnSubscribe(ctx, lease.ec, arguments)
-	}
+	err := s.runOnSubscribe(ctx, entry, lease, arguments)
 	// Whether this poll ends the lease is decided under the lock: once the
 	// timer is armed, TerminateEventSubscriptions and expiry own its cleanup.
 	s.events.mu.Lock()
@@ -991,6 +1017,39 @@ func (s *MCPServer) acquireEventLease(
 		return nil, lease.err
 	}
 	return lease, nil
+}
+
+// errEventSubscribePanicked answers the polls waiting on a lease whose
+// OnSubscribe panicked.
+var errEventSubscribePanicked = errors.New("event subscription setup panicked")
+
+// runOnSubscribe runs OnSubscribe for a lease that is starting. If it
+// panics, the lease is settled as refused before the panic propagates, so a
+// later poll can subscribe again.
+func (s *MCPServer) runOnSubscribe(ctx context.Context, entry *eventEntry, lease *eventLease, arguments map[string]any) error {
+	if entry.event.OnSubscribe == nil {
+		return nil
+	}
+	returned := false
+	defer func() {
+		if returned {
+			return
+		}
+		s.events.mu.Lock()
+		lease.err = errEventSubscribePanicked
+		removed := lease.removed
+		if s.events.leases[lease.key] == lease {
+			delete(s.events.leases, lease.key)
+		}
+		close(lease.ready)
+		s.events.mu.Unlock()
+		if removed {
+			s.releaseEventLease(lease)
+		}
+	}()
+	err := entry.event.OnSubscribe(ctx, lease.ec, arguments)
+	returned = true
+	return err
 }
 
 // removeEventLeasesLocked takes the leases of an event type out of the
@@ -1126,15 +1185,16 @@ func (s *MCPServer) finishEventLease(lease *eventLease) {
 	s.endAndReleaseEventLease(lease)
 }
 
-// endAndReleaseEventLease runs the lease's OnUnsubscribe, then releases it.
+// endAndReleaseEventLease runs the lease's OnUnsubscribe, then releases it,
+// also when OnUnsubscribe panics.
 func (s *MCPServer) endAndReleaseEventLease(lease *eventLease) {
+	defer s.releaseEventLease(lease)
 	s.events.mu.Lock()
 	unsubscribe := lease.onUnsubscribe
 	s.events.mu.Unlock()
 	if unsubscribe != nil {
 		unsubscribe(context.Background(), lease.ec, lease.arguments)
 	}
-	s.releaseEventLease(lease)
 }
 
 // releaseEventLease lets the leases of a retired lease's key waiting to

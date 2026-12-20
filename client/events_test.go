@@ -110,7 +110,8 @@ func TestClient_ListingStartedBeforeAnInvalidationIsNotCached(t *testing.T) {
 	c.forgetEvents()
 	c.rememberEvents(gen, []mcp.EventDescriptor{regionEvent()}, nil)
 	c.replaceEvents(gen, []mcp.EventDescriptor{regionEvent()})
-	assert.False(t, c.knowsEvent("incident.created"))
+	_, cached := c.cachedEvent("incident.created")
+	assert.False(t, cached)
 }
 
 func TestClient_PollEventsReturnsTypedErrors(t *testing.T) {
@@ -538,3 +539,51 @@ func TestClient_SubscribeToEventKeepsMaxAgeThroughTheBacklog(t *testing.T) {
 }
 
 func ptr[T any](v T) *T { return &v }
+
+func TestClient_SubscribeToEventRecoversHeadersAndSchemaTogether(t *testing.T) {
+	var mu sync.Mutex
+	changed := false
+	srv := server.NewMCPServer("events", "1.0.0", server.WithEvents(server.EventsOptions{DefaultNextPoll: 10 * time.Millisecond}))
+	check := func(_ context.Context, request server.EventCheckRequest) (*server.EventResult, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if changed && request.Cursor != nil && *request.Cursor == "old" {
+			return nil, server.NewHandlerError(mcp.UnsupportedError{Feature: "inputSchema", Reason: "schema_changed"})
+		}
+		if request.Cursor == nil {
+			cursor := "old"
+			if changed {
+				cursor = "new"
+			}
+			return &server.EventResult{Cursor: &cursor}, nil
+		}
+		return &server.EventResult{Cursor: request.Cursor}, nil
+	}
+	descriptor := regionEvent()
+	srv.AddEvent(server.ServerEvent{Event: descriptor, Check: check})
+	c := newEventsClient(t, srv)
+
+	gaps := make(chan string, 4)
+	sub, err := c.SubscribeToEvent(t.Context(), EventSubscriptionOptions{
+		Name:      descriptor.Name,
+		Arguments: map[string]any{"region": "eu"},
+		PollFloor: 10 * time.Millisecond,
+		OnGap:     func(cursor *string) { gaps <- *cursor },
+	})
+	require.NoError(t, err)
+	defer sub.Close()
+	require.Eventually(t, func() bool { return sub.Cursor() != nil && *sub.Cursor() == "old" }, 2*time.Second, 5*time.Millisecond)
+
+	mu.Lock()
+	changed = true
+	mu.Unlock()
+	descriptor.InputSchema = json.RawMessage(`{"type":"object","properties":{"region":{"type":"string","x-mcp-header":"Zone"}}}`)
+	srv.AddEvent(server.ServerEvent{Event: descriptor, Check: check})
+
+	select {
+	case cursor := <-gaps:
+		assert.Equal(t, "new", cursor, "after new headers, the schema change restarts from now")
+	case <-time.After(2 * time.Second):
+		t.Fatalf("the subscription did not recover: %v", sub.Err())
+	}
+}

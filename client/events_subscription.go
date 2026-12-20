@@ -191,7 +191,10 @@ func (c *Client) runPollSubscription(ctx context.Context, sub *EventSubscription
 		maxAge = &ms
 	}
 	retryDelay := floor
-	relisted := false
+	// Each recovery runs at most once between successful polls, so a
+	// descriptor change that needs both, new headers and a restart from now,
+	// still recovers, and a failure that listing does not resolve ends it.
+	headersRelisted, schemaRelisted := false, false
 	// gap reports that the next result starts later than the events already
 	// delivered: the subscription started again from now.
 	gap := false
@@ -208,26 +211,29 @@ func (c *Client) runPollSubscription(ctx context.Context, sub *EventSubscription
 				sub.finish(nil)
 				return
 			}
-			if needsRelisting(err) && !relisted {
+			headerMismatch, schemaChanged := mcp.IsHeaderMismatch(err), schemaChangedError(err)
+			if (headerMismatch && !headersRelisted) || (schemaChanged && !schemaRelisted) {
 				// The event type changed: list it again, then retry with the
 				// headers its current schema needs or, for a changed schema,
-				// subscribe again from now. A failed listing, or one a list
-				// change discarded, is retried like a failed poll.
-				schemaChanged := !mcp.IsHeaderMismatch(err)
-				_, listErr := c.ListEvents(ctx, mcp.ListEventsRequest{})
+				// subscribe again from now. A failed listing is retried like
+				// a failed poll.
+				listed, listErr := c.ListEvents(ctx, mcp.ListEventsRequest{})
+				var found bool
+				if listErr == nil {
+					_, found = findEvent(listed.Events, options.Name)
+				}
 				switch {
-				case listErr == nil && c.knowsEvent(options.Name):
-					relisted = true
-					if schemaChanged {
-						cursor, maxAge, gap = nil, nil, true
-					}
-					continue
-				case listErr == nil && schemaChanged:
-					err = unknownEvent(options.Name)
-				case listErr == nil:
-					err = nil
-				default:
+				case listErr != nil:
 					err = listErr
+				case !found:
+					err = unknownEvent(options.Name)
+				case schemaChanged:
+					schemaRelisted = true
+					cursor, maxAge, gap = nil, nil, true
+					continue
+				default:
+					headersRelisted = true
+					continue
 				}
 			}
 			if err != nil && terminalPollError(err) {
@@ -242,7 +248,7 @@ func (c *Client) runPollSubscription(ctx context.Context, sub *EventSubscription
 			continue
 		}
 		retryDelay = floor
-		relisted = false
+		headersRelisted, schemaRelisted = false, false
 
 		if (result.Truncated || gap) && options.OnGap != nil {
 			options.OnGap(result.Cursor)
@@ -279,12 +285,11 @@ func (c *Client) runPollSubscription(ctx context.Context, sub *EventSubscription
 	}
 }
 
-// needsRelisting reports whether a poll error means the event type's
-// descriptor changed: its x-mcp-header headers or its schema.
-func needsRelisting(err error) bool {
+// schemaChangedError reports whether a poll error says the event type's
+// schema changed in place, so the subscription has to start again.
+func schemaChangedError(err error) bool {
 	var unsupported mcp.UnsupportedError
-	return mcp.IsHeaderMismatch(err) ||
-		(errors.As(err, &unsupported) && unsupported.Reason == "schema_changed")
+	return errors.As(err, &unsupported) && unsupported.Reason == "schema_changed"
 }
 
 // terminalPollError reports whether a poll error ends the subscription
