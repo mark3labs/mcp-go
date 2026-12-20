@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -345,11 +346,8 @@ func (s *MCPServer) AddEvents(events ...ServerEvent) {
 		s.events.entries[name] = entry
 	}
 	s.events.mu.Unlock()
-	for _, lease := range ended {
-		s.finishEventLease(lease)
-	}
-
-	s.notifyEventsListChanged()
+	defer s.notifyEventsListChanged()
+	s.finishEventLeases(ended)
 }
 
 // DeleteEvents removes event types. Their poll subscriptions end and run
@@ -369,10 +367,8 @@ func (s *MCPServer) DeleteEvents(names ...string) {
 	if !removed {
 		return
 	}
-	for _, lease := range ended {
-		s.finishEventLease(lease)
-	}
-	s.notifyEventsListChanged()
+	defer s.notifyEventsListChanged()
+	s.finishEventLeases(ended)
 }
 
 // EmitEvent publishes an event of an emit-only event type to its
@@ -410,13 +406,22 @@ func compatibleEventEntries(previous, next *eventEntry) bool {
 }
 
 // sameJSON reports whether two JSON documents hold the same value, whatever
-// their formatting and member order.
+// their formatting and member order. Numbers compare by their literal, so a
+// number written another way, such as 1 and 1.0, counts as a change.
 func sameJSON(a, b json.RawMessage) bool {
-	var valueA, valueB any
-	if json.Unmarshal(a, &valueA) != nil || json.Unmarshal(b, &valueB) != nil {
-		return false
+	valueA, okA := decodeJSONValue(a)
+	valueB, okB := decodeJSONValue(b)
+	return okA && okB && reflect.DeepEqual(valueA, valueB)
+}
+
+func decodeJSONValue(data json.RawMessage) (any, bool) {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	var value any
+	if decoder.Decode(&value) != nil {
+		return nil, false
 	}
-	return reflect.DeepEqual(valueA, valueB)
+	return value, true
 }
 
 func newEventEntry(event ServerEvent, options EventsOptions) (*eventEntry, error) {
@@ -1132,9 +1137,7 @@ func (s *MCPServer) TerminateEventSubscriptions(name, subscriptionID string, err
 		}
 	}
 	s.events.mu.Unlock()
-	for _, lease := range ended {
-		s.finishEventLease(lease)
-	}
+	s.finishEventLeases(ended)
 }
 
 // expireEventLease ends a lease whose TTL passed without a poll, or re-arms
@@ -1169,6 +1172,25 @@ func (s *MCPServer) retireEventLease(lease *eventLease) {
 		s.events.ending = make(map[eventLeaseKey]*eventLease)
 	}
 	s.events.ending[lease.key] = lease
+}
+
+// finishEventLeases finishes every lease, also when an OnUnsubscribe panics:
+// the first panic propagates once all of them are settled.
+func (s *MCPServer) finishEventLeases(leases []*eventLease) {
+	var panicked any
+	for _, lease := range leases {
+		func() {
+			defer func() {
+				if recovered := recover(); recovered != nil && panicked == nil {
+					panicked = recovered
+				}
+			}()
+			s.finishEventLease(lease)
+		}()
+	}
+	if panicked != nil {
+		panic(panicked)
+	}
 }
 
 // finishEventLease runs OnUnsubscribe for a retired lease, then releases

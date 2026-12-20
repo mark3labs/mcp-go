@@ -574,11 +574,14 @@ func TestClient_SubscribeToEventRecoversHeadersAndSchemaTogether(t *testing.T) {
 	defer sub.Close()
 	require.Eventually(t, func() bool { return sub.Cursor() != nil && *sub.Cursor() == "old" }, 2*time.Second, 5*time.Millisecond)
 
+	// Check sees the schema change only together with the new descriptor, so
+	// the next poll, sent with the cached Region header, first gets a header
+	// mismatch and only then schema_changed.
 	mu.Lock()
 	changed = true
-	mu.Unlock()
 	descriptor.InputSchema = json.RawMessage(`{"type":"object","properties":{"region":{"type":"string","x-mcp-header":"Zone"}}}`)
 	srv.AddEvent(server.ServerEvent{Event: descriptor, Check: check})
+	mu.Unlock()
 
 	select {
 	case cursor := <-gaps:

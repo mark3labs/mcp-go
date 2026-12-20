@@ -1295,3 +1295,26 @@ func TestEvents_PanickingSubscribeHooksReleaseTheSubscription(t *testing.T) {
 	_, failed := srv.HandleMessage(ctx, message).(mcp.JSONRPCError)
 	assert.False(t, failed, "a new subscription starts once the panicked teardown released its key")
 }
+
+func TestEvents_ReplacementComparesSchemaNumbersExactly(t *testing.T) {
+	assert.False(t, sameJSON(json.RawMessage(`{"maximum":9007199254740992}`), json.RawMessage(`{"maximum":9007199254740993}`)))
+	assert.True(t, sameJSON(json.RawMessage(`{"minimum":1e400}`), json.RawMessage(`{ "minimum": 1e400 }`)))
+}
+
+func TestEvents_EveryLeaseEndsWhenAnOnUnsubscribePanics(t *testing.T) {
+	var unsubscribes int
+	srv := NewMCPServer("events", "1.0.0", WithEvents(EventsOptions{}))
+	srv.AddEvent(ServerEvent{
+		Event: mcp.EventDescriptor{Name: "tick", Description: "Tick"},
+		OnUnsubscribe: func(context.Context, EventContext, map[string]any) {
+			unsubscribes++
+			panic("teardown failed")
+		},
+	})
+	for n := range 3 {
+		poll(t, srv, map[string]any{"name": "tick", "arguments": map[string]any{"n": n}})
+	}
+	assert.Panics(t, func() { srv.DeleteEvents("tick") })
+	assert.Equal(t, 3, unsubscribes, "the cleanup goes on past a panic")
+	assert.Empty(t, srv.events.ending, "no fence is left behind")
+}
