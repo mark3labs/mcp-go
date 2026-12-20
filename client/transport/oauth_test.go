@@ -2608,3 +2608,244 @@ func TestOAuthHandler_MetadataDiscovery_SendsLatestProtocolVersion(t *testing.T)
 			"oauth-authorization-server discovery must not hardcode the legacy protocol version")
 	})
 }
+
+// TestOAuthHandler_GetServerMetadata_RootProtectedResourceMetadata covers the
+// second well-known URI the MCP authorization spec has clients try: the root,
+// after the one at the path of the MCP endpoint.
+func TestOAuthHandler_GetServerMetadata_RootProtectedResourceMetadata(t *testing.T) {
+	const (
+		pathPRM = "/.well-known/oauth-protected-resource/mcp"
+		rootPRM = "/.well-known/oauth-protected-resource"
+		hostAS  = "/.well-known/oauth-authorization-server/mcp"
+	)
+
+	authServer := httptest.NewServer(nil)
+	defer authServer.Close()
+	authServer.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/.well-known/oauth-authorization-server" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(AuthServerMetadata{
+			Issuer:                authServer.URL,
+			AuthorizationEndpoint: authServer.URL + "/as-authorize",
+			TokenEndpoint:         authServer.URL + "/as-token",
+		})
+	})
+
+	resourceJSON := func(resource string, authServers ...string) string {
+		b, err := json.Marshal(OAuthProtectedResource{Resource: resource, AuthorizationServers: authServers})
+		require.NoError(t, err)
+		return string(b)
+	}
+
+	tests := []struct {
+		name string
+		// docs returns the body served at each path; other paths answer 404.
+		docs         func(origin string) map[string]string
+		wantEndpoint func(origin string) string
+		wantResource func(origin string) string
+		wantRoot     bool
+	}{
+		{
+			name: "document only at the root is used",
+			docs: func(origin string) map[string]string {
+				return map[string]string{rootPRM: resourceJSON(origin, authServer.URL)}
+			},
+			wantEndpoint: func(string) string { return authServer.URL + "/as-authorize" },
+			wantResource: func(origin string) string { return origin },
+			wantRoot:     true,
+		},
+		{
+			name: "document at the endpoint path wins and the root is not requested",
+			docs: func(origin string) map[string]string {
+				return map[string]string{
+					pathPRM: resourceJSON(origin+"/mcp", authServer.URL),
+					rootPRM: resourceJSON(origin, "https://unused.example.com"),
+				}
+			},
+			wantEndpoint: func(string) string { return authServer.URL + "/as-authorize" },
+			wantResource: func(origin string) string { return origin + "/mcp" },
+		},
+		{
+			name: "root document of another resource is not used",
+			docs: func(origin string) map[string]string {
+				return map[string]string{rootPRM: resourceJSON(origin+"/other", authServer.URL)}
+			},
+			wantEndpoint: func(origin string) string { return origin + "/authorize" },
+			wantRoot:     true,
+		},
+		{
+			name: "root document without authorization servers leaves the host's own metadata in use",
+			docs: func(origin string) map[string]string {
+				return map[string]string{
+					rootPRM: resourceJSON(origin),
+					hostAS:  `{"issuer":"` + origin + `/mcp","authorization_endpoint":"` + origin + `/host-authorize","token_endpoint":"` + origin + `/host-token"}`,
+				}
+			},
+			wantEndpoint: func(origin string) string { return origin + "/host-authorize" },
+			wantRoot:     true,
+		},
+		{
+			name: "root document without a resource leaves the host's own metadata in use",
+			docs: func(origin string) map[string]string {
+				return map[string]string{
+					rootPRM: resourceJSON("", authServer.URL),
+					hostAS:  `{"issuer":"` + origin + `/mcp","authorization_endpoint":"` + origin + `/host-authorize","token_endpoint":"` + origin + `/host-token"}`,
+				}
+			},
+			wantEndpoint: func(origin string) string { return origin + "/host-authorize" },
+			wantRoot:     true,
+		},
+		{
+			name: "root document with an empty authorization server is ignored",
+			docs: func(origin string) map[string]string {
+				return map[string]string{rootPRM: resourceJSON(origin, "")}
+			},
+			wantEndpoint: func(origin string) string { return origin + "/authorize" },
+			wantRoot:     true,
+		},
+		{
+			name: "root document with a relative authorization server is ignored",
+			docs: func(origin string) map[string]string {
+				return map[string]string{rootPRM: resourceJSON(origin, "/login")}
+			},
+			wantEndpoint: func(origin string) string { return origin + "/authorize" },
+			wantRoot:     true,
+		},
+		{
+			name: "root answering with something other than JSON is ignored",
+			docs: func(string) map[string]string {
+				return map[string]string{rootPRM: "<!doctype html><title>app</title>"}
+			},
+			wantEndpoint: func(origin string) string { return origin + "/authorize" },
+			wantRoot:     true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var (
+				mu        sync.Mutex
+				requested []string
+				docs      map[string]string
+			)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				requested = append(requested, r.URL.Path)
+				body, ok := docs[r.URL.Path]
+				if !ok {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				_, _ = w.Write([]byte(body))
+			}))
+			defer server.Close()
+			mu.Lock()
+			docs = tt.docs(server.URL)
+			mu.Unlock()
+
+			handler := NewOAuthHandler(OAuthConfig{
+				ClientID:    "test-client",
+				RedirectURI: server.URL + "/callback",
+				TokenStore:  NewMemoryTokenStore(),
+				PKCEEnabled: true,
+			})
+			handler.SetBaseURL(server.URL + "/mcp")
+
+			metadata, err := handler.GetServerMetadata(t.Context())
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantEndpoint(server.URL), metadata.AuthorizationEndpoint)
+			if tt.wantResource != nil {
+				assert.Equal(t, tt.wantResource(server.URL), handler.resourceURL)
+			}
+
+			mu.Lock()
+			defer mu.Unlock()
+			require.NotEmpty(t, requested)
+			assert.Equal(t, pathPRM, requested[0], "the endpoint path must be tried first")
+			if tt.wantRoot {
+				require.Greater(t, len(requested), 1)
+				assert.Equal(t, rootPRM, requested[1], "the root must be tried second")
+			} else {
+				assert.NotContains(t, requested, rootPRM)
+			}
+		})
+	}
+}
+
+// TestOAuthHandler_GetServerMetadata_CanceledDiscoveryIsRetried verifies that
+// a caller giving up at any request of the discovery does not leave default
+// endpoints behind for the next caller.
+func TestOAuthHandler_GetServerMetadata_CanceledDiscoveryIsRetried(t *testing.T) {
+	const (
+		rootPRM = "/.well-known/oauth-protected-resource"
+		hostAS  = "/.well-known/oauth-authorization-server/mcp"
+		rootAS  = "/.well-known/oauth-authorization-server"
+	)
+
+	tests := []struct {
+		name         string
+		cancelAt     string
+		rootDocument bool
+		wantEndpoint string
+	}{
+		{name: "root lookup", cancelAt: rootPRM, wantEndpoint: "/host-authorize"},
+		{name: "host's own authorization server metadata", cancelAt: hostAS, wantEndpoint: "/host-authorize"},
+		{name: "metadata of the authorization server the root names", cancelAt: rootAS, rootDocument: true, wantEndpoint: "/as-authorize"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+
+			server := httptest.NewServer(nil)
+			defer server.Close()
+			metadataFor := func(issuer, endpoint string) AuthServerMetadata {
+				return AuthServerMetadata{
+					Issuer:                issuer,
+					AuthorizationEndpoint: server.URL + endpoint,
+					TokenEndpoint:         server.URL + "/token",
+				}
+			}
+			server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == tt.cancelAt && ctx.Err() == nil {
+					cancel()
+					<-r.Context().Done()
+					return
+				}
+				switch {
+				case r.URL.Path == rootPRM && tt.rootDocument:
+					_ = json.NewEncoder(w).Encode(OAuthProtectedResource{
+						Resource:             server.URL,
+						AuthorizationServers: []string{server.URL},
+					})
+				case r.URL.Path == hostAS:
+					_ = json.NewEncoder(w).Encode(metadataFor(server.URL+"/mcp", "/host-authorize"))
+				case r.URL.Path == rootAS:
+					_ = json.NewEncoder(w).Encode(metadataFor(server.URL, "/as-authorize"))
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			})
+
+			handler := NewOAuthHandler(OAuthConfig{
+				ClientID:    "test-client",
+				RedirectURI: server.URL + "/callback",
+				TokenStore:  NewMemoryTokenStore(),
+				PKCEEnabled: true,
+			})
+			handler.SetBaseURL(server.URL + "/mcp")
+
+			_, err := handler.GetServerMetadata(ctx)
+			require.ErrorIs(t, err, context.Canceled)
+
+			metadata, err := handler.GetServerMetadata(t.Context())
+			require.NoError(t, err)
+			assert.Equal(t, server.URL+tt.wantEndpoint, metadata.AuthorizationEndpoint)
+		})
+	}
+}

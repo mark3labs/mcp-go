@@ -11,9 +11,10 @@ import (
 
 func TestSamplingInputContentValidation(t *testing.T) {
 	tests := []struct {
-		name      string
-		content   string
-		wantError bool
+		name           string
+		content        string
+		encodedContent string
+		wantError      bool
 	}{
 		{name: "number", content: `42`, wantError: true},
 		{name: "string", content: `"answer"`, wantError: true},
@@ -54,7 +55,7 @@ func TestSamplingInputContentValidation(t *testing.T) {
 		{name: "embedded blob", content: `{"type":"resource","resource":{"uri":"file:///w","blob":"AA=="}}`},
 		{name: "empty resource text", content: `{"type":"resource","resource":{"uri":"file:///w","text":""}}`},
 		{name: "empty resource blob", content: `{"type":"resource","resource":{"uri":"file:///w","blob":""}}`},
-		{name: "resource case aliases", content: `{"type":"resource","Type":"unknown","resource":{"uri":"file:///w","URI":42,"text":"ok","Text":null,"_meta":{"kept":true}}}`},
+		{name: "resource case aliases", content: `{"type":"resource","Type":"unknown","resource":{"uri":"file:///w","URI":42,"text":"ok","Text":null,"_meta":{"kept":true}}}`, encodedContent: `{"type":"resource","resource":{"uri":"file:///w","text":"ok","_meta":{"kept":true}}}`},
 		{name: "nested blob resource", content: `{"type":"tool_result","toolUseId":"i","content":[{"type":"resource","resource":{"uri":"file:///w","blob":"AA=="}}]}`},
 		{name: "array", content: `[{"type":"text","text":"a"},{"type":"tool_use","id":"i","name":"t","input":{}}]`},
 		{name: "empty array", content: `[]`},
@@ -72,6 +73,9 @@ func TestSamplingInputContentValidation(t *testing.T) {
 				require.NoError(t, err)
 				encoded, err := json.Marshal(response)
 				require.NoError(t, err)
+				if tt.encodedContent != "" {
+					wire = fmt.Sprintf(`{"role":"assistant","model":"m","content":%s}`, tt.encodedContent)
+				}
 				assert.JSONEq(t, wire, string(encoded))
 			}
 		})
@@ -102,8 +106,8 @@ func TestSamplingInputContentIgnoresCaseAliases(t *testing.T) {
 			require.NoError(t, json.Unmarshal([]byte(wire), &response))
 			require.NoError(t, response.DecodeFor(MethodSamplingCreateMessage))
 			require.NotNil(t, response.Sampling)
-			assert.Equal(t, map[string]any{
-				"type": "text", "text": "valid", "_meta": map[string]any{"kept": true},
+			assert.Equal(t, TextContent{
+				Type: ContentTypeText, Text: "valid", Meta: &Meta{AdditionalFields: map[string]any{"kept": true}},
 			}, response.Sampling.Content)
 		})
 	}

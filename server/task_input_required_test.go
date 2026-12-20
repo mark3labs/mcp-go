@@ -350,7 +350,7 @@ func TestUpdateTask_SamplingContentIgnoresCaseAlias(t *testing.T) {
 	srv.tasksMu.RLock()
 	defer srv.tasksMu.RUnlock()
 	require.NotNil(t, entry.inputResponses["sample"].Sampling)
-	assert.Equal(t, map[string]any{"type": "text", "text": "valid"}, entry.inputResponses["sample"].Sampling.Content)
+	assert.Equal(t, mcp.TextContent{Type: mcp.ContentTypeText, Text: "valid"}, entry.inputResponses["sample"].Sampling.Content)
 	assert.Equal(t, mcp.TaskStatusWorking, entry.task.Status)
 	assert.Empty(t, entry.inputRequests)
 	assert.Len(t, entry.inputReady, 1)
