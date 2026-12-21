@@ -52,9 +52,14 @@ type Server struct {
 	// closeTimeout is how long Close waits for the server goroutine.
 	closeTimeout time.Duration
 
-	// mu guards state and the configuration above. Start and Close hold
-	// it for their whole run, so they never overlap and each sees the
-	// state the other left.
+	// lifecycleMu is held by Start and Close for their whole run, so they
+	// never overlap and each sees the state the other left. The Add and
+	// Set methods never take it: an option that runs during Start may call
+	// them, and they must reach the state check instead of waiting for Start.
+	lifecycleMu sync.Mutex
+
+	// mu guards state and the configuration above, and is never held while
+	// a callback runs.
 	mu    sync.Mutex
 	state serverState
 }
@@ -279,15 +284,19 @@ func (s *Server) SetRootsHandler(h client.RootsHandler) {
 // the server goroutine, transport, and pipes are shut down, the server
 // is closed, and a later Close() is a no-op.
 func (s *Server) Start(ctx context.Context) error {
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	switch s.state {
 	case stateStarted:
+		s.mu.Unlock()
 		return ErrServerStarted
 	case stateClosed:
+		s.mu.Unlock()
 		return ErrServerClosed
 	}
 	s.state = stateStarted
+	s.mu.Unlock()
 
 	s.wg.Add(1)
 
@@ -383,17 +392,20 @@ func (s *Server) Start(ctx context.Context) error {
 // forever, so after a while Close stops waiting, fails the test the server
 // was created for with a message that names the server, and returns.
 func (s *Server) Close() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
 	s.closeLocked()
 }
 
-// closeLocked is Close for a caller that holds mu.
+// closeLocked is Close for a caller that holds lifecycleMu.
 func (s *Server) closeLocked() {
-	if s.state == stateClosed {
+	s.mu.Lock()
+	closed := s.state == stateClosed
+	s.state = stateClosed
+	s.mu.Unlock()
+	if closed {
 		return
 	}
-	s.state = stateClosed
 
 	if s.transport != nil {
 		s.transport.Close()

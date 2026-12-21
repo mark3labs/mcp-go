@@ -146,6 +146,22 @@ func TestServerConfigurationAfterStartOrClosePanics(t *testing.T) {
 	}
 }
 
+func TestServerOptionMayCallConfiguration(t *testing.T) {
+	srv := mcptest.NewUnstartedServer(t)
+	var recovered any
+	srv.AddServerOptions(func(*server.MCPServer) {
+		defer func() { recovered = recover() }()
+		srv.AddTool(mcp.NewTool("late"), helloWorldHandler)
+	})
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	require.NoError(t, srv.Start(ctx))
+
+	require.Equal(t, "mcptest: AddTool called after Start; configure the server before starting it", recovered)
+	srv.Close()
+}
+
 func TestServerIsClosedWhenItsTestEnds(t *testing.T) {
 	var started, unstarted *mcptest.Server
 	t.Run("subtest that does not call Close", func(t *testing.T) {
