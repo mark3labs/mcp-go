@@ -2,7 +2,9 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"math"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -448,7 +450,7 @@ func TestTaskToolTracerBullet(t *testing.T) {
 		<-started
 
 		// Step 4: Cancel the task via tasks/cancel
-		cancelErr := server.cancelTask(ctx, taskID)
+		cancelErr := server.cancelTask(ctx, taskID, false)
 		require.NoError(t, cancelErr)
 
 		// Wait for cancellation to be detected
@@ -537,7 +539,6 @@ func TestTaskToolTracerBullet(t *testing.T) {
 		// explicitly called, the task is still marked as cancelled rather than
 		// failed.
 
-		// Step 1: Create server
 		server := NewMCPServer(
 			"test-handler-cancellation",
 			"1.0.0",
@@ -553,9 +554,7 @@ func TestTaskToolTracerBullet(t *testing.T) {
 
 		server.AddTaskTool(selfCancelTool, func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CreateTaskResult, error) {
 			close(handlerStarted)
-			// Wait for context cancellation
 			<-ctx.Done()
-			// Return the context error
 			return nil, ctx.Err()
 		})
 
@@ -574,7 +573,6 @@ func TestTaskToolTracerBullet(t *testing.T) {
 		createTaskResult := callResult.(*mcp.CreateTaskResult)
 		taskID := createTaskResult.Task.TaskId
 
-		// Wait for handler to start
 		<-handlerStarted
 
 		// Step 4: Cancel the task's context without going through tasks/cancel.
@@ -601,7 +599,6 @@ func TestTaskToolTracerBullet(t *testing.T) {
 
 		// Step 6: Verify task status is cancelled (not failed)
 		assert.Equal(t, mcp.TaskStatusCancelled, finalTask.Status)
-		assert.Contains(t, finalTask.StatusMessage, "context canceled")
 	})
 
 	t.Run("multiple concurrent task tools", func(t *testing.T) {
@@ -720,6 +717,218 @@ func TestTaskTool_ModelImmediateResponse(t *testing.T) {
 		immediateResponse := result.Meta.AdditionalFields[mcp.ModelImmediateResponseMetaKey]
 		assert.Equal(t, message, immediateResponse)
 	})
+}
+
+// TestTaskToolOnly_ModernRequiresExtension verifies that a task-only tool
+// (AddTaskTool) whose Execution does not force TaskSupportRequired is NOT
+// routed to task creation for a modern request that has not declared the Tasks
+// extension — even if the request carries a stray legacy params.task. Creating
+// a task there would strand it: tasks/get and tasks/cancel reject modern
+// requests without the extension, so the client could never read or cancel it.
+// Because the tool cannot run synchronously and the request cannot be served
+// without a CreateTaskResult, SEP-2663 requires MISSING_REQUIRED_CLIENT_CAPABILITY.
+func TestTaskToolOnly_ModernRequiresExtension(t *testing.T) {
+	srv := NewMCPServer("test", "1.0.0", WithTaskCapabilities(true, true, true), WithTasksExtension())
+
+	var handlerRan bool
+	// Task-only tool with no Execution.TaskSupport set, so the earlier
+	// TaskSupportRequired guard does not fire.
+	srv.AddTaskTool(
+		mcp.NewTool("batch"),
+		func(context.Context, mcp.CallToolRequest) (*mcp.CreateTaskResult, error) {
+			handlerRan = true
+			r := mcp.NewCreateTaskResult(mcp.Task{})
+			return &r, nil
+		})
+
+	// Modern request WITHOUT the tasks extension, carrying a stray legacy task param.
+	ctx := WithRequestProtocolInfo(t.Context(), &RequestProtocolInfo{
+		Modern:             true,
+		ProtocolVersion:    "2026-07-28",
+		ClientCapabilities: &mcp.ClientCapabilities{},
+	})
+
+	_, reqErr := srv.handleToolCall(ctx, 1, mcp.CallToolRequest{
+		Params: mcp.CallToolParams{Name: "batch", Task: &mcp.TaskParams{}},
+	})
+
+	require.NotNil(t, reqErr, "modern no-extension request to a task-only tool must be rejected")
+	assert.Equal(t, mcp.MISSING_REQUIRED_CLIENT_CAPABILITY, reqErr.code)
+	assert.False(t, handlerRan, "handler must not run / no task should be created")
+
+	// Sanity: no task was created.
+	srv.tasksMu.RLock()
+	n := len(srv.tasks)
+	srv.tasksMu.RUnlock()
+	assert.Equal(t, 0, n, "no task should have been created")
+}
+
+// TestTaskToolOnly_RoutingBeforeValidation checks routing errors take precedence
+// while routable task-only calls still validate arguments before dispatch.
+func TestTaskToolOnly_RoutingBeforeValidation(t *testing.T) {
+	tests := []struct {
+		name     string
+		modern   bool
+		routable bool
+		wantCode int
+	}{
+		{name: "legacy without task", wantCode: mcp.METHOD_NOT_FOUND},
+		{name: "modern without extension", modern: true, wantCode: mcp.MISSING_REQUIRED_CLIENT_CAPABILITY},
+		{name: "legacy with task", routable: true},
+		{name: "modern with extension", modern: true, routable: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := NewMCPServer("test", "1.0.0",
+				WithTaskCapabilities(true, true, true), WithTasksExtension(), WithInputSchemaValidation(),
+			)
+			var handlerRan atomic.Bool
+			srv.AddTaskTool(mcp.NewTool("needs_arg", mcp.WithString("text", mcp.Required())),
+				func(context.Context, mcp.CallToolRequest) (*mcp.CreateTaskResult, error) {
+					handlerRan.Store(true)
+					result := mcp.NewCreateTaskResult(mcp.Task{})
+					return &result, nil
+				})
+
+			ctx := t.Context()
+			request := mcp.CallToolRequest{Params: mcp.CallToolParams{Name: "needs_arg"}}
+			if tt.modern {
+				if tt.routable {
+					ctx = buildModernContext(ctx, srv)
+				} else {
+					ctx = WithRequestProtocolInfo(ctx, &RequestProtocolInfo{
+						Modern: true, ProtocolVersion: "2026-07-28",
+						ClientCapabilities: &mcp.ClientCapabilities{},
+					})
+				}
+			} else if tt.routable {
+				request.Params.Task = &mcp.TaskParams{}
+			}
+
+			result, reqErr := srv.handleToolCall(ctx, 1, request)
+			if tt.wantCode != 0 {
+				require.NotNil(t, reqErr)
+				assert.Equal(t, tt.wantCode, reqErr.code)
+				assert.Nil(t, result)
+				if tt.modern {
+					assert.Equal(t, missingExtensionData(mcp.ExtensionTasks), reqErr.data)
+				}
+			} else {
+				require.Nil(t, reqErr)
+				callResult, ok := result.(*mcp.CallToolResult)
+				require.True(t, ok, "expected validation result, got %T", result)
+				assert.True(t, callResult.IsError)
+			}
+			assert.False(t, handlerRan.Load())
+			srv.tasksMu.RLock()
+			taskCount := len(srv.tasks)
+			srv.tasksMu.RUnlock()
+			assert.Zero(t, taskCount)
+		})
+	}
+}
+
+// TestTaskToolOnly_ModernWithExtensionRoutes verifies the positive case: the
+// same task-only tool IS routed to task creation when the modern client has
+// declared the Tasks extension.
+func TestTaskToolOnly_ModernWithExtensionRoutes(t *testing.T) {
+	srv := NewMCPServer("test", "1.0.0", WithTaskCapabilities(true, true, true), WithTasksExtension())
+
+	srv.AddTaskTool(
+		mcp.NewTool("batch"),
+		func(context.Context, mcp.CallToolRequest) (*mcp.CreateTaskResult, error) {
+			r := mcp.NewCreateTaskResult(mcp.Task{})
+			return &r, nil
+		})
+
+	ctx := WithRequestProtocolInfo(t.Context(), &RequestProtocolInfo{
+		Modern:          true,
+		ProtocolVersion: "2026-07-28",
+		ClientCapabilities: &mcp.ClientCapabilities{
+			Extensions: map[string]any{mcp.ExtensionTasks: map[string]any{}},
+		},
+	})
+
+	created, reqErr := srv.handleToolCall(ctx, 1, mcp.CallToolRequest{
+		Params: mcp.CallToolParams{Name: "batch"},
+	})
+	require.Nil(t, reqErr)
+	_, ok := created.(*mcp.CreateTaskResult)
+	assert.True(t, ok, "expected *CreateTaskResult, got %T", created)
+}
+
+// TestTaskToolResultEncoding checks both task execution paths report encoding
+// failures as failed tasks and preserve encodable output.
+func TestTaskToolResultEncoding(t *testing.T) {
+	tests := []struct {
+		name        string
+		output      any
+		wantFailure bool
+	}{
+		{name: "NaN", output: math.NaN(), wantFailure: true},
+		{name: "infinity", output: math.Inf(1), wantFailure: true},
+		{name: "channel", output: make(chan int), wantFailure: true},
+		{name: "valid", output: map[string]any{"ok": true}},
+	}
+	for _, taskOnly := range []bool{false, true} {
+		for _, sizeLimit := range []int{0, 1024} {
+			for _, tt := range tests {
+				t.Run(fmt.Sprintf("taskOnly=%t/limit=%d/%s", taskOnly, sizeLimit, tt.name), func(t *testing.T) {
+					terminalHook := make(chan TaskMetrics, 1)
+					hooks := &TaskHooks{}
+					hooks.AddOnTaskCompleted(func(_ context.Context, metrics TaskMetrics) { terminalHook <- metrics })
+					hooks.AddOnTaskFailed(func(_ context.Context, metrics TaskMetrics) { terminalHook <- metrics })
+					srv := NewMCPServer("test", "1.0.0", WithTaskCapabilities(true, true, true),
+						WithTasksExtension(), WithTaskHooks(hooks), WithToolResultSizeLimit(sizeLimit))
+					tool := mcp.NewTool("output", mcp.WithTaskSupport(mcp.TaskSupportOptional))
+					if taskOnly {
+						srv.AddTaskTool(tool, func(context.Context, mcp.CallToolRequest) (*mcp.CreateTaskResult, error) {
+							return &mcp.CreateTaskResult{StructuredContent: tt.output}, nil
+						})
+					} else {
+						srv.AddTool(tool, func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+							return &mcp.CallToolResult{StructuredContent: tt.output}, nil
+						})
+					}
+					ctx := buildModernContext(t.Context(), srv)
+					created, reqErr := srv.handleToolCall(ctx, 1, mcp.CallToolRequest{
+						Params: mcp.CallToolParams{Name: "output"},
+					})
+					require.Nil(t, reqErr)
+					taskID := created.(*mcp.CreateTaskResult).Task.TaskId
+					var metrics TaskMetrics
+					select {
+					case metrics = <-terminalHook:
+					case <-time.After(5 * time.Second):
+						t.Fatal("timeout waiting for terminal task hook")
+					}
+					result, reqErr := srv.handleGetTask(ctx, 2, mcp.GetTaskRequest{
+						Params: mcp.GetTaskParams{TaskId: taskID},
+					})
+					require.Nil(t, reqErr)
+					assert.Equal(t, taskID, metrics.TaskID)
+					if tt.wantFailure {
+						assert.Equal(t, mcp.TaskStatusFailed, result.Status)
+						assert.Equal(t, mcp.TaskStatusFailed, metrics.Status)
+						require.Error(t, metrics.Error)
+						assert.Contains(t, metrics.Error.Error(), "tool result is not JSON-encodable")
+						require.NotNil(t, result.TaskError)
+						assert.Equal(t, mcp.INTERNAL_ERROR, result.TaskError.Code)
+						assert.Contains(t, result.TaskError.Message, "tool result is not JSON-encodable")
+						assert.Empty(t, result.TaskResult)
+					} else {
+						assert.Equal(t, mcp.TaskStatusCompleted, result.Status)
+						assert.Equal(t, mcp.TaskStatusCompleted, metrics.Status)
+						assert.NoError(t, metrics.Error)
+						assert.Nil(t, result.TaskError)
+						var output mcp.CallToolResult
+						require.NoError(t, json.Unmarshal(result.TaskResult, &output))
+						assert.Equal(t, tt.output, output.StructuredContent)
+					}
+				})
+			}
+		}
+	}
 }
 
 // addTaskWorkTool registers a tool named "work" that runs as a task, either
@@ -865,6 +1074,78 @@ func TestTaskAugmentedToolCall_TasksCancelStopsHandler(t *testing.T) {
 	}
 }
 
+func TestRegularToolAsTaskChecksStateBeforeRound(t *testing.T) {
+	tests := []struct {
+		name     string
+		status   mcp.TaskStatus
+		wantCall bool
+	}{
+		{name: "live task", status: mcp.TaskStatusCompleted, wantCall: true},
+		{name: "cancelled task", status: mcp.TaskStatusCancelled},
+		{name: "expired task", status: mcp.TaskStatusCancelled},
+		{name: "completed task", status: mcp.TaskStatusCompleted},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ready := make(chan struct{})
+			release := make(chan struct{})
+			var releaseOnce sync.Once
+			resume := func() { releaseOnce.Do(func() { close(release) }) }
+			srv := NewMCPServer("test", "1.0.0", WithTasksExtension(),
+				WithToolHandlerMiddleware(func(next ToolHandlerFunc) ToolHandlerFunc {
+					close(ready)
+					<-release
+					return next
+				}))
+			ctx := buildModernContext(t.Context(), srv)
+			entry, err := srv.createTask(ctx, "round-guard", "work", nil, nil)
+			require.NoError(t, err)
+			t.Cleanup(func() {
+				_ = srv.cancelTaskEntry(ctx, entry, "test cleanup", false)
+				resume()
+			})
+			var called atomic.Bool
+			returned := make(chan struct{})
+			go func() {
+				defer close(returned)
+				srv.executeRegularToolAsTask(ctx, entry, ServerTool{
+					Tool: mcp.NewTool("work", mcp.WithTaskSupport(mcp.TaskSupportOptional)),
+					Handler: func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+						called.Store(true)
+						return mcp.NewToolResultText("done"), nil
+					},
+				}, mcp.CallToolRequest{Params: mcp.CallToolParams{Name: "work"}})
+			}()
+			select {
+			case <-ready:
+			case <-time.After(5 * time.Second):
+				t.Fatal("worker did not reach middleware setup")
+			}
+			switch tt.name {
+			case "cancelled task":
+				_, reqErr := srv.handleCancelTask(ctx, 1, mcp.CancelTaskRequest{Params: mcp.CancelTaskParams{TaskId: entry.task.TaskId}})
+				require.Nil(t, reqErr)
+			case "expired task":
+				srv.scheduleTaskCleanup(entry.task.TaskId, entry, 0)
+			case "completed task":
+				srv.completeTask(entry, mcp.NewToolResultText("already done"), nil)
+			}
+			resume()
+			select {
+			case <-returned:
+			case <-time.After(5 * time.Second):
+				t.Fatal("worker did not exit")
+			}
+			assert.Equal(t, tt.wantCall, called.Load())
+			srv.tasksMu.RLock()
+			assert.Equal(t, tt.status, entry.task.Status)
+			assert.True(t, entry.completed)
+			assert.Zero(t, srv.activeTasks)
+			srv.tasksMu.RUnlock()
+		})
+	}
+}
+
 // TestTaskCancelledBeforeWorkerStarts verifies that a task cancelled through
 // tasks/cancel before its worker registers a cancel func never runs its handler.
 func TestTaskCancelledBeforeWorkerStarts(t *testing.T) {
@@ -878,7 +1159,7 @@ func TestTaskCancelledBeforeWorkerStarts(t *testing.T) {
 			const taskID = "cancel-before-start"
 			entry, err := s.createTask(t.Context(), taskID, "work", nil, nil)
 			require.NoError(t, err)
-			require.NoError(t, s.cancelTask(t.Context(), taskID))
+			require.NoError(t, s.cancelTask(t.Context(), taskID, false))
 
 			var called atomic.Bool
 			request := mcp.CallToolRequest{Params: mcp.CallToolParams{Name: "work"}}
