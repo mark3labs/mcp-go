@@ -53,6 +53,10 @@ type taskEntry struct {
 	cancelFunc context.CancelFunc // Function to cancel the task
 	done       chan struct{}      // Channel to signal task completion
 	completed  bool               // Whether the task has been completed (guards done channel closure)
+	// sessionEnded, under tasksMu, says the session that created the task
+	// has been unregistered while the task was running. Nothing can read the
+	// task any more, so it is dropped once it reaches a terminal status.
+	sessionEnded bool
 	// createdHookDone, under tasksMu, says the created hook has returned;
 	// until then the hook of a completion or cancellation waits in
 	// pendingHooks, which createTask runs after the created hook. A task's
@@ -3338,6 +3342,7 @@ func (s *MCPServer) completeTask(entry *taskEntry, result any, err error) {
 
 	// Decrement active tasks counter
 	s.activeTasks--
+	s.dropTaskOfEndedSessionLocked(entry)
 	task := entry.task
 	metrics := TaskMetrics{
 		TaskID:        task.TaskId,
@@ -3393,6 +3398,7 @@ func (s *MCPServer) cancelTaskEntry(ctx context.Context, entry *taskEntry, messa
 	entry.completed = true
 	close(entry.done)
 	s.activeTasks--
+	s.dropTaskOfEndedSessionLocked(entry)
 	task := entry.task
 	metrics := TaskMetrics{
 		TaskID:        task.TaskId,
@@ -3446,6 +3452,40 @@ func (s *MCPServer) scheduleTaskCleanup(taskID string, expected *taskEntry, ttlM
 		delete(s.expiredTasks, taskID)
 		s.tasksMu.Unlock()
 	})
+}
+
+// releaseSessionTasks drops the tasks of a session that has been
+// unregistered. A task is only reachable from the session that created it, so
+// once the session is gone nothing can read the task again; a task created
+// without a TTL would otherwise stay in s.tasks for the life of the server. A
+// task still running is not cancelled here: it ends as it would have (its
+// handler returns, its TTL expires or its transport shuts down) and is dropped
+// at that point.
+func (s *MCPServer) releaseSessionTasks(sessionID string) {
+	if sessionID == "" {
+		return
+	}
+	s.tasksMu.Lock()
+	defer s.tasksMu.Unlock()
+	for taskID, entry := range s.tasks {
+		if entry.sessionID != sessionID {
+			continue
+		}
+		if entry.completed {
+			delete(s.tasks, taskID)
+		} else {
+			entry.sessionEnded = true
+		}
+	}
+}
+
+// dropTaskOfEndedSessionLocked removes entry, which has just reached a
+// terminal status, when the session that created it has ended. Callers must
+// hold tasksMu.
+func (s *MCPServer) dropTaskOfEndedSessionLocked(entry *taskEntry) {
+	if entry.sessionEnded && s.tasks[entry.task.TaskId] == entry {
+		delete(s.tasks, entry.task.TaskId)
+	}
 }
 
 // sendTaskStatusNotification sends task status only to its originating session.

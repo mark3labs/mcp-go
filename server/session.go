@@ -360,6 +360,7 @@ func (s *MCPServer) UnregisterSession(
 	if session, ok := sessionValue.(ClientSession); ok {
 		s.hooks.UnregisterSession(ctx, session)
 	}
+	s.releaseSessionTasks(sessionID)
 }
 
 // SendNotificationToAllClients sends a notification to all the currently active clients.
