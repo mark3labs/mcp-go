@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -39,7 +40,7 @@ func TestUnregisterSessionReleasesTasks(t *testing.T) {
 			name:  "running task of the ended session, then cancelled",
 			owner: "ended",
 			finishAfter: func(t *testing.T, s *MCPServer, entry *taskEntry) {
-				require.NoError(t, s.cancelTaskEntry(context.Background(), entry, "Task cancelled by server shutdown"))
+				require.NoError(t, s.cancelTaskEntry(t.Context(), entry, "Task cancelled by server shutdown"))
 			},
 		},
 		{name: "task of another session", owner: "other", finishBefore: true, wantKept: true},
@@ -98,6 +99,96 @@ func TestUnregisterSessionKeepsTaskTTL(t *testing.T) {
 	defer s.tasksMu.RUnlock()
 	assert.NotContains(t, s.tasks, "task")
 	assert.Contains(t, s.expiredTasks, "task")
+}
+
+// TestUnregisterSessionKeepsReplacementTasks registers a new session under the
+// ID of one being unregistered while its unregister hook runs, and checks that
+// the new session's task is kept.
+func TestUnregisterSessionKeepsReplacementTasks(t *testing.T) {
+	hooks := &Hooks{}
+	s := NewMCPServer("test", "1.0.0", WithTaskCapabilities(true, true, true), WithHooks(hooks))
+	var replacement *taskEntry
+	hooks.AddOnUnregisterSession(func(ctx context.Context, _ ClientSession) {
+		session := NewInProcessSession("reused", nil)
+		require.NoError(t, s.RegisterSession(ctx, session))
+		entry, err := s.createTask(s.WithContext(ctx, session), "replacement", "work", nil, nil)
+		require.NoError(t, err)
+		s.completeTask(entry, mcp.NewToolResultText("done"), nil)
+		replacement = entry
+	})
+	session := NewInProcessSession("reused", nil)
+	require.NoError(t, s.RegisterSession(t.Context(), session))
+	old, err := s.createTask(s.WithContext(t.Context(), session), "old", "work", nil, nil)
+	require.NoError(t, err)
+	s.completeTask(old, mcp.NewToolResultText("done"), nil)
+
+	s.UnregisterSession(t.Context(), "reused")
+
+	s.tasksMu.RLock()
+	defer s.tasksMu.RUnlock()
+	assert.NotContains(t, s.tasks, "old")
+	require.NotNil(t, replacement)
+	assert.Same(t, replacement, s.tasks["replacement"])
+}
+
+// TestTaskRequestsInFlightWhenSessionEnds covers tasks/result and tasks/cancel
+// requests of a session that ends while they are being served: they still
+// answer with the task, although it is released once terminal.
+func TestTaskRequestsInFlightWhenSessionEnds(t *testing.T) {
+	t.Run("tasks/result waiting for the task", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			s := NewMCPServer("test", "1.0.0", WithTaskCapabilities(true, true, true))
+			session := NewInProcessSession("ended", nil)
+			require.NoError(t, s.RegisterSession(t.Context(), session))
+			ctx := s.WithContext(t.Context(), session)
+			entry, err := s.createTask(ctx, "task", "work", nil, nil)
+			require.NoError(t, err)
+
+			type answer struct {
+				result *mcp.TaskResultResult
+				err    *requestError
+			}
+			answered := make(chan answer, 1)
+			go func() {
+				result, reqErr := s.handleTaskResult(ctx, 1, mcp.TaskResultRequest{
+					Params: mcp.TaskResultParams{TaskId: "task"},
+				})
+				answered <- answer{result, reqErr}
+			}()
+			synctest.Wait() // The request is waiting for the task.
+
+			s.UnregisterSession(t.Context(), "ended")
+			s.completeTask(entry, mcp.NewToolResultText("done"), nil)
+
+			got := <-answered
+			require.Nil(t, got.err)
+			require.Len(t, got.result.Content, 1)
+			assert.Equal(t, "done", got.result.Content[0].(mcp.TextContent).Text)
+			s.tasksMu.RLock()
+			defer s.tasksMu.RUnlock()
+			assert.Empty(t, s.tasks)
+		})
+	})
+
+	t.Run("tasks/cancel of a running task", func(t *testing.T) {
+		s := NewMCPServer("test", "1.0.0", WithTaskCapabilities(true, true, true))
+		session := NewInProcessSession("ended", nil)
+		require.NoError(t, s.RegisterSession(t.Context(), session))
+		ctx := s.WithContext(t.Context(), session)
+		_, err := s.createTask(ctx, "task", "work", nil, nil)
+		require.NoError(t, err)
+
+		s.UnregisterSession(t.Context(), "ended")
+		result, reqErr := s.handleCancelTask(ctx, 1, mcp.CancelTaskRequest{
+			Params: mcp.CancelTaskParams{TaskId: "task"},
+		})
+
+		require.Nil(t, reqErr)
+		assert.Equal(t, mcp.TaskStatusCancelled, result.Status)
+		s.tasksMu.RLock()
+		defer s.tasksMu.RUnlock()
+		assert.Empty(t, s.tasks)
+	})
 }
 
 // TestStreamableHTTPDeleteReleasesTasks runs a task to completion in a

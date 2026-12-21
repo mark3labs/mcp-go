@@ -353,14 +353,21 @@ func (s *MCPServer) UnregisterSession(
 	ctx context.Context,
 	sessionID string,
 ) {
+	// Release the session's tasks together with the session, before the
+	// hooks run: once the ID is free a new session may register it, and its
+	// tasks cannot be created while tasksMu is held.
+	s.tasksMu.Lock()
 	sessionValue, ok := s.sessions.LoadAndDelete(sessionID)
+	if ok {
+		s.releaseSessionTasksLocked(sessionID)
+	}
+	s.tasksMu.Unlock()
 	if !ok {
 		return
 	}
 	if session, ok := sessionValue.(ClientSession); ok {
 		s.hooks.UnregisterSession(ctx, session)
 	}
-	s.releaseSessionTasks(sessionID)
 }
 
 // SendNotificationToAllClients sends a notification to all the currently active clients.
