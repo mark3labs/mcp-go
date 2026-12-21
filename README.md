@@ -655,6 +655,7 @@ Prompts can include:
 For examples, see the [`examples/`](examples/) directory.
 
 Key examples include:
+- [`examples/context_dev_http_client/`](examples/context_dev_http_client/) - Discovers and calls a remote Streamable HTTP tool without a model or credentials
 - [`examples/task_tool/`](examples/task_tool/) - Demonstrates task-augmented tools with TaskSupportRequired and TaskSupportOptional modes
 - [`examples/structured_input_and_output/`](examples/structured_input_and_output/) - Shows how to use struct-based input/output schemas with type-safe tool handlers
 - [`examples/typed_tools/`](examples/typed_tools/) - Demonstrates type-safe tool handlers with strongly-typed arguments
