@@ -590,6 +590,14 @@ func (s *SSEServer) handleSSE(w http.ResponseWriter, r *http.Request) {
 	// Whichever way the stream ends, release the goroutines waiting to
 	// queue a response for it.
 	defer session.closeDone()
+	// If setup ends before the notification handler starts, release the
+	// goroutines waiting for it to flush.
+	notificationsStarted := false
+	defer func() {
+		if !notificationsStarted {
+			close(session.notifyFlush.stopped)
+		}
+	}()
 
 	if _, loaded := s.sessions.LoadOrStore(sessionID, session); loaded {
 		http.Error(
@@ -620,6 +628,7 @@ func (s *SSEServer) handleSSE(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Start notification handler for this session
+	notificationsStarted = true
 	go func() {
 		defer close(session.notifyFlush.stopped)
 		queue := func(notification mcp.JSONRPCNotification) bool {
@@ -642,15 +651,13 @@ func (s *SSEServer) handleSSE(w http.ResponseWriter, r *http.Request) {
 				}
 			case done := <-session.notifyFlush.requests:
 				// A response is about to be queued: queue the
-				// notifications its handler sent first.
-				for drained := false; !drained; {
-					select {
-					case notification := <-session.notificationChannel:
-						if !queue(notification) {
-							return
-						}
-					default:
-						drained = true
+				// notifications its handler sent first. Only those already
+				// queued: this goroutine is the channel's only reader, so
+				// the count can't shrink, and later notifications can't
+				// hold the response back.
+				for n := len(session.notificationChannel); n > 0; n-- {
+					if !queue(<-session.notificationChannel) {
+						return
 					}
 				}
 				close(done)
@@ -831,6 +838,7 @@ func (s *SSEServer) handleMessage(w http.ResponseWriter, r *http.Request) {
 				if request.ID == nil {
 					return
 				}
+				session.notifyFlush.flush()
 				errResp := createErrorResponse(request.ID, mcp.INTERNAL_ERROR, fmt.Sprintf("internal panic: %v", r))
 				if eventData, err := json.Marshal(errResp); err == nil {
 					message := fmt.Sprintf("event: message\ndata: %s\n\n", eventData)

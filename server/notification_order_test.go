@@ -64,6 +64,7 @@ func TestStdioServer_NotificationsSentBeforeResponse(t *testing.T) {
 	stdioServer := NewStdioServer(newNotificationOrderServer())
 	stdioServer.SetErrorLogger(log.New(io.Discard, "", 0))
 	stdinR, stdinW := io.Pipe()
+	defer stdinW.Close()
 	stdoutR, stdoutW := io.Pipe()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()

@@ -519,14 +519,12 @@ func (s *StdioServer) handleNotifications(ctx context.Context, stdout io.Writer,
 			write(notification)
 		case done := <-flusher.requests:
 			// A response is about to be written: write the notifications
-			// its handler queued first, so none follows the response.
-			for drained := false; !drained; {
-				select {
-				case notification := <-notifications:
-					write(notification)
-				default:
-					drained = true
-				}
+			// its handler queued first, so none follows the response. Only
+			// those already queued: this goroutine is the channel's only
+			// reader, so the count can't shrink, and later notifications
+			// can't hold the response back.
+			for n := len(notifications); n > 0; n-- {
+				write(<-notifications)
 			}
 			close(done)
 		case <-ctx.Done():
