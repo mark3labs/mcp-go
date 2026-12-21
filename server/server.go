@@ -54,8 +54,10 @@ type taskEntry struct {
 	done       chan struct{}      // Channel to signal task completion
 	completed  bool               // Whether the task has been completed (guards done channel closure)
 	// sessionEnded, under tasksMu, says the session that created the task
-	// has been unregistered. No new request can read the task any more, so it
-	// is dropped from tasks once it is terminal, and released is set then.
+	// has been unregistered. Lookups no longer find the task, even from a
+	// later session that reuses the ID. It stays in tasks until its TTL
+	// expires or it is terminal; in the latter case it is dropped and
+	// released is set.
 	sessionEnded bool
 	released     bool
 	// createdHookDone, under tasksMu, says the created hook has returned;
@@ -2983,11 +2985,7 @@ func (s *MCPServer) handleTaskResult(
 		}
 	}
 
-	// Re-fetch the task entry, so that a task whose TTL expired while this
-	// request waited is reported as expired. A task of a session that ended
-	// while this request waited is no longer stored, but its result is still
-	// on the entry.
-	if _, err := s.getTaskEntry(ctx, request.Params.TaskId); err != nil && !s.releasedWithSession(entry) {
+	if err := s.recheckWaitedTask(entry); err != nil {
 		return nil, &requestError{
 			id:   id,
 			code: mcp.INVALID_PARAMS,
@@ -3262,8 +3260,9 @@ func (s *MCPServer) getTask(ctx context.Context, taskID string) (mcp.Task, chan 
 		return mcp.Task{}, nil, fmt.Errorf("task not found")
 	}
 
-	// Verify session isolation
-	if entry.sessionID != getSessionID(ctx) {
+	// Verify session isolation. The task of a session that has ended is not
+	// found, even by a later session that reuses its ID.
+	if entry.sessionID != getSessionID(ctx) || entry.sessionEnded {
 		s.tasksMu.RUnlock()
 		return mcp.Task{}, nil, fmt.Errorf("task not found")
 	}
@@ -3289,10 +3288,12 @@ func (s *MCPServer) getTaskEntry(ctx context.Context, taskID string) (*taskEntry
 		s.tasksMu.RUnlock()
 		return nil, fmt.Errorf("task not found")
 	}
+	ended := entry.sessionEnded
 	s.tasksMu.RUnlock()
 
-	// Verify session isolation
-	if entry.sessionID != getSessionID(ctx) {
+	// Verify session isolation. The task of a session that has ended is not
+	// found, even by a later session that reuses its ID.
+	if entry.sessionID != getSessionID(ctx) || ended {
 		return nil, fmt.Errorf("task not found")
 	}
 
@@ -3308,7 +3309,7 @@ func (s *MCPServer) listTasks(ctx context.Context) []mcp.Task {
 
 	var tasks []mcp.Task
 	for _, entry := range s.tasks {
-		if entry.sessionID == sessionID {
+		if entry.sessionID == sessionID && !entry.sessionEnded {
 			tasks = append(tasks, entry.task)
 		}
 	}
@@ -3429,21 +3430,28 @@ func (s *MCPServer) cancelTaskEntry(ctx context.Context, entry *taskEntry, messa
 
 // scheduleTaskCleanup cancels unfinished task execution and removes the task from
 // storage after its TTL expires so clients have the full TTL window to retrieve results.
-// It only performs cleanup if the stored task entry matches expected.
+// It only performs cleanup if the stored task entry matches expected; for a task
+// already released with its session, it only records the expiry.
 func (s *MCPServer) scheduleTaskCleanup(taskID string, expected *taskEntry, ttlMs int64) {
 	time.Sleep(time.Duration(ttlMs) * time.Millisecond)
 
 	var cancel context.CancelFunc
 	s.tasksMu.Lock()
 	entry, ok := s.tasks[taskID]
-	if !ok || entry != expected {
+	switch {
+	case ok && entry == expected:
+		if !entry.completed {
+			cancel = entry.cancelFunc
+		}
+		delete(s.tasks, taskID)
+	case !ok && expected.released:
+		// Released with its session before its TTL ran out. A tasks/result
+		// that was still waiting on it reports the expiry, as it would have
+		// had the task stayed stored.
+	default:
 		s.tasksMu.Unlock()
 		return
 	}
-	if !entry.completed {
-		cancel = entry.cancelFunc
-	}
-	delete(s.tasks, taskID)
 	s.expiredTasks[taskID] = time.Now()
 	s.tasksMu.Unlock()
 
@@ -3482,12 +3490,25 @@ func (s *MCPServer) releaseSessionTasksLocked(sessionID string) {
 	}
 }
 
-// releasedWithSession reports whether entry was dropped from s.tasks because
-// the session that created it ended, rather than by TTL expiry.
-func (s *MCPServer) releasedWithSession(entry *taskEntry) bool {
+// recheckWaitedTask reports whether the result of entry, which a tasks/result
+// request found and then waited on, can still be returned. A task whose TTL
+// expired meanwhile is reported as expired. A task dropped because its session
+// ended meanwhile is no longer found by a lookup, but its result is still on
+// entry.
+func (s *MCPServer) recheckWaitedTask(entry *taskEntry) error {
+	taskID := entry.task.TaskId
 	s.tasksMu.RLock()
 	defer s.tasksMu.RUnlock()
-	return entry.released
+	if s.tasks[taskID] == entry {
+		return nil
+	}
+	if _, expired := s.expiredTasks[taskID]; expired {
+		return fmt.Errorf("task has expired")
+	}
+	if entry.released {
+		return nil
+	}
+	return fmt.Errorf("task not found")
 }
 
 // dropTaskOfEndedSessionLocked removes entry, which has just reached a

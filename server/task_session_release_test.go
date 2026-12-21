@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -131,9 +132,9 @@ func TestUnregisterSessionKeepsReplacementTasks(t *testing.T) {
 	assert.Same(t, replacement, s.tasks["replacement"])
 }
 
-// TestTaskRequestsInFlightWhenSessionEnds covers tasks/result and tasks/cancel
-// requests of a session that ends while they are being served: they still
-// answer with the task, although it is released once terminal.
+// TestTaskRequestsInFlightWhenSessionEnds covers a tasks/result request of a
+// session that ends while the request waits: it still answers with the result,
+// although the task is released once terminal.
 func TestTaskRequestsInFlightWhenSessionEnds(t *testing.T) {
 	t.Run("tasks/result waiting for the task", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
@@ -169,26 +170,75 @@ func TestTaskRequestsInFlightWhenSessionEnds(t *testing.T) {
 			assert.Empty(t, s.tasks)
 		})
 	})
+}
 
-	t.Run("tasks/cancel of a running task", func(t *testing.T) {
-		s := NewMCPServer("test", "1.0.0", WithTaskCapabilities(true, true, true))
-		session := NewInProcessSession("ended", nil)
-		require.NoError(t, s.RegisterSession(t.Context(), session))
-		ctx := s.WithContext(t.Context(), session)
-		_, err := s.createTask(ctx, "task", "work", nil, nil)
-		require.NoError(t, err)
+// TestReleasedTaskStillReportsTTLExpiry ends a session while its task runs,
+// completes the task, and then lets its TTL expire, as can happen between a
+// waiting tasks/result being woken and re-fetching the task. The re-fetch must
+// report the expiry rather than return the result.
+func TestReleasedTaskStillReportsTTLExpiry(t *testing.T) {
+	s := NewMCPServer("test", "1.0.0", WithTaskCapabilities(true, true, true))
+	session := NewInProcessSession("ended", nil)
+	require.NoError(t, s.RegisterSession(t.Context(), session))
+	ctx := s.WithContext(t.Context(), session)
+	entry, err := s.createTask(ctx, "task", "work", nil, nil)
+	require.NoError(t, err)
+	s.UnregisterSession(t.Context(), "ended")
+	s.completeTask(entry, mcp.NewToolResultText("done"), nil)
+	require.NoError(t, s.recheckWaitedTask(entry))
 
-		s.UnregisterSession(t.Context(), "ended")
-		result, reqErr := s.handleCancelTask(ctx, 1, mcp.CancelTaskRequest{
-			Params: mcp.CancelTaskParams{TaskId: "task"},
+	s.scheduleTaskCleanup("task", entry, 1)
+
+	_, err = s.getTaskEntry(ctx, "task")
+	assert.EqualError(t, err, "task has expired")
+	assert.EqualError(t, s.recheckWaitedTask(entry), "task has expired")
+}
+
+// TestReusedSessionIDDoesNotFindEndedSessionTasks ends a session while its
+// task runs, registers a new session under the same ID, and checks that the
+// new session can neither read, await, list nor cancel the task.
+func TestReusedSessionIDDoesNotFindEndedSessionTasks(t *testing.T) {
+	for _, method := range []string{"tasks/get", "tasks/result", "tasks/list", "tasks/cancel"} {
+		t.Run(method, func(t *testing.T) {
+			s := NewMCPServer("test", "1.0.0", WithTaskCapabilities(true, true, true))
+			ended := NewInProcessSession("reused", nil)
+			require.NoError(t, s.RegisterSession(t.Context(), ended))
+			entry, err := s.createTask(s.WithContext(t.Context(), ended), "task", "work", nil, nil)
+			require.NoError(t, err)
+			s.UnregisterSession(t.Context(), "reused")
+			reused := NewInProcessSession("reused", nil)
+			require.NoError(t, s.RegisterSession(t.Context(), reused))
+
+			params := map[string]string{}
+			if method != "tasks/list" {
+				params["taskId"] = "task"
+			}
+			message, err := json.Marshal(mcp.JSONRPCRequest{
+				JSONRPC: mcp.JSONRPC_VERSION,
+				ID:      mcp.NewRequestId(1),
+				Request: mcp.Request{Method: method},
+				Params:  params,
+			})
+			require.NoError(t, err)
+			// Bounded, so that a tasks/result that finds the task fails
+			// instead of waiting for it to end.
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			response := s.HandleMessage(s.WithContext(ctx, reused), message)
+
+			if method == "tasks/list" {
+				require.IsType(t, mcp.JSONRPCResponse{}, response)
+				assert.Empty(t, response.(mcp.JSONRPCResponse).Result.(mcp.ListTasksResult).Tasks)
+			} else {
+				require.IsType(t, mcp.JSONRPCError{}, response)
+				assert.Equal(t, mcp.INVALID_PARAMS, response.(mcp.JSONRPCError).Error.Code)
+			}
+			s.tasksMu.RLock()
+			defer s.tasksMu.RUnlock()
+			assert.False(t, entry.completed, "the ended session's task must keep running")
+			assert.Same(t, entry, s.tasks["task"])
 		})
-
-		require.Nil(t, reqErr)
-		assert.Equal(t, mcp.TaskStatusCancelled, result.Status)
-		s.tasksMu.RLock()
-		defer s.tasksMu.RUnlock()
-		assert.Empty(t, s.tasks)
-	})
+	}
 }
 
 // TestStreamableHTTPDeleteReleasesTasks runs a task to completion in a
