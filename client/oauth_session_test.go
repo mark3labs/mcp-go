@@ -24,7 +24,7 @@ func TestNewOAuthStreamableHttpClient_WithSession(t *testing.T) {
 			ID json.RawMessage `json:"id"`
 		}
 		if r.Method == http.MethodPost {
-			require.NoError(t, json.NewDecoder(r.Body).Decode(&request))
+			assert.NoError(t, json.NewDecoder(r.Body).Decode(&request))
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
