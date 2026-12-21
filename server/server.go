@@ -55,8 +55,9 @@ type taskEntry struct {
 	completed  bool               // Whether the task has been completed (guards done channel closure)
 	// sessionEnded, under tasksMu, says the session that created the task
 	// has been unregistered. No new request can read the task any more, so it
-	// is dropped from tasks once it is terminal.
+	// is dropped from tasks once it is terminal, and released is set then.
 	sessionEnded bool
+	released     bool
 	// createdHookDone, under tasksMu, says the created hook has returned;
 	// until then the hook of a completion or cancellation waits in
 	// pendingHooks, which createTask runs after the created hook. A task's
@@ -3476,18 +3477,17 @@ func (s *MCPServer) releaseSessionTasksLocked(sessionID string) {
 		entry.sessionEnded = true
 		if entry.completed {
 			delete(s.tasks, taskID)
+			entry.released = true
 		}
 	}
 }
 
-// releasedWithSession reports whether entry, a terminal task, was dropped
-// from s.tasks because the session that created it ended, rather than by TTL
-// expiry.
+// releasedWithSession reports whether entry was dropped from s.tasks because
+// the session that created it ended, rather than by TTL expiry.
 func (s *MCPServer) releasedWithSession(entry *taskEntry) bool {
 	s.tasksMu.RLock()
 	defer s.tasksMu.RUnlock()
-	_, expired := s.expiredTasks[entry.task.TaskId]
-	return entry.sessionEnded && entry.completed && !expired
+	return entry.released
 }
 
 // dropTaskOfEndedSessionLocked removes entry, which has just reached a
@@ -3496,6 +3496,7 @@ func (s *MCPServer) releasedWithSession(entry *taskEntry) bool {
 func (s *MCPServer) dropTaskOfEndedSessionLocked(entry *taskEntry) {
 	if entry.sessionEnded && s.tasks[entry.task.TaskId] == entry {
 		delete(s.tasks, entry.task.TaskId)
+		entry.released = true
 	}
 }
 
