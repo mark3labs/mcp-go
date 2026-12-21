@@ -2985,7 +2985,7 @@ func (s *MCPServer) handleTaskResult(
 		}
 	}
 
-	if err := s.recheckWaitedTask(entry); err != nil {
+	if err := s.recheckWaitedTask(ctx, entry); err != nil {
 		return nil, &requestError{
 			id:   id,
 			code: mcp.INVALID_PARAMS,
@@ -3495,20 +3495,26 @@ func (s *MCPServer) releaseSessionTasksLocked(sessionID string) {
 // expired meanwhile is reported as expired. A task dropped because its session
 // ended meanwhile is no longer found by a lookup, but its result is still on
 // entry.
-func (s *MCPServer) recheckWaitedTask(entry *taskEntry) error {
+func (s *MCPServer) recheckWaitedTask(ctx context.Context, entry *taskEntry) error {
 	taskID := entry.task.TaskId
 	s.tasksMu.RLock()
-	defer s.tasksMu.RUnlock()
-	if s.tasks[taskID] == entry {
+	stored := s.tasks[taskID] == entry
+	_, expired := s.expiredTasks[taskID]
+	released := entry.released
+	s.tasksMu.RUnlock()
+	switch {
+	case stored:
+		if entry.sessionID != getSessionID(ctx) {
+			return fmt.Errorf("task not found")
+		}
 		return nil
-	}
-	if _, expired := s.expiredTasks[taskID]; expired {
+	case expired:
 		return fmt.Errorf("task has expired")
-	}
-	if entry.released {
+	case released:
 		return nil
+	default:
+		return fmt.Errorf("task not found")
 	}
-	return fmt.Errorf("task not found")
 }
 
 // dropTaskOfEndedSessionLocked removes entry, which has just reached a
@@ -3527,8 +3533,18 @@ func (s *MCPServer) sendTaskStatusNotification(entry *taskEntry, task mcp.Task) 
 		return
 	}
 	// Resolve the destination once. Even if Listen returns after this lookup,
-	// the selected queue belongs to the original listener.
+	// the selected queue belongs to the original listener. An ended session
+	// has no one left to notify, and a later session that reuses its ID must
+	// not receive the status of its tasks; UnregisterSession removes the
+	// session and marks its tasks under tasksMu, so checking the mark and
+	// looking the session up under it cannot pick up such a session.
+	s.tasksMu.RLock()
+	ended := entry.sessionEnded
 	value, _ := s.sessions.Load(entry.sessionID)
+	s.tasksMu.RUnlock()
+	if ended {
+		return
+	}
 	session, ok := value.(ClientSession)
 	if !ok || !session.Initialized() {
 		return

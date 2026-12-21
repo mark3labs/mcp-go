@@ -185,13 +185,32 @@ func TestReleasedTaskStillReportsTTLExpiry(t *testing.T) {
 	require.NoError(t, err)
 	s.UnregisterSession(t.Context(), "ended")
 	s.completeTask(entry, mcp.NewToolResultText("done"), nil)
-	require.NoError(t, s.recheckWaitedTask(entry))
+	require.NoError(t, s.recheckWaitedTask(ctx, entry))
 
 	s.scheduleTaskCleanup("task", entry, 1)
 
 	_, err = s.getTaskEntry(ctx, "task")
 	assert.EqualError(t, err, "task has expired")
-	assert.EqualError(t, s.recheckWaitedTask(entry), "task has expired")
+	assert.EqualError(t, s.recheckWaitedTask(ctx, entry), "task has expired")
+}
+
+// TestEndedSessionTaskStatusNotSentToReusedID completes a task after its
+// session ended and a new session registered the same ID: the new session
+// must not receive the old task's status.
+func TestEndedSessionTaskStatusNotSentToReusedID(t *testing.T) {
+	s := NewMCPServer("test", "1.0.0", WithTaskCapabilities(true, true, true))
+	ended := NewInProcessSession("reused", nil)
+	require.NoError(t, s.RegisterSession(t.Context(), ended))
+	entry, err := s.createTask(s.WithContext(t.Context(), ended), "task", "work", nil, nil)
+	require.NoError(t, err)
+	s.UnregisterSession(t.Context(), "reused")
+	reused := NewInProcessSession("reused", nil)
+	reused.Initialize()
+	require.NoError(t, s.RegisterSession(t.Context(), reused))
+
+	s.completeTask(entry, mcp.NewToolResultText("done"), nil)
+
+	assert.Empty(t, reused.NotificationChannel())
 }
 
 // TestReusedSessionIDDoesNotFindEndedSessionTasks ends a session while its
