@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"encoding/json"
+	"reflect"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -40,4 +41,72 @@ func TestSchemaCacheKeepsSameNamedLocalTypesApart(t *testing.T) {
 	assert.NotContains(t, properties(city), "count")
 	assert.Contains(t, properties(count), "count")
 	assert.NotContains(t, properties(count), "city")
+}
+
+func localNestedA() reflect.Type {
+	type Inner struct {
+		City string `json:"city"`
+	}
+	type Args struct {
+		In Inner `json:"in"`
+	}
+	return reflect.TypeFor[Args]()
+}
+
+func localNestedB() reflect.Type {
+	type Inner struct {
+		Count int `json:"count"`
+	}
+	type Args struct {
+		In Inner `json:"in"`
+	}
+	return reflect.TypeFor[Args]()
+}
+
+func localModeA() reflect.Type {
+	type Mode int
+	type Args struct {
+		Mode Mode `json:"mode"`
+	}
+	return reflect.TypeFor[Args]()
+}
+
+func localModeB() reflect.Type {
+	type Mode string
+	type Args struct {
+		Mode Mode `json:"mode"`
+	}
+	return reflect.TypeFor[Args]()
+}
+
+type schemaKeyNode struct {
+	Next     *schemaKeyNode  `json:"next"`
+	Children []schemaKeyNode `json:"children"`
+	Peer     *schemaKeyNodeB `json:"peer"`
+}
+
+type schemaKeyNodeB struct {
+	Back *schemaKeyNode `json:"back"`
+}
+
+func TestSchemaTypeKeyDistinguishesLocalTypesAtAnyDepth(t *testing.T) {
+	tests := []struct {
+		name string
+		a, b reflect.Type
+	}{
+		{name: "nested local struct fields", a: localNestedA(), b: localNestedB()},
+		{name: "local non-struct field types", a: localModeA(), b: localModeB()},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.NotEqual(t, schemaTypeKey(tt.a), schemaTypeKey(tt.b))
+		})
+	}
+}
+
+func TestSchemaTypeKeyStopsAtRecursiveTypes(t *testing.T) {
+	key := schemaTypeKey(reflect.TypeFor[schemaKeyNode]())
+	assert.Contains(t, key, "Next *github.com/mark3labs/mcp-go/mcp.schemaKeyNode")
+	assert.Contains(t, key, "Back *github.com/mark3labs/mcp-go/mcp.schemaKeyNode")
+	assert.Equal(t, "int", schemaTypeKey(reflect.TypeFor[int]()))
 }

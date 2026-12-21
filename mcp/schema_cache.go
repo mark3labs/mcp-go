@@ -239,9 +239,11 @@ func LoadSchemaCache(path string) (*SchemaCache, error) {
 
 // TypeKey returns the canonical cache key for the Go type T as derived from
 // reflection. Named types use their full import path, including inside
-// pointers, slices, arrays, maps, and anonymous structs. A named struct also
-// lists its fields, so function-local types with the same name get distinct
-// keys. Renaming or moving the type, or changing its fields, will change this
+// pointers, slices, arrays, maps, and anonymous structs. A named type also
+// records its definition (a struct's fields, at every level, or the
+// underlying type), so function-local types with the same name get distinct
+// keys; a type that refers back to itself is only named at that point.
+// Renaming or moving the type, or changing its definition, will change this
 // key, so callers that need a stable identifier across refactors should pass
 // an explicit key to [SchemaCache.Warm] and [WithCachedInputSchemaKey].
 // Caches saved with the old package-name-only keys are still loadable; a
@@ -251,41 +253,55 @@ func TypeKey[T any]() string {
 }
 
 func schemaTypeKey(t reflect.Type) string {
-	return schemaTypeKeyFor(t, true)
+	return schemaTypeKeyFor(t, map[reflect.Type]bool{})
 }
 
 // schemaTypeKeyFor builds the key for t. Function-local types share their
-// package path and name, so with expand a named struct also records its
-// fields; types inside those fields are only named, which keeps keys short
-// and finite for recursive types.
-func schemaTypeKeyFor(t reflect.Type, expand bool) string {
+// package path and name, so a named type also records its definition: a
+// struct's fields, or the underlying type. path holds the named types being
+// expanded above t; a type that refers back to one of them is only named
+// there, which keeps keys finite for recursive types.
+func schemaTypeKeyFor(t reflect.Type, path map[reflect.Type]bool) string {
 	if t.Name() != "" {
-		key := t.Name()
-		if t.PkgPath() != "" {
-			key = t.PkgPath() + "." + key
+		if t.PkgPath() == "" {
+			// Predeclared types such as int and string.
+			return t.Name()
 		}
-		if expand && t.Kind() == reflect.Struct {
-			key += " " + structTypeKey(t)
+		key := t.PkgPath() + "." + t.Name()
+		if path[t] {
+			return key
 		}
-		return key
+		path[t] = true
+		defer delete(path, t)
+		return key + " " + underlyingTypeKey(t, path)
 	}
+	return underlyingTypeKey(t, path)
+}
+
+// underlyingTypeKey builds the key for t's structure, ignoring its name.
+func underlyingTypeKey(t reflect.Type, path map[reflect.Type]bool) string {
 	switch t.Kind() {
 	case reflect.Pointer:
-		return "*" + schemaTypeKeyFor(t.Elem(), expand)
+		return "*" + schemaTypeKeyFor(t.Elem(), path)
 	case reflect.Slice:
-		return "[]" + schemaTypeKeyFor(t.Elem(), expand)
+		return "[]" + schemaTypeKeyFor(t.Elem(), path)
 	case reflect.Array:
-		return "[" + strconv.Itoa(t.Len()) + "]" + schemaTypeKeyFor(t.Elem(), expand)
+		return "[" + strconv.Itoa(t.Len()) + "]" + schemaTypeKeyFor(t.Elem(), path)
 	case reflect.Map:
-		return "map[" + schemaTypeKeyFor(t.Key(), expand) + "]" + schemaTypeKeyFor(t.Elem(), expand)
+		return "map[" + schemaTypeKeyFor(t.Key(), path) + "]" + schemaTypeKeyFor(t.Elem(), path)
 	case reflect.Struct:
-		return structTypeKey(t)
+		return structTypeKey(t, path)
+	case reflect.Interface, reflect.Func, reflect.Chan:
+		if t.Name() == "" {
+			return t.String()
+		}
+		return t.Kind().String()
 	default:
-		return t.String()
+		return t.Kind().String()
 	}
 }
 
-func structTypeKey(t reflect.Type) string {
+func structTypeKey(t reflect.Type, path map[reflect.Type]bool) string {
 	var key strings.Builder
 	key.WriteString("struct {")
 	for i := range t.NumField() {
@@ -302,7 +318,7 @@ func structTypeKey(t reflect.Type) string {
 			key.WriteString(field.Name)
 			key.WriteString(" ")
 		}
-		key.WriteString(schemaTypeKeyFor(field.Type, false))
+		key.WriteString(schemaTypeKeyFor(field.Type, path))
 		if field.Tag != "" {
 			key.WriteString(" ")
 			key.WriteString(strconv.Quote(string(field.Tag)))
