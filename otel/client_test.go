@@ -64,7 +64,7 @@ func TestClientTracing_EmitsClientSpan(t *testing.T) {
 
 	spans := since()
 	require.Len(t, spans, 1)
-	assert.Equal(t, "mcp.tools/call", spans[0].Name())
+	assert.Equal(t, "tools/call echo", spans[0].Name())
 	assert.Equal(t, trace.SpanKindClient, spans[0].SpanKind())
 	for _, key := range []string{attrMethodName, attrMethod} {
 		if v, ok := attrValue(spans[0], key); assert.True(t, ok, key) {
@@ -125,7 +125,7 @@ func TestClientTracing_ToolNameOnFailedCalls(t *testing.T) {
 					spans := since()
 					require.Len(t, spans, 1)
 					span := spans[0]
-					assert.Equal(t, "mcp.tools/call", span.Name())
+					assert.Equal(t, "tools/call missing", span.Name())
 					assert.Equal(t, codes.Error, span.Status().Code)
 					for key, expected := range map[string]string{
 						attrMethodName: "tools/call", attrMethod: "tools/call", attrGenAIToolName: "missing",
@@ -229,15 +229,15 @@ func TestRoundTrip_TraceparentSpansClientAndServer(t *testing.T) {
 	clientSpans := clientSince()
 	require.Len(t, clientSpans, 1)
 	clientSpan := clientSpans[0]
-	assert.Equal(t, "mcp.tools/call", clientSpan.Name())
+	assert.Equal(t, "tools/call echo", clientSpan.Name())
 	assert.Equal(t, trace.SpanKindClient, clientSpan.SpanKind())
 	toolName, ok := attrValue(clientSpan, attrGenAIToolName)
 	require.True(t, ok)
 	assert.Equal(t, "echo", toolName)
 
 	serverSpans := serverSince()
-	parentMcp := findSpan(serverSpans, "mcp.tools/call")
-	require.NotNil(t, parentMcp, "server should have produced an mcp.tools/call span")
+	parentMcp := findSpan(serverSpans, "tools/call echo")
+	require.NotNil(t, parentMcp, "server should have produced a tools/call echo span")
 	childTool := findSpan(serverSpans, "tool.echo")
 	require.NotNil(t, childTool, "server should have produced a tool.echo span")
 

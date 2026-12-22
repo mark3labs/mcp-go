@@ -75,7 +75,7 @@ func TestWithTracer_DispatcherStartsServerSpan(t *testing.T) {
 	body := []byte(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"` + mcp.LATEST_PROTOCOL_VERSION + `","clientInfo":{"name":"test","version":"1"},"capabilities":{}}}`)
 	resp := s.HandleMessage(t.Context(), body)
 	require.NotNil(t, resp)
-	assert.Contains(t, tr.spans, "mcp.initialize")
+	assert.Contains(t, tr.spans, "initialize")
 }
 
 func TestWithTracer_RegistersToolMiddleware(t *testing.T) {
@@ -91,6 +91,6 @@ func TestWithTracer_RegistersToolMiddleware(t *testing.T) {
 	callBody := []byte(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"echo","arguments":{}}}`)
 	require.NotNil(t, s.HandleMessage(t.Context(), callBody))
 
-	assert.Contains(t, tr.spans, "mcp.tools/call")
+	assert.Contains(t, tr.spans, "tools/call echo")
 	assert.Contains(t, tr.spans, "tool.echo")
 }

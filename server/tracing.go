@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 
 	"github.com/mark3labs/mcp-go/mcp"
@@ -22,7 +23,9 @@ const (
 
 // WithTracer installs a tracer on the server. Spans:
 //
-//   - mcp.<method> (server) around every dispatched JSON-RPC method
+//   - <method> <target> (server) around every dispatched JSON-RPC method,
+//     where target is the tool or prompt name when the method has one; the
+//     span name is only <method> when there is no target
 //   - tool.<name> (internal) around every tool handler invocation
 //
 // Span attributes: mcp.method.name, gen_ai.tool.name (tools/call),
@@ -79,10 +82,35 @@ func (s *MCPServer) extractMeta(ctx context.Context, meta *mcp.Meta) context.Con
 	return p.ExtractMeta(ctx, meta)
 }
 
+func messageSpanName(method, target string) string {
+	if target == "" {
+		return method
+	}
+	return method + " " + target
+}
+
+func messageTarget(method mcp.MCPMethod, message json.RawMessage) string {
+	switch method {
+	case mcp.MethodToolsCall, mcp.MethodPromptsGet:
+		var envelope struct {
+			Params struct {
+				Name string `json:"name"`
+			} `json:"params"`
+		}
+		if err := json.Unmarshal(message, &envelope); err != nil {
+			return ""
+		}
+		return envelope.Params.Name
+	default:
+		return ""
+	}
+}
+
 func (s *MCPServer) startMessageSpan(
 	ctx context.Context,
 	headers http.Header,
 	method string,
+	target string,
 ) (context.Context, func(mcp.JSONRPCMessage)) {
 	propagator := s.propagator
 	if propagator == nil {
@@ -104,7 +132,7 @@ func (s *MCPServer) startMessageSpan(
 	if tracer == nil {
 		tracer = tracing.NoopTracer()
 	}
-	ctx, span := tracer.Start(ctx, "mcp."+method, tracing.SpanKindServer, attrs...)
+	ctx, span := tracer.Start(ctx, messageSpanName(method, target), tracing.SpanKindServer, attrs...)
 	ctx = tracing.ContextWithSpan(ctx, span)
 
 	return ctx, func(resp mcp.JSONRPCMessage) {

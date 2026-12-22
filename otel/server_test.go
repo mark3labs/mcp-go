@@ -87,8 +87,8 @@ func TestServerTracing_ToolsCallEmitsParentAndChildSpans(t *testing.T) {
 	spans := since()
 	require.Len(t, spans, 2, "expected one parent and one child span")
 
-	parent := findSpan(spans, "mcp.tools/call")
-	require.NotNil(t, parent, "missing mcp.tools/call span")
+	parent := findSpan(spans, "tools/call echo")
+	require.NotNil(t, parent, "missing tools/call echo span")
 	assert.Equal(t, trace.SpanKindServer, parent.SpanKind())
 	for _, key := range []string{attrMethodName, attrMethod} {
 		if v, ok := attrValue(parent, key); assert.True(t, ok, key) {
@@ -166,7 +166,7 @@ func TestServerTracing_RejectedToolCallsHaveToolName(t *testing.T) {
 			spans := since()
 			require.Len(t, spans, 1)
 			span := spans[0]
-			assert.Equal(t, "mcp.tools/call", span.Name())
+			assert.Equal(t, "tools/call rejected", span.Name())
 			assert.Equal(t, trace.SpanKindServer, span.SpanKind())
 			assert.Equal(t, codes.Error, span.Status().Code)
 			for key, expected := range map[string]string{
@@ -226,7 +226,7 @@ func TestServerTracing_ToolsListEmitsServerSpan(t *testing.T) {
 
 	spans := since()
 	require.Len(t, spans, 1)
-	assert.Equal(t, "mcp.tools/list", spans[0].Name())
+	assert.Equal(t, "tools/list", spans[0].Name())
 	assert.Equal(t, trace.SpanKindServer, spans[0].SpanKind())
 }
 
@@ -239,7 +239,7 @@ func TestServerTracing_InitializeEmitsServerSpan(t *testing.T) {
 
 	spans := rec.Ended()
 	require.Len(t, spans, 1)
-	assert.Equal(t, "mcp.initialize", spans[0].Name())
+	assert.Equal(t, "initialize", spans[0].Name())
 	assert.Equal(t, trace.SpanKindServer, spans[0].SpanKind())
 }
 
@@ -262,10 +262,10 @@ func TestServerTracing_ToolHandlerErrorMarksBothSpansErrored(t *testing.T) {
 	assert.Equal(t, codes.Error, child.Status().Code,
 		"tool.<name> child span must reflect handler error")
 
-	parent := findSpan(spans, "mcp.tools/call")
+	parent := findSpan(spans, "tools/call boom")
 	require.NotNil(t, parent)
 	assert.Equal(t, codes.Error, parent.Status().Code,
-		"mcp.tools/call parent span must reflect handler error via JSONRPCError envelope")
+		"tools/call boom parent span must reflect handler error via JSONRPCError envelope")
 }
 
 func TestServerTracing_ToolErrorResultMarksBothSpansErrored(t *testing.T) {
@@ -287,10 +287,10 @@ func TestServerTracing_ToolErrorResultMarksBothSpansErrored(t *testing.T) {
 	assert.Equal(t, codes.Error, child.Status().Code,
 		"tool.<name> child span must reflect IsError=true")
 
-	parent := findSpan(spans, "mcp.tools/call")
+	parent := findSpan(spans, "tools/call softfail")
 	require.NotNil(t, parent)
 	assert.Equal(t, codes.Error, parent.Status().Code,
-		"mcp.tools/call parent span must also reflect the tool's logical failure")
+		"tools/call softfail parent span must also reflect the tool's logical failure")
 }
 
 func TestServerTracing_UnknownMethodMarksParentErrored(t *testing.T) {
@@ -306,6 +306,6 @@ func TestServerTracing_UnknownMethodMarksParentErrored(t *testing.T) {
 
 	spans := since()
 	require.Len(t, spans, 1)
-	assert.Equal(t, "mcp.does/not/exist", spans[0].Name())
+	assert.Equal(t, "does/not/exist", spans[0].Name())
 	assert.Equal(t, codes.Error, spans[0].Status().Code)
 }
