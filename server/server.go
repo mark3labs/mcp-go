@@ -2400,6 +2400,14 @@ func (s *MCPServer) handleToolCall(
 			tool.Tool.Execution.TaskSupport == mcp.TaskSupportRequired)
 
 	if shouldExecuteAsTask {
+		// Validate before creating a task so invalid arguments never start
+		// the handler. The synchronous path does the same after this branch,
+		// and the rate limiter already admits the call before task creation.
+		if s.inputValidator != nil {
+			if _, err := s.inputValidator.validate(tool.Tool, request.GetRawArguments()); err != nil {
+				return validationToolResult(err), nil
+			}
+		}
 		// Route to task-augmented execution handler
 		return s.handleTaskAugmentedToolCall(ctx, id, request)
 	}
@@ -2548,10 +2556,8 @@ func (s *MCPServer) handleTaskAugmentedToolCall(
 		}
 	}
 
-	// Note: input schema validation (WithInputSchemaValidation) is currently
-	// only applied on the synchronous tool call path. The task-augmented path
-	// would need to surface validation failures through tasks/result rather
-	// than the create-task response; that's deferred to a follow-up.
+	// Input schema validation runs in handleToolCall before this handler, so
+	// a task is not created for arguments that fail the declared schema.
 
 	// Generate task ID (UUID v4)
 	taskID := uuid.New().String()
