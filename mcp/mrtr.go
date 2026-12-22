@@ -100,17 +100,11 @@ func (r *InputRequest) UnmarshalJSON(data []byte) error {
 	case MethodSamplingCreateMessage:
 		var params CreateMessageParams
 		if len(envelope.Params) > 0 {
-			if err := json.Unmarshal(envelope.Params, &params); err != nil {
+			var err error
+			params, err = ParseCreateMessageParams(envelope.Params)
+			if err != nil {
 				return fmt.Errorf("input request %s: %w", envelope.Method, err)
 			}
-		}
-		// Handlers get typed content, as for a sampling/createMessage request.
-		for i := range params.Messages {
-			content, err := ParseSamplingContent(params.Messages[i].Content)
-			if err != nil {
-				return fmt.Errorf("input request %s: messages[%d]: %w", envelope.Method, i, err)
-			}
-			params.Messages[i].Content = content
 		}
 		r.Sampling = &params
 	case MethodListRoots:
@@ -196,8 +190,13 @@ func (r *InputResponse) DecodeFor(method MCPMethod) error {
 		if err := json.Unmarshal(r.raw, &result); err != nil {
 			return fmt.Errorf("input response %s: %w", method, err)
 		}
-		// Handlers get typed content, as for a sampling/createMessage response.
-		content, err := ParseSamplingContent(result.Content)
+		var wire struct {
+			Content json.RawMessage `json:"content"`
+		}
+		if err := json.Unmarshal(r.raw, &wire); err != nil {
+			return fmt.Errorf("input response %s: %w", method, err)
+		}
+		content, err := parseWireSamplingContent(result.Content, wire.Content)
 		if err != nil {
 			return fmt.Errorf("input response %s: %w", method, err)
 		}
