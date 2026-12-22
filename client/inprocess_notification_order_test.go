@@ -10,6 +10,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/mark3labs/mcp-go/client/transport"
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 )
@@ -406,6 +407,87 @@ func TestInProcessClient_NotificationHandlerCanCallToolThatNotifies(t *testing.T
 			t.Fatalf("%s was not delivered", want)
 		}
 	}
+}
+
+func TestInProcessClient_HandlerCanWaitForRequestAlreadyNotified(t *testing.T) {
+	first := make(chan struct{})
+	second := make(chan struct{})
+	s := server.NewMCPServer("test", "1")
+	s.AddTool(mcp.NewTool("work"), func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		if err := server.ServerFromContext(ctx).SendNotificationToClient(ctx, "notifications/first", nil); err != nil {
+			return nil, err
+		}
+		select {
+		case <-second:
+		case <-ctx.Done():
+		}
+		return mcp.NewToolResultText("done"), nil
+	})
+	c := startInProcessOrderClient(t, s)
+
+	called := make(chan struct{})
+	c.OnNotification(func(n mcp.JSONRPCNotification) {
+		switch n.Method {
+		case "notifications/first":
+			close(first)
+		case "notifications/second":
+			close(second)
+			select {
+			case <-called:
+			case <-t.Context().Done():
+			}
+		}
+	})
+	go func() {
+		defer close(called)
+		req := mcp.CallToolRequest{}
+		req.Params.Name = "work"
+		_, _ = c.CallTool(t.Context(), req)
+	}()
+	select {
+	case <-first:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the first notification was not delivered")
+	}
+	s.SendNotificationToAllClients("notifications/second", nil)
+	select {
+	case <-called:
+	case <-time.After(5 * time.Second):
+		t.Fatal("CallTool waited for a handler call that is not for its notification")
+	}
+}
+
+func TestInProcessClient_RequestDuringRegistrationKeepsOrder(t *testing.T) {
+	var c *Client
+	var got []string
+	var callErr error
+	var atReturn int
+	hooks := &server.Hooks{}
+	hooks.AddOnRegisterSession(func(ctx context.Context, _ server.ClientSession) {
+		_, callErr = c.GetTransport().SendRequest(ctx, transport.JSONRPCRequest{
+			JSONRPC: mcp.JSONRPC_VERSION,
+			ID:      mcp.NewRequestId(int64(1)),
+			Method:  string(mcp.MethodPing),
+		})
+		atReturn = len(got)
+	})
+	hooks.AddBeforePing(func(ctx context.Context, _ any, _ *mcp.PingRequest) {
+		session := server.ClientSessionFromContext(ctx).(*server.InProcessSession)
+		session.Initialize()
+		_ = server.ServerFromContext(ctx).SendNotificationToClient(ctx, "notifications/test", nil)
+	})
+	s := server.NewMCPServer("test", "1", server.WithHooks(hooks))
+	c, err := NewInProcessClient(s)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = c.Close() })
+	c.GetTransport().SetNotificationHandler(func(n mcp.JSONRPCNotification) {
+		time.Sleep(5 * time.Millisecond)
+		got = append(got, n.Method)
+	})
+
+	require.NoError(t, c.Start(t.Context()))
+	require.NoError(t, callErr)
+	require.Equal(t, 1, atReturn, "the response came before its notification")
 }
 
 func TestInProcessClient_CloseReleasesRequestWaitingForHandler(t *testing.T) {

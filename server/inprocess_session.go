@@ -32,6 +32,10 @@ type InProcessSession struct {
 
 	sessionID              string
 	notifications          chan mcp.JSONRPCNotification
+	forwarded              chan forwardedNotification // used instead of notifications while forwarding
+	forwardMu              sync.RWMutex               // guards forwarding and forwardStopped
+	forwarding             bool
+	forwardStopped         bool
 	initialized            atomic.Bool
 	loggingLevel           atomic.Value
 	samplingHandler        SamplingHandler
@@ -44,17 +48,14 @@ type InProcessSession struct {
 }
 
 func NewInProcessSession(sessionID string, samplingHandler SamplingHandler) *InProcessSession {
-	return &InProcessSession{
-		sessionID:       sessionID,
-		notifications:   make(chan mcp.JSONRPCNotification, 100),
-		samplingHandler: samplingHandler,
-	}
+	return NewInProcessSessionWithHandlers(sessionID, samplingHandler, nil, nil)
 }
 
 func NewInProcessSessionWithHandlers(sessionID string, samplingHandler SamplingHandler, elicitationHandler ElicitationHandler, rootsHandler RootsHandler) *InProcessSession {
 	return &InProcessSession{
 		sessionID:          sessionID,
 		notifications:      make(chan mcp.JSONRPCNotification, 100),
+		forwarded:          make(chan forwardedNotification, 100),
 		samplingHandler:    samplingHandler,
 		elicitationHandler: elicitationHandler,
 		rootsHandler:       rootsHandler,
@@ -84,22 +85,149 @@ func (s *InProcessSession) ClientNotifications() <-chan mcp.JSONRPCNotification 
 	return s.notifications
 }
 
+// forwardedNotification is a notification on its way to the function given to
+// ForwardNotifications. tracker is nil when it does not belong to a request.
+type forwardedNotification struct {
+	notification mcp.JSONRPCNotification
+	tracker      *notificationTracker
+}
+
+// ForwardNotifications starts a goroutine that passes the notifications of s
+// to deliver, one at a time and in the order they were sent, until ctx is
+// done. It replaces reading ClientNotifications and must be called at most
+// once, before s is registered with a server. As with the channel, a limited
+// number of notifications can wait while deliver runs, and sending another
+// one fails with ErrNotificationChannelBlocked. Notifications that are pending
+// when ctx is done, or sent after that, are dropped.
+func (s *InProcessSession) ForwardNotifications(ctx context.Context, deliver func(mcp.JSONRPCNotification)) {
+	s.forwardMu.Lock()
+	s.forwarding = true
+	s.forwardMu.Unlock()
+	go func() {
+		defer s.stopForwarding()
+		for ctx.Err() == nil {
+			select {
+			case <-ctx.Done():
+			case item := <-s.forwarded:
+				deliver(item.notification)
+				if item.tracker != nil {
+					item.tracker.done()
+				}
+			case notification := <-s.notifications:
+				// Sent straight to NotificationChannel, not by the server.
+				deliver(notification)
+			}
+		}
+	}()
+}
+
+// stopForwarding drops what is pending, so that no request keeps waiting for
+// its delivery. No notification is queued once forwardStopped is set.
+func (s *InProcessSession) stopForwarding() {
+	s.forwardMu.Lock()
+	s.forwardStopped = true
+	s.forwardMu.Unlock()
+	for {
+		select {
+		case item := <-s.forwarded:
+			if item.tracker != nil {
+				item.tracker.done()
+			}
+		default:
+			return
+		}
+	}
+}
+
+// queueNotification queues the notification for session without blocking and
+// reports whether there was room.
+func queueNotification(ctx context.Context, session ClientSession, notification mcp.JSONRPCNotification) bool {
+	if s, ok := session.(*InProcessSession); ok {
+		s.forwardMu.RLock()
+		defer s.forwardMu.RUnlock()
+		if s.forwarding {
+			return s.queueForwarded(ctx, notification)
+		}
+	}
+	select {
+	case session.NotificationChannel() <- notification:
+		return true
+	default:
+		return false
+	}
+}
+
+// queueForwarded queues the notification for the ForwardNotifications
+// goroutine. The caller must hold forwardMu.
+func (s *InProcessSession) queueForwarded(ctx context.Context, notification mcp.JSONRPCNotification) bool {
+	if s.forwardStopped {
+		return true
+	}
+	tracker, _ := ctx.Value(notificationTrackerKey{}).(*notificationTracker)
+	if tracker != nil && tracker.session != s {
+		tracker = nil
+	}
+	if tracker != nil {
+		// Held across the send, so the notification is counted before its
+		// delivery is.
+		tracker.mu.Lock()
+		defer tracker.mu.Unlock()
+	}
+	select {
+	case s.forwarded <- forwardedNotification{notification: notification, tracker: tracker}:
+		if tracker != nil {
+			tracker.accepted++
+		}
+		return true
+	default:
+		return false
+	}
+}
+
 type notificationTrackerKey struct{}
 
-// notificationTracker records whether a notification was queued for session
-// with the context that carries it.
+// notificationTracker counts the notifications sent to session with the
+// context that carries it. They are delivered in the order they were
+// accepted, so the counts tell which ones have been delivered.
 type notificationTracker struct {
-	session ClientSession
-	queued  atomic.Bool
+	session *InProcessSession
+
+	mu        sync.Mutex
+	accepted  int
+	delivered int
+	// caughtUp is closed once delivered reaches target.
+	caughtUp chan struct{}
+	target   int
 }
 
 // TrackNotifications returns a context for handling one client request on s
-// and a function that reports whether a notification has been queued for s
-// with that context. In-process transports use it to hold back only the
-// responses that have notifications to wait for.
-func (s *InProcessSession) TrackNotifications(ctx context.Context) (context.Context, func() bool) {
+// and a function to call once when the request has been handled. That function
+// returns a channel that is closed when every notification sent to s with the
+// context before the call has been delivered by ForwardNotifications.
+func (s *InProcessSession) TrackNotifications(ctx context.Context) (context.Context, func() <-chan struct{}) {
 	t := &notificationTracker{session: s}
-	return context.WithValue(ctx, notificationTrackerKey{}, t), t.queued.Load
+	return context.WithValue(ctx, notificationTrackerKey{}, t), t.wait
+}
+
+func (t *notificationTracker) done() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.delivered++
+	if t.caughtUp != nil && t.delivered == t.target {
+		close(t.caughtUp)
+	}
+}
+
+func (t *notificationTracker) wait() <-chan struct{} {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	caughtUp := make(chan struct{})
+	if t.delivered >= t.accepted {
+		close(caughtUp)
+		return caughtUp
+	}
+	t.caughtUp, t.target = caughtUp, t.accepted
+	return caughtUp
 }
 
 func (s *InProcessSession) Initialize() {

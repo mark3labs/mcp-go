@@ -25,18 +25,16 @@ type InProcessTransport struct {
 
 	onNotification func(mcp.JSONRPCNotification)
 	notifyMu       sync.RWMutex
-	// flushRequests asks forwardNotifications to deliver what is queued and
-	// close the channel it receives.
-	flushRequests chan chan struct{}
 	// handlerCalls counts the starts and ends of notification handler calls,
 	// so it is odd while one runs.
 	handlerCalls atomic.Uint64
 
-	started   bool
-	starting  bool
-	startDone chan struct{}
-	closed    bool
-	startedMu sync.Mutex
+	stopForwarding context.CancelFunc // set together with session
+	started        bool
+	starting       bool
+	startDone      chan struct{}
+	closed         bool
+	startedMu      sync.Mutex
 
 	done      chan struct{}
 	closeOnce sync.Once
@@ -68,10 +66,9 @@ func NewInProcessTransport(server *server.MCPServer) *InProcessTransport {
 
 func NewInProcessTransportWithOptions(server *server.MCPServer, opts ...InProcessOption) *InProcessTransport {
 	t := &InProcessTransport{
-		server:        server,
-		sessionID:     server.GenerateInProcessSessionID(),
-		flushRequests: make(chan chan struct{}),
-		done:          make(chan struct{}),
+		server:    server,
+		sessionID: server.GenerateInProcessSessionID(),
+		done:      make(chan struct{}),
 	}
 
 	for _, opt := range opts {
@@ -105,6 +102,10 @@ func (c *InProcessTransport) Start(ctx context.Context) error {
 		c.starting = true
 		c.startDone = make(chan struct{})
 		session := server.NewInProcessSessionWithHandlers(c.sessionID, c.samplingHandler, c.elicitationHandler, c.rootsHandler)
+		// Forward from the start, so a request that overlaps registration
+		// also gets its notifications before its response.
+		forwardCtx, stopForwarding := context.WithCancel(context.Background())
+		session.ForwardNotifications(forwardCtx, c.deliverNotification)
 		c.pendingSession = session
 		c.startedMu.Unlock()
 
@@ -116,7 +117,10 @@ func (c *InProcessTransport) Start(ctx context.Context) error {
 		closed := c.closed
 		if err == nil && !closed {
 			c.session = session
+			c.stopForwarding = stopForwarding
 			c.started = true
+		} else {
+			stopForwarding()
 		}
 		c.starting = false
 		c.pendingSession = nil
@@ -130,46 +134,19 @@ func (c *InProcessTransport) Start(ctx context.Context) error {
 			c.server.UnregisterSession(context.Background(), c.sessionID)
 			return ErrTransportClosed
 		}
-		go c.forwardNotifications()
 		return nil
 	}
 }
 
-// forwardNotifications drains the session's notification channel and
-// forwards each notification to the registered client handler, mirroring
-// the equivalent readResponses notification path in the stdio transport.
-// Runs until Close() closes the done channel.
-func (c *InProcessTransport) forwardNotifications() {
-	notifications := c.session.ClientNotifications()
-	for {
-		select {
-		case <-c.done:
-			return
-		case notification, ok := <-notifications:
-			if !ok {
-				return
-			}
-			c.deliverNotification(notification)
-		case flushed := <-c.flushRequests:
-			// Deliver only what is queued now, so later notifications can't
-			// hold the response back.
-			for n := len(notifications); n > 0; n-- {
-				select {
-				case <-c.done:
-					return
-				case notification := <-notifications:
-					c.deliverNotification(notification)
-				default:
-				}
-			}
-			close(flushed)
-		}
-	}
-}
-
-// deliverNotification runs only on the forwardNotifications goroutine, so
-// the handler is never called concurrently.
+// deliverNotification passes the notification to the registered client
+// handler. It runs only on the session's forwarding goroutine, so the handler
+// is never called concurrently.
 func (c *InProcessTransport) deliverNotification(notification mcp.JSONRPCNotification) {
+	select {
+	case <-c.done:
+		return
+	default:
+	}
 	c.notifyMu.RLock()
 	handler := c.onNotification
 	c.notifyMu.RUnlock()
@@ -180,31 +157,16 @@ func (c *InProcessTransport) deliverNotification(notification mcp.JSONRPCNotific
 	}
 }
 
-// flushNotifications returns once the notifications queued before the call
-// have been delivered, when ctx is done, or when the transport is closed.
-// callsAtStart is the value of handlerCalls when the request started. If the
-// handler call that was running then is still running, it may be waiting for
-// this very request, so flushNotifications does not wait for it.
-func (c *InProcessTransport) flushNotifications(ctx context.Context, callsAtStart uint64) {
+// awaitDelivery returns once delivered is closed, when ctx is done, or when
+// the transport is closed. callsAtStart is the value of handlerCalls when the
+// request started. If the handler call that was running then is still running,
+// it may be waiting for this very request, so awaitDelivery does not wait.
+func (c *InProcessTransport) awaitDelivery(ctx context.Context, delivered <-chan struct{}, callsAtStart uint64) {
 	if callsAtStart%2 == 1 && c.handlerCalls.Load() == callsAtStart {
 		return
 	}
-	c.startedMu.Lock()
-	started := c.started
-	c.startedMu.Unlock()
-	if !started {
-		return
-	}
-	flushed := make(chan struct{})
 	select {
-	case c.flushRequests <- flushed:
-	case <-ctx.Done():
-		return
-	case <-c.done:
-		return
-	}
-	select {
-	case <-flushed:
+	case <-delivered:
 	case <-ctx.Done():
 	case <-c.done:
 	}
@@ -248,15 +210,15 @@ func (c *InProcessTransport) SendRequest(ctx context.Context, request JSONRPCReq
 	requestBytes = append(requestBytes, '\n')
 
 	// Add session to context if available
-	notified := func() bool { return false }
+	var handled func() <-chan struct{}
 	if session != nil {
-		ctx, notified = session.TrackNotifications(c.server.WithContext(ctx, session))
+		ctx, handled = session.TrackNotifications(c.server.WithContext(ctx, session))
 	}
 
 	callsAtStart := c.handlerCalls.Load()
 	respMessage := c.server.HandleMessage(ctx, requestBytes)
-	if notified() {
-		c.flushNotifications(ctx, callsAtStart)
+	if handled != nil {
+		c.awaitDelivery(ctx, handled(), callsAtStart)
 	}
 	respByte, err := json.Marshal(respMessage)
 	if err != nil {
@@ -305,6 +267,7 @@ func (c *InProcessTransport) Close() error {
 	c.startedMu.Lock()
 	c.closed = true
 	session := c.session
+	stopForwarding := c.stopForwarding
 	sessionID := c.sessionID
 	c.startedMu.Unlock()
 
@@ -313,6 +276,7 @@ func (c *InProcessTransport) Close() error {
 	})
 
 	if session != nil {
+		stopForwarding()
 		c.server.UnregisterSession(context.Background(), sessionID)
 	}
 	return nil
