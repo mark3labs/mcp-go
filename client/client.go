@@ -1010,39 +1010,30 @@ func (c *Client) handleSamplingRequestTransport(ctx context.Context, request tra
 	if wireParams == nil {
 		wireParams, _ = request.Params.(json.RawMessage)
 	}
-	paramsBytes := wireParams
-	if paramsBytes == nil && request.Params != nil {
+	var params mcp.CreateMessageParams
+	if wireParams != nil {
 		var err error
-		paramsBytes, err = json.Marshal(request.Params)
+		params, err = mcp.ParseCreateMessageParams(wireParams)
+		if err != nil {
+			return invalidParams(request, err), nil
+		}
+	} else if request.Params != nil {
+		// A custom transport's Go values have no original wire bytes. Keep
+		// StructuredContent editable when a handler forwards the result.
+		paramsBytes, err := json.Marshal(request.Params)
 		if err != nil {
 			return nil, fmt.Errorf("failed to marshal params: %w", err)
 		}
-	}
-	var params mcp.CreateMessageParams
-	if paramsBytes != nil {
 		if err := json.Unmarshal(paramsBytes, &params); err != nil {
 			return invalidParams(request, fmt.Errorf("failed to unmarshal params: %w", err)), nil
 		}
-	}
-	var wire struct {
-		Messages []struct {
-			Content json.RawMessage `json:"content"`
-		} `json:"messages"`
-	}
-	if wireParams != nil {
-		if err := json.Unmarshal(wireParams, &wire); err != nil {
-			return invalidParams(request, err), nil
+		for i := range params.Messages {
+			content, err := mcp.ParseSamplingContent(params.Messages[i].Content)
+			if err != nil {
+				return invalidParams(request, fmt.Errorf("failed to parse content for message %d: %w", i, err)), nil
+			}
+			params.Messages[i].Content = content
 		}
-	}
-	for i := range params.Messages {
-		content, err := mcp.ParseSamplingContent(params.Messages[i].Content)
-		if err == nil && wireParams != nil {
-			content, err = preserveSamplingResultJSON(content, wire.Messages[i].Content)
-		}
-		if err != nil {
-			return invalidParams(request, fmt.Errorf("failed to parse content for message %d: %w", i, err)), nil
-		}
-		params.Messages[i].Content = content
 	}
 
 	// Create the MCP request
