@@ -16,7 +16,11 @@ type InProcessTransport struct {
 	elicitationHandler server.ElicitationHandler
 	rootsHandler       server.RootsHandler
 	session            *server.InProcessSession
-	sessionID          string
+	// pendingSession is the session being registered while starting is true.
+	// Sends that overlap registration use it so they are not dispatched
+	// without a session.
+	pendingSession *server.InProcessSession
+	sessionID      string
 
 	onNotification func(mcp.JSONRPCNotification)
 	notifyMu       sync.RWMutex
@@ -96,6 +100,7 @@ func (c *InProcessTransport) Start(ctx context.Context) error {
 		c.starting = true
 		c.startDone = make(chan struct{})
 		session := server.NewInProcessSessionWithHandlers(c.sessionID, c.samplingHandler, c.elicitationHandler, c.rootsHandler)
+		c.pendingSession = session
 		c.startedMu.Unlock()
 
 		// Registration invokes user hooks, which may close this transport.
@@ -109,6 +114,7 @@ func (c *InProcessTransport) Start(ctx context.Context) error {
 			c.started = true
 		}
 		c.starting = false
+		c.pendingSession = nil
 		close(c.startDone)
 		c.startedMu.Unlock()
 
@@ -148,7 +154,32 @@ func (c *InProcessTransport) forwardNotifications() {
 	}
 }
 
+// sessionForSend reports whether the transport is closed and returns the
+// session that a send should run under. It reads the lifecycle state under
+// startedMu, so it does not race with Start or Close. Before Start it
+// returns a nil session, as before. While Start is registering the session,
+// it returns that session, so a request that overlaps registration (for
+// example initialize) still records its state on the session that Start then
+// publishes. The lock is not held while the message is handled, so handlers
+// may call back into the transport.
+func (c *InProcessTransport) sessionForSend() (*server.InProcessSession, error) {
+	c.startedMu.Lock()
+	defer c.startedMu.Unlock()
+	if c.closed {
+		return nil, ErrTransportClosed
+	}
+	if c.session != nil {
+		return c.session, nil
+	}
+	return c.pendingSession, nil
+}
+
 func (c *InProcessTransport) SendRequest(ctx context.Context, request JSONRPCRequest) (*JSONRPCResponse, error) {
+	session, err := c.sessionForSend()
+	if err != nil {
+		return nil, err
+	}
+
 	requestBytes, err := json.Marshal(request)
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal request: %w", err)
@@ -156,8 +187,8 @@ func (c *InProcessTransport) SendRequest(ctx context.Context, request JSONRPCReq
 	requestBytes = append(requestBytes, '\n')
 
 	// Add session to context if available
-	if c.session != nil {
-		ctx = c.server.WithContext(ctx, c.session)
+	if session != nil {
+		ctx = c.server.WithContext(ctx, session)
 	}
 
 	respMessage := c.server.HandleMessage(ctx, requestBytes)
@@ -175,13 +206,18 @@ func (c *InProcessTransport) SendRequest(ctx context.Context, request JSONRPCReq
 }
 
 func (c *InProcessTransport) SendNotification(ctx context.Context, notification mcp.JSONRPCNotification) error {
+	session, err := c.sessionForSend()
+	if err != nil {
+		return err
+	}
+
 	notificationBytes, err := json.Marshal(notification)
 	if err != nil {
 		return fmt.Errorf("failed to marshal notification: %w", err)
 	}
 	notificationBytes = append(notificationBytes, '\n')
-	if c.session != nil {
-		ctx = c.server.WithContext(ctx, c.session)
+	if session != nil {
+		ctx = c.server.WithContext(ctx, session)
 	}
 	c.server.HandleMessage(ctx, notificationBytes)
 

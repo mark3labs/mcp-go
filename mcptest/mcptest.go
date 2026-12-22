@@ -38,12 +38,34 @@ type Server struct {
 	clientReader *io.PipeReader
 	clientWriter *io.PipeWriter
 
-	logBuffer bytes.Buffer
+	logBuffer syncBuffer
 
 	transport transport.Interface
 	client    *client.Client
 
-	wg sync.WaitGroup
+	wg        sync.WaitGroup
+	closeOnce sync.Once
+}
+
+// syncBuffer is a bytes.Buffer guarded by a mutex. The server error
+// logger writes to it from the server goroutine while the client
+// transport exposes it as a stderr reader, so reads and writes can
+// happen concurrently.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) Read(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Read(p)
 }
 
 // NewServer starts a new MCP server with the provided tools and returns the server instance.
@@ -164,6 +186,9 @@ func (s *Server) SetRootsHandler(h client.RootsHandler) {
 
 // Start starts the server in a goroutine. Make sure to defer Close() after Start().
 // When using NewServer(), the returned server is already started.
+// If Start returns an error, it has already cleaned up after itself:
+// the server goroutine, transport, and pipes are shut down, and a
+// later Close() is a no-op.
 func (s *Server) Start(ctx context.Context) error {
 	s.wg.Add(1)
 
@@ -171,6 +196,11 @@ func (s *Server) Start(ctx context.Context) error {
 
 	// Handler setters must be called before Start, so there is no data race.
 	samplingHandler := s.samplingHandler
+
+	// Capture the pipes before launching the goroutine: a failed Start
+	// calls Close, which clears the pipe fields, and the goroutine must
+	// not race with that when it evaluates the Listen arguments.
+	serverReader, serverWriter := s.serverReader, s.serverWriter
 
 	// Start the MCP server in a goroutine
 	go func() {
@@ -205,7 +235,7 @@ func (s *Server) Start(ctx context.Context) error {
 		stdioServer := server.NewStdioServer(mcpServer)
 		stdioServer.SetErrorLogger(logger)
 
-		if err := stdioServer.Listen(ctx, s.serverReader, s.serverWriter); err != nil {
+		if err := stdioServer.Listen(ctx, serverReader, serverWriter); err != nil {
 			logger.Println("StdioServer.Listen failed:", err)
 		}
 	}()
@@ -229,6 +259,7 @@ func (s *Server) Start(ctx context.Context) error {
 	// Use client.Start instead of transport.Start so that bidirectional request
 	// handlers (sampling, elicitation, roots) are registered before the Initialize handshake.
 	if err := s.client.Start(ctx); err != nil {
+		s.Close()
 		return fmt.Errorf("client.Start(): %w", err)
 	}
 
@@ -236,6 +267,7 @@ func (s *Server) Start(ctx context.Context) error {
 	initReq.Params.ProtocolVersion = mcp.LATEST_PROTOCOL_VERSION
 	initReq.Params.ClientInfo = s.clientInfo
 	if _, err := s.client.Initialize(ctx, initReq); err != nil {
+		s.Close()
 		return fmt.Errorf("client.Initialize(): %w", err)
 	}
 
@@ -243,28 +275,46 @@ func (s *Server) Start(ctx context.Context) error {
 }
 
 // Close stops the server and cleans up resources like temporary directories.
+// It is safe to call Close multiple times, including concurrently and
+// after a failed Start; only the first call does the cleanup.
 func (s *Server) Close() {
-	if s.transport != nil {
-		s.transport.Close()
-		s.transport = nil
-		s.client = nil
-	}
+	s.closeOnce.Do(func() {
+		if s.transport != nil {
+			s.transport.Close()
+			s.transport = nil
+			s.client = nil
+		}
 
-	if s.cancel != nil {
-		s.cancel()
-		s.cancel = nil
-	}
+		if s.cancel != nil {
+			s.cancel()
+			s.cancel = nil
+		}
 
-	// Wait for server goroutine to finish
-	s.wg.Wait()
+		// Close the pipes before waiting: the server goroutine may be
+		// blocked writing its response to serverWriter (or reading from
+		// serverReader), and only closing the pipe releases it. Waiting
+		// first can deadlock a failed Start's cleanup.
+		if s.serverWriter != nil {
+			s.serverWriter.Close()
+		}
+		if s.serverReader != nil {
+			s.serverReader.Close()
+		}
+		if s.clientWriter != nil {
+			s.clientWriter.Close()
+		}
+		if s.clientReader != nil {
+			s.clientReader.Close()
+		}
 
-	s.serverWriter.Close()
-	s.serverReader.Close()
-	s.serverReader, s.serverWriter = nil, nil
+		// Wait for server goroutine to finish
+		s.wg.Wait()
 
-	s.clientWriter.Close()
-	s.clientReader.Close()
-	s.clientReader, s.clientWriter = nil, nil
+		// Clear the pipe fields only after the goroutine is done, so
+		// the assignments cannot race with it.
+		s.serverReader, s.serverWriter = nil, nil
+		s.clientReader, s.clientWriter = nil, nil
+	})
 }
 
 // Client returns an MCP client connected to the server.

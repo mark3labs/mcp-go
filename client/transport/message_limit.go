@@ -2,6 +2,7 @@ package transport
 
 import (
 	"bufio"
+	"bytes"
 	"errors"
 	"io"
 )
@@ -78,4 +79,78 @@ func readSSELine(br *bufio.Reader, limit int64) (string, error) {
 			return string(line), err
 		}
 	}
+}
+
+// utf8BOM is the UTF-8 byte order mark.
+var utf8BOM = []byte{0xEF, 0xBB, 0xBF}
+
+// maxBOMEmptyReads matches the limit bufio.Reader uses before it gives up
+// with io.ErrNoProgress.
+const maxBOMEmptyReads = 100
+
+// bomStripReader drops one UTF-8 BOM at the start of a stream, as the SSE
+// decoding rules require, and passes everything else through unchanged.
+//
+// It reads at most the three bytes a BOM needs, and stops as soon as the
+// bytes read can no longer be a BOM, so an open stream whose first line is
+// short is not held waiting for more data. An error seen while checking
+// (io.EOF included) is returned after the bytes read before it and then on
+// every later Read, without reading the source again.
+type bomStripReader struct {
+	r       io.Reader
+	checked bool
+	head    []byte
+	err     error
+}
+
+func newBOMStripReader(r io.Reader) io.Reader {
+	return &bomStripReader{r: r}
+}
+
+func (b *bomStripReader) Read(p []byte) (int, error) {
+	if !b.checked {
+		b.check()
+	}
+	if len(b.head) > 0 {
+		n := copy(p, b.head)
+		b.head = b.head[n:]
+		return n, nil
+	}
+	if b.err != nil {
+		return 0, b.err
+	}
+	return b.r.Read(p)
+}
+
+func (b *bomStripReader) check() {
+	b.checked = true
+	var buf [3]byte
+	n := 0
+	empty := 0
+	for n < len(buf) {
+		m, err := b.r.Read(buf[n:])
+		n += m
+		if err != nil {
+			b.err = err
+			break
+		}
+		if m == 0 {
+			// Stop on a source that keeps returning no data and no error,
+			// as bufio.Reader does, instead of spinning.
+			empty++
+			if empty >= maxBOMEmptyReads {
+				b.err = io.ErrNoProgress
+				break
+			}
+			continue
+		}
+		empty = 0
+		if !bytes.HasPrefix(utf8BOM, buf[:n]) {
+			break
+		}
+	}
+	if bytes.Equal(buf[:n], utf8BOM) {
+		return
+	}
+	b.head = append([]byte(nil), buf[:n]...)
 }
