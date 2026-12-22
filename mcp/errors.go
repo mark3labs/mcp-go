@@ -4,6 +4,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
+	"strings"
 )
 
 // Sentinel errors for common JSON-RPC error codes.
@@ -124,7 +127,8 @@ func (e HeaderMismatchError) Is(target error) bool {
 // MissingRequiredClientCapabilityError is returned when a request omits a
 // client capability the server requires to serve it (SEP-2575).
 type MissingRequiredClientCapabilityError struct {
-	// Capability names the missing capability, e.g. "elicitation".
+	// Capability names the missing capability, e.g. "elicitation". Several are
+	// separated by commas.
 	Capability string
 }
 
@@ -196,18 +200,19 @@ func (e *JSONRPCErrorDetails) AsError() error {
 	case HEADER_MISMATCH:
 		return HeaderMismatchError{Reason: e.Message}
 	case MISSING_REQUIRED_CLIENT_CAPABILITY:
-		capability := ""
+		var data struct {
+			Capability           string         `json:"capability"`
+			RequiredCapabilities map[string]any `json:"requiredCapabilities"`
+		}
 		if e.Data != nil {
 			if dataBytes, marshalErr := json.Marshal(e.Data); marshalErr == nil {
-				var data struct {
-					Capability string `json:"capability"`
-				}
-				if json.Unmarshal(dataBytes, &data) == nil {
-					capability = data.Capability
-				}
+				_ = json.Unmarshal(dataBytes, &data)
 			}
 		}
-		return MissingRequiredClientCapabilityError{Capability: capability}
+		if data.Capability == "" {
+			data.Capability = strings.Join(slices.Sorted(maps.Keys(data.RequiredCapabilities)), ", ")
+		}
+		return MissingRequiredClientCapabilityError{Capability: data.Capability}
 	case UNSUPPORTED_PROTOCOL_VERSION:
 		var data UnsupportedProtocolVersionData
 		if e.Data != nil {

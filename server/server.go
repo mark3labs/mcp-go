@@ -2167,6 +2167,10 @@ func (s *MCPServer) handleGetPrompt(
 		}
 	}
 
+	if reqErr := undeclaredInputError(ctx, id, result.InputRequests); reqErr != nil {
+		return nil, reqErr
+	}
+
 	return result, nil
 }
 
@@ -2462,6 +2466,10 @@ func (s *MCPServer) handleToolCall(
 			code: mcp.INTERNAL_ERROR,
 			err:  noResultError("tool", request.Params.Name),
 		}
+	}
+
+	if reqErr := undeclaredInputError(ctx, id, result.InputRequests); reqErr != nil {
+		return nil, reqErr
 	}
 
 	// Validate the tool's StructuredContent against its declared output
