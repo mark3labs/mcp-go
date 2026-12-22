@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
 	"reflect"
 
@@ -60,31 +61,36 @@ func (s *MCPServer) decorateResponse(
 	return response
 }
 
-// decorateResult stamps the modern result metadata onto a result value.
+// decorateResult stamps the modern result metadata onto a copy of the result.
 //
-// The generated dispatcher stores results by value, so the value is copied
-// into an addressable location before the pointer-receiver decoration
-// interfaces are applied.
+// The generated dispatcher stores results by value or by pointer. An
+// addressable copy allows pointer-receiver decoration methods to be applied
+// without modifying results reused by handlers.
 func (s *MCPServer) decorateResult(result any, method mcp.MCPMethod) (any, bool) {
 	value := reflect.ValueOf(result)
 	if !value.IsValid() {
 		return nil, false
 	}
 
-	// Work on an addressable copy so that pointer-receiver methods promoted
-	// from the embedded mcp.Result are reachable.
 	byValue := value.Kind() != reflect.Pointer
-	pointer := value
-	if byValue {
-		pointer = reflect.New(value.Type())
-		pointer.Elem().Set(value)
-	} else if value.IsNil() {
-		return nil, false
+	if !byValue {
+		if value.IsNil() {
+			return nil, false
+		}
+		value = value.Elem()
 	}
+	pointer := reflect.New(value.Type())
+	pointer.Elem().Set(value)
 
 	metadata, ok := reflect.TypeAssert[mcp.ResultMetadata](pointer)
 	if !ok {
 		return nil, false
+	}
+
+	if meta := metadata.GetResultMeta(); meta != nil {
+		cloned := *meta
+		cloned.AdditionalFields = maps.Clone(meta.AdditionalFields)
+		metadata.SetResultMeta(&cloned)
 	}
 
 	// resultType is required from 2026-07-28 onward. A handler that already
@@ -108,7 +114,7 @@ func (s *MCPServer) decorateResult(result any, method mcp.MCPMethod) (any, bool)
 	if byValue {
 		return pointer.Elem().Interface(), true
 	}
-	return result, true
+	return pointer.Interface(), true
 }
 
 // cacheHintsFor returns the caching hints configured for the given method,
