@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sync"
+	"sync/atomic"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
@@ -24,11 +25,18 @@ type InProcessTransport struct {
 
 	onNotification func(mcp.JSONRPCNotification)
 	notifyMu       sync.RWMutex
-	started        bool
-	starting       bool
-	startDone      chan struct{}
-	closed         bool
-	startedMu      sync.Mutex
+	// flushRequests asks forwardNotifications to deliver what is queued and
+	// close the channel it receives.
+	flushRequests chan chan struct{}
+	// handlerCalls counts the starts and ends of notification handler calls,
+	// so it is odd while one runs.
+	handlerCalls atomic.Uint64
+
+	started   bool
+	starting  bool
+	startDone chan struct{}
+	closed    bool
+	startedMu sync.Mutex
 
 	done      chan struct{}
 	closeOnce sync.Once
@@ -55,18 +63,15 @@ func WithRootsHandler(handler server.RootsHandler) InProcessOption {
 }
 
 func NewInProcessTransport(server *server.MCPServer) *InProcessTransport {
-	return &InProcessTransport{
-		server:    server,
-		sessionID: server.GenerateInProcessSessionID(),
-		done:      make(chan struct{}),
-	}
+	return NewInProcessTransportWithOptions(server)
 }
 
 func NewInProcessTransportWithOptions(server *server.MCPServer, opts ...InProcessOption) *InProcessTransport {
 	t := &InProcessTransport{
-		server:    server,
-		sessionID: server.GenerateInProcessSessionID(),
-		done:      make(chan struct{}),
+		server:        server,
+		sessionID:     server.GenerateInProcessSessionID(),
+		flushRequests: make(chan chan struct{}),
+		done:          make(chan struct{}),
 	}
 
 	for _, opt := range opts {
@@ -145,34 +150,64 @@ func (c *InProcessTransport) forwardNotifications() {
 				return
 			}
 			c.deliverNotification(notification)
+		case flushed := <-c.flushRequests:
+			// Deliver only what is queued now, so later notifications can't
+			// hold the response back.
+			for n := len(notifications); n > 0; n-- {
+				select {
+				case <-c.done:
+					return
+				case notification := <-notifications:
+					c.deliverNotification(notification)
+				default:
+				}
+			}
+			close(flushed)
 		}
 	}
 }
 
+// deliverNotification runs only on the forwardNotifications goroutine, so
+// the handler is never called concurrently.
 func (c *InProcessTransport) deliverNotification(notification mcp.JSONRPCNotification) {
-	select {
-	case <-c.done:
-		return
-	default:
-	}
 	c.notifyMu.RLock()
 	handler := c.onNotification
 	c.notifyMu.RUnlock()
 	if handler != nil {
+		c.handlerCalls.Add(1)
 		handler(notification)
+		c.handlerCalls.Add(1)
 	}
 }
 
-// handleMessage passes msg to the server under session. Notifications the
-// server sends while handling it reach the client handler before this
-// returns, unless ctx ends first.
-func (c *InProcessTransport) handleMessage(ctx context.Context, session *server.InProcessSession, msg []byte) mcp.JSONRPCMessage {
-	if session == nil {
-		return c.server.HandleMessage(ctx, msg)
+// flushNotifications returns once the notifications queued before the call
+// have been delivered, when ctx is done, or when the transport is closed.
+// callsAtStart is the value of handlerCalls when the request started. If the
+// handler call that was running then is still running, it may be waiting for
+// this very request, so flushNotifications does not wait for it.
+func (c *InProcessTransport) flushNotifications(ctx context.Context, callsAtStart uint64) {
+	if callsAtStart%2 == 1 && c.handlerCalls.Load() == callsAtStart {
+		return
 	}
-	ctx, end := session.RequestContext(c.server.WithContext(ctx, session), c.deliverNotification)
-	defer end()
-	return c.server.HandleMessage(ctx, msg)
+	c.startedMu.Lock()
+	started := c.started
+	c.startedMu.Unlock()
+	if !started {
+		return
+	}
+	flushed := make(chan struct{})
+	select {
+	case c.flushRequests <- flushed:
+	case <-ctx.Done():
+		return
+	case <-c.done:
+		return
+	}
+	select {
+	case <-flushed:
+	case <-ctx.Done():
+	case <-c.done:
+	}
 }
 
 // sessionForSend reports whether the transport is closed and returns the
@@ -195,6 +230,11 @@ func (c *InProcessTransport) sessionForSend() (*server.InProcessSession, error) 
 	return c.pendingSession, nil
 }
 
+// SendRequest handles the request on the server and returns its response. The
+// notifications that were queued with the request's context are delivered to
+// the notification handler first, unless ctx ends before that, or the request
+// starts and ends while one call of the handler is running, as a request does
+// that the handler itself makes.
 func (c *InProcessTransport) SendRequest(ctx context.Context, request JSONRPCRequest) (*JSONRPCResponse, error) {
 	session, err := c.sessionForSend()
 	if err != nil {
@@ -207,7 +247,17 @@ func (c *InProcessTransport) SendRequest(ctx context.Context, request JSONRPCReq
 	}
 	requestBytes = append(requestBytes, '\n')
 
-	respMessage := c.handleMessage(ctx, session, requestBytes)
+	// Add session to context if available
+	notified := func() bool { return false }
+	if session != nil {
+		ctx, notified = session.TrackNotifications(c.server.WithContext(ctx, session))
+	}
+
+	callsAtStart := c.handlerCalls.Load()
+	respMessage := c.server.HandleMessage(ctx, requestBytes)
+	if notified() {
+		c.flushNotifications(ctx, callsAtStart)
+	}
 	respByte, err := json.Marshal(respMessage)
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal response message: %w", err)
@@ -232,21 +282,19 @@ func (c *InProcessTransport) SendNotification(ctx context.Context, notification 
 		return fmt.Errorf("failed to marshal notification: %w", err)
 	}
 	notificationBytes = append(notificationBytes, '\n')
-	c.handleMessage(ctx, session, notificationBytes)
+	if session != nil {
+		ctx = c.server.WithContext(ctx, session)
+	}
+	c.server.HandleMessage(ctx, notificationBytes)
 
 	return nil
 }
 
-// SetNotificationHandler sets the handler for server notifications. A
-// notification sent while the server handles a client message is passed to
-// the handler on a goroutine that belongs to that message, so the handler can
-// run on several goroutines at once and must guard any state it shares. The
-// notifications of one message are delivered one at a time in the order they
-// were sent. The handler may send for the same message, for example through a
-// server it shares with the transport: that notification is delivered after
-// the handler returns, so the handler must not wait for it. The message's
-// send returns once the handler has returned for its notifications or its
-// context is done, whichever comes first.
+// SetNotificationHandler sets the function that receives notifications from
+// the server. It is called for one notification at a time, in the order they
+// were queued, also when requests run concurrently. While it runs, later
+// notifications wait in a queue of limited size; once that is full, sending
+// another one fails with server.ErrNotificationChannelBlocked.
 func (c *InProcessTransport) SetNotificationHandler(handler func(notification mcp.JSONRPCNotification)) {
 	c.notifyMu.Lock()
 	defer c.notifyMu.Unlock()

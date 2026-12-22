@@ -2,7 +2,9 @@ package client
 
 import (
 	"context"
+	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -238,6 +240,201 @@ func TestInProcessClient_BlockedNotificationHandlerDoesNotOutliveContext(t *test
 	case <-handled:
 	case <-time.After(5 * time.Second):
 		t.Fatal("the notification handler did not finish")
+	}
+}
+
+func TestInProcessClient_NotificationHandlerIsNotCalledConcurrently(t *testing.T) {
+	const calls, each = 8, 5
+	s := server.NewMCPServer("test", "1")
+	s.AddTool(mcp.NewTool("work"), func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		for i := range each {
+			err := server.ServerFromContext(ctx).SendNotificationToClient(ctx, string(mcp.MethodNotificationProgress), map[string]any{"progressToken": req.GetInt("call", -1), "progress": i})
+			if err != nil {
+				return nil, err
+			}
+		}
+		return mcp.NewToolResultText("done"), nil
+	})
+	c := startInProcessOrderClient(t, s)
+
+	var running atomic.Int32
+	var overlapped atomic.Bool
+	handled := make(chan map[string]any, calls*each)
+	c.OnNotification(func(n mcp.JSONRPCNotification) {
+		if running.Add(1) != 1 {
+			overlapped.Store(true)
+		}
+		time.Sleep(time.Millisecond)
+		running.Add(-1)
+		handled <- n.Params.AdditionalFields
+	})
+
+	errs := make(chan error, calls)
+	for call := range calls {
+		go func() {
+			req := mcp.CallToolRequest{}
+			req.Params.Name = "work"
+			req.Params.Arguments = map[string]any{"call": call}
+			_, err := c.CallTool(t.Context(), req)
+			errs <- err
+		}()
+	}
+	for range calls {
+		require.NoError(t, <-errs)
+	}
+	next := make(map[any]int)
+	for range calls * each {
+		select {
+		case n := <-handled:
+			token := n["progressToken"]
+			require.Equal(t, next[token], n["progress"], "call %v", token)
+			next[token]++
+		case <-time.After(5 * time.Second):
+			t.Fatal("not every notification was delivered")
+		}
+	}
+	require.False(t, overlapped.Load(), "the handler ran on two goroutines at once")
+}
+
+func TestInProcessClient_SlowNotificationHandlerIsBounded(t *testing.T) {
+	const sends = 1000
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseHandler := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(releaseHandler)
+
+	s := server.NewMCPServer("test", "1")
+	refused := make(chan int, 1)
+	s.AddTool(mcp.NewTool("work"), func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		send := func() error {
+			return server.ServerFromContext(ctx).SendNotificationToClient(ctx, "notifications/test", nil)
+		}
+		if err := send(); err != nil {
+			return nil, err
+		}
+		<-entered
+		count := 0
+		for range sends {
+			if err := send(); errors.Is(err, server.ErrNotificationChannelBlocked) {
+				count++
+			}
+		}
+		refused <- count
+		return mcp.NewToolResultText("done"), nil
+	})
+	c := startInProcessOrderClient(t, s)
+
+	var delivered atomic.Int32
+	c.OnNotification(func(mcp.JSONRPCNotification) {
+		if delivered.Add(1) == 1 {
+			close(entered)
+			<-release
+		}
+	})
+
+	called := make(chan error, 1)
+	go func() {
+		req := mcp.CallToolRequest{}
+		req.Params.Name = "work"
+		_, err := c.CallTool(t.Context(), req)
+		called <- err
+	}()
+
+	var count int
+	select {
+	case count = <-refused:
+	case <-time.After(5 * time.Second):
+		t.Fatal("sending waited for the blocked handler")
+	}
+	require.Positive(t, count, "the queue grew without a bound")
+	select {
+	case err := <-called:
+		t.Fatalf("CallTool returned before its notifications were delivered: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	releaseHandler()
+	select {
+	case err := <-called:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("CallTool did not return")
+	}
+	require.Equal(t, int32(1+sends-count), delivered.Load())
+}
+
+func TestInProcessClient_NotificationHandlerCanCallToolThatNotifies(t *testing.T) {
+	notify := func(ctx context.Context, method string) (*mcp.CallToolResult, error) {
+		return mcp.NewToolResultText("done"), server.ServerFromContext(ctx).SendNotificationToClient(ctx, method, nil)
+	}
+	s := server.NewMCPServer("test", "1")
+	s.AddTool(mcp.NewTool("outer"), func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return notify(ctx, "notifications/outer")
+	})
+	s.AddTool(mcp.NewTool("inner"), func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return notify(ctx, "notifications/inner")
+	})
+	c := startInProcessOrderClient(t, s)
+
+	got := make(chan string, 4)
+	c.OnNotification(func(n mcp.JSONRPCNotification) {
+		if n.Method == "notifications/outer" {
+			req := mcp.CallToolRequest{}
+			req.Params.Name = "inner"
+			if _, err := c.CallTool(context.WithoutCancel(t.Context()), req); err != nil {
+				got <- err.Error()
+			}
+		}
+		got <- n.Method
+	})
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		callTool(t, c, "outer")
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("a tool call made by the notification handler never returned")
+	}
+	for _, want := range []string{"notifications/outer", "notifications/inner"} {
+		select {
+		case method := <-got:
+			require.Equal(t, want, method)
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%s was not delivered", want)
+		}
+	}
+}
+
+func TestInProcessClient_CloseReleasesRequestWaitingForHandler(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	s := server.NewMCPServer("test", "1")
+	s.AddTool(mcp.NewTool("work"), func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return mcp.NewToolResultText("done"), server.ServerFromContext(ctx).SendNotificationToClient(ctx, "notifications/test", nil)
+	})
+	c := startInProcessOrderClient(t, s)
+	c.OnNotification(func(mcp.JSONRPCNotification) {
+		close(entered)
+		<-release
+	})
+
+	called := make(chan struct{})
+	go func() {
+		defer close(called)
+		req := mcp.CallToolRequest{}
+		req.Params.Name = "work"
+		_, _ = c.CallTool(t.Context(), req)
+	}()
+	<-entered
+	require.NoError(t, c.Close())
+	select {
+	case <-called:
+	case <-time.After(5 * time.Second):
+		t.Fatal("CallTool kept waiting for the handler after Close")
 	}
 }
 

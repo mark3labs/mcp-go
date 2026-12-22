@@ -395,11 +395,11 @@ func (s *MCPServer) sendNotificationCore(
 	if scoped, ok := ctx.Value(requestScopedSSEKey{}).(*requestScopedSSE); ok && scoped.session == session && scoped.trySendNotification(ctx, notification) {
 		return nil
 	}
-	if r, ok := ctx.Value(inProcessRequestKey{}).(*inProcessRequest); ok && r.session == session && r.tryDeliver(notification) {
-		return nil
-	}
 	select {
 	case session.NotificationChannel() <- notification:
+		if tracker, ok := ctx.Value(notificationTrackerKey{}).(*notificationTracker); ok && tracker.session == session {
+			tracker.queued.Store(true)
+		}
 		return nil
 	default:
 		// Channel is blocked, if there's an error hook, use it

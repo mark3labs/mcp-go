@@ -269,13 +269,6 @@ func (c *Client) Close() error {
 // OnNotification registers a handler function to be called when notifications are received.
 // Multiple handlers can be registered and will be called in the order they were added.
 // Handlers registered during dispatch receive subsequent notifications.
-// Notifications from concurrent requests can reach the handlers on several
-// goroutines at once, so handlers must guard any state they share. With the
-// in-process transport, the notifications of one request are delivered one at
-// a time in the order they were sent, so a handler must not wait for a later
-// notification of the same request: it is delivered after the handler returns.
-// Such a request returns once the handlers have returned for its
-// notifications or its context is done, whichever comes first.
 func (c *Client) OnNotification(
 	handler func(notification mcp.JSONRPCNotification),
 ) {
