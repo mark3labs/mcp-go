@@ -226,8 +226,8 @@ func TestServerMetaPropagator_ExtractsInboundTraceparent(t *testing.T) {
 	require.NotNil(t, resp)
 
 	spans := since()
-	serverSpan := findSpan(spans, "mcp.tools/call")
-	require.NotNil(t, serverSpan, "server must produce mcp.tools/call span")
+	serverSpan := findSpan(spans, "tools/call echo")
+	require.NotNil(t, serverSpan, "server must produce tools/call echo span")
 
 	assert.Equal(t, clientSpan.SpanContext().TraceID(), serverSpan.SpanContext().TraceID(),
 		"server span must join the trace from _meta.traceparent")
@@ -256,8 +256,8 @@ func TestServerMetaPropagator_RoundTrip(t *testing.T) {
 	require.NoError(t, err)
 
 	spans := since()
-	serverSpan := findSpan(spans, "mcp.tools/call")
-	require.NotNil(t, serverSpan, "server must produce mcp.tools/call span")
+	serverSpan := findSpan(spans, "tools/call echo")
+	require.NotNil(t, serverSpan, "server must produce tools/call echo span")
 
 	assert.Equal(t, parentSpan.SpanContext().TraceID(), serverSpan.SpanContext().TraceID(),
 		"server span must join the client trace propagated through _meta")

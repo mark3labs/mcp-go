@@ -18,17 +18,20 @@ the W3C `TraceContext` propagator. Use `WithServerTracingPropagator` /
 
 Spans:
 
-| Span name      | Kind     | Where             |
-| -------------- | -------- | ----------------- |
-| `mcp.<method>` | Server   | dispatcher        |
-| `mcp.<method>` | Client   | outgoing requests |
-| `tool.<name>`  | Internal | tool handler      |
+| Span name             | Kind     | Where             |
+| --------------------- | -------- | ----------------- |
+| `<method> <target>`   | Server   | dispatcher        |
+| `<method> <target>`   | Client   | outgoing requests |
+| `tool.<name>`         | Internal | tool handler      |
+
+`<target>` is the tool name for `tools/call` and the prompt name for
+`prompts/get`. Methods without a tool or prompt target use `<method>` alone.
 
 Attributes (string-valued):
 
 | Attribute              | Where                                  |
 | ---------------------- | -------------------------------------- |
-| `mcp.method.name`       | `mcp.<method>` request spans            |
+| `mcp.method.name`       | request spans                          |
 | `gen_ai.tool.name`      | `tools/call` requests and tool handlers |
 | `mcp.session.id`        | server request spans                   |
 | `mcp.protocol.version`  | server request spans                   |

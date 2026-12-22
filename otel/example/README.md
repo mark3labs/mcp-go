@@ -7,10 +7,10 @@ through the `github.com/mark3labs/mcp-go/otel` submodule.
 
 - `otel.WithServerTracing(tracer)` installs an OpenTelemetry-backed tracer on
   the server plus a W3C TraceContext propagator. The server emits
-  `mcp.<method>` server spans for every dispatched JSON-RPC method, plus a
+  `<method> <target>` server spans for every dispatched JSON-RPC method, plus a
   `tool.<name>` child span around each tool invocation.
 - `otel.WithClientTracing(tracer)` installs the same on the client. Outgoing
-  spans are `mcp.<method>` client-kind, and the client injects W3C
+  spans are `<method> <target>` client-kind, and the client injects W3C
   `traceparent` into the request headers.
 - The streamable-HTTP transport carries the `traceparent` header so the
   server middleware extracts it and the server span chains as a child of the
@@ -41,7 +41,7 @@ See <https://opentelemetry.io/docs/languages/go/exporters/>.
 
 | Attribute              | Where                                  | Description                         |
 | ---------------------- | -------------------------------------- | ----------------------------------- |
-| `mcp.method.name`       | `mcp.<method>` request spans            | JSON-RPC method name                |
+| `mcp.method.name`       | request spans                          | JSON-RPC method name                |
 | `gen_ai.tool.name`      | `tools/call` requests and tool handlers | tool being invoked                  |
 | `mcp.session.id`        | server request spans                   | client session ID, when available   |
 | `mcp.protocol.version`  | server request spans                   | `Mcp-Protocol-Version` header value |

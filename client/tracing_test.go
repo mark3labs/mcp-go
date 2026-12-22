@@ -88,8 +88,8 @@ func TestWithTracer_EmitsClientSpan(t *testing.T) {
 
 	// The server speaks protocol version 2026-07-28, so the connection is
 	// established with server/discover rather than the initialize handshake.
-	assert.Contains(t, tr.spans, "mcp."+string(mcp.MethodServerDiscover))
-	assert.Contains(t, tr.spans, "mcp.tools/call")
+	assert.Contains(t, tr.spans, string(mcp.MethodServerDiscover))
+	assert.Contains(t, tr.spans, "tools/call echo")
 }
 
 func TestWithPropagator_InjectsHeaders(t *testing.T) {

@@ -17,9 +17,10 @@ const (
 )
 
 // WithTracer installs a tracer on the client. The tracer starts a client-kind
-// span around every outgoing JSON-RPC method ("mcp.<method>"). For end-to-end
-// propagation install a Propagator with WithPropagator as well. A nil tracer
-// is treated as a no-op.
+// span around every outgoing JSON-RPC method named "<method> <target>", where
+// target is the tool or prompt name when the method has one; the span name is
+// only <method> when there is no target. For end-to-end propagation install a
+// Propagator with WithPropagator as well. A nil tracer is treated as a no-op.
 func WithTracer(tracer tracing.Tracer) ClientOption {
 	if tracer == nil {
 		tracer = tracing.NoopTracer()
@@ -61,11 +62,35 @@ func (c *Client) injectMeta(ctx context.Context, meta *mcp.Meta) *mcp.Meta {
 	return p.InjectMeta(ctx, meta)
 }
 
+func requestTarget(method string, params any) string {
+	switch method {
+	case string(mcp.MethodToolsCall):
+		switch p := params.(type) {
+		case mcp.CallToolParams:
+			return p.Name
+		case *mcp.CallToolParams:
+			if p != nil {
+				return p.Name
+			}
+		}
+	case string(mcp.MethodPromptsGet):
+		switch p := params.(type) {
+		case mcp.GetPromptParams:
+			return p.Name
+		case *mcp.GetPromptParams:
+			if p != nil {
+				return p.Name
+			}
+		}
+	}
+	return ""
+}
+
 func (c *Client) startSendSpan(
 	ctx context.Context,
 	method string,
 	header http.Header,
-	toolName string,
+	target string,
 ) (context.Context, http.Header, tracing.Span) {
 	tracer := c.tracer
 	if tracer == nil {
@@ -81,9 +106,9 @@ func (c *Client) startSendSpan(
 		tracing.String(attrMethod, method),
 	}
 	if method == string(mcp.MethodToolsCall) {
-		attributes = append(attributes, tracing.String(attrGenAIToolName, toolName))
+		attributes = append(attributes, tracing.String(attrGenAIToolName, target))
 	}
-	ctx, span := tracer.Start(ctx, "mcp."+method, tracing.SpanKindClient, attributes...)
+	ctx, span := tracer.Start(ctx, messageSpanName(method, target), tracing.SpanKindClient, attributes...)
 
 	if header == nil {
 		header = make(http.Header)
@@ -93,6 +118,13 @@ func (c *Client) startSendSpan(
 	propagator.Inject(ctx, header)
 
 	return ctx, header, span
+}
+
+func messageSpanName(method, target string) string {
+	if target == "" {
+		return method
+	}
+	return method + " " + target
 }
 
 func endSendSpan(span tracing.Span, err error) {

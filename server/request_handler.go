@@ -219,7 +219,7 @@ func (s *MCPServer) handleMessage(
 		ctx = s.extractMeta(ctx, baseMessage.Params.Meta)
 	}
 
-	ctx, endSpan := s.startMessageSpan(ctx, headers, string(baseMessage.Method))
+	ctx, endSpan := s.startMessageSpan(ctx, headers, string(baseMessage.Method), messageTarget(baseMessage.Method, message))
 	defer func() { endSpan(resp) }()
 
 	endLog := s.startMessageLog(ctx, headers, string(baseMessage.Method))
