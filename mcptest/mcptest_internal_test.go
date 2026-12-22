@@ -9,6 +9,7 @@ import (
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -92,8 +93,13 @@ func TestCloseStopsStartThatHasNotBegun(t *testing.T) {
 		defer close(closed)
 		srv.Close()
 	}()
-	time.Sleep(20 * time.Millisecond)
+	closing := assert.Eventually(t, func() bool {
+		srv.mu.Lock()
+		defer srv.mu.Unlock()
+		return srv.closing
+	}, 5*time.Second, time.Millisecond)
 	srv.lifecycleMu.Unlock()
+	require.True(t, closing, "Close did not record that it was called")
 
 	select {
 	case <-closed:
