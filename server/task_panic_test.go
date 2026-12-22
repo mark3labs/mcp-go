@@ -59,6 +59,36 @@ func TestExecuteTaskTool_PanicRecovery(t *testing.T) {
 	s.tasksMu.RUnlock()
 }
 
+// TestRegularToolAsTask_PanicRecovery verifies that a panicking regular tool
+// called as a task fails the task instead of crashing the process.
+func TestRegularToolAsTask_PanicRecovery(t *testing.T) {
+	s := NewMCPServer("test", "1.0.0", WithTaskCapabilities(true, true, true))
+	s.AddTool(
+		mcp.NewTool("panic-tool", mcp.WithTaskSupport(mcp.TaskSupportOptional)),
+		func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			panic("deliberate panic in tool handler")
+		},
+	)
+	ctx := t.Context()
+
+	callResult, callErr := s.handleToolCall(ctx, 1, mcp.CallToolRequest{
+		Params: mcp.CallToolParams{Name: "panic-tool", Task: &mcp.TaskParams{}},
+	})
+	require.Nil(t, callErr)
+	created, ok := callResult.(*mcp.CreateTaskResult)
+	require.True(t, ok)
+
+	_, resultErr := s.handleTaskResult(ctx, 2, mcp.TaskResultRequest{
+		Params: mcp.TaskResultParams{TaskId: created.Task.TaskId},
+	})
+	require.NotNil(t, resultErr)
+
+	task, _, err := s.getTask(ctx, created.Task.TaskId)
+	require.NoError(t, err)
+	assert.Equal(t, mcp.TaskStatusFailed, task.Status)
+	assert.Contains(t, task.StatusMessage, "deliberate panic in tool handler")
+}
+
 // TestScheduleTaskCleanup_GoroutinesExitAfterTTL verifies that cleanup goroutines exit
 // after their TTL expires and do not leak.
 func TestScheduleTaskCleanup_GoroutinesExitAfterTTL(t *testing.T) {

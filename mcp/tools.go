@@ -291,11 +291,11 @@ func parseRawInt(rawVal json.RawMessage, value float64) (n int, ok, outOfRange b
 	if err == nil {
 		return i, float64(i) == value, false
 	}
-	if errors.Is(err, strconv.ErrRange) {
+	if !strings.ContainsAny(s, ".eE") {
 		f, ferr := strconv.ParseFloat(s, 64)
-		return 0, false, ferr == nil && f == value
+		return 0, false, errors.Is(err, strconv.ErrRange) && ferr == nil && f == value
 	}
-	if len(s) > 64 || !strings.ContainsAny(s, ".eE") {
+	if len(s) > 64 {
 		return 0, false, false
 	}
 	f, err := strconv.ParseFloat(s, 64)
@@ -313,6 +313,24 @@ func parseRawInt(rawVal json.RawMessage, value float64) (n int, ok, outOfRange b
 	return i, true, false
 }
 
+// floatToInt converts a float argument the way int(v) does, truncating
+// toward zero, but reports false for values int cannot hold. Converting
+// those directly is implementation-defined in Go: on amd64 a count of 1e30
+// from a client silently became math.MinInt instead of an error or the
+// caller's default. The upper bound is exclusive because float64(math.MaxInt)
+// rounds up to 2^63, which no int holds; exact raw JSON integers at the
+// boundary still arrive through parseRawInt before this is consulted.
+func floatToInt(v float64) (int, bool) {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0, false
+	}
+	n := math.Trunc(v)
+	if n < float64(math.MinInt) || n >= math.Ldexp(1, strconv.IntSize-1) {
+		return 0, false
+	}
+	return int(n), true
+}
+
 // GetInt returns an int argument by key, or the default value if not found
 func (r CallToolRequest) GetInt(key string, defaultValue int) int {
 	args := r.GetArguments()
@@ -328,8 +346,8 @@ func (r CallToolRequest) GetInt(key string, defaultValue int) int {
 			if outOfRange {
 				break
 			}
-			if i, ok := checkedSignedInteger(v, strconv.IntSize); ok {
-				return int(i)
+			if i, ok := floatToInt(v); ok {
+				return i
 			}
 		case string:
 			if i, err := strconv.Atoi(v); err == nil {
@@ -353,8 +371,8 @@ func (r CallToolRequest) RequireInt(key string) (int, error) {
 				return i, nil
 			}
 			if !outOfRange {
-				if i, ok := checkedSignedInteger(v, strconv.IntSize); ok {
-					return int(i), nil
+				if i, ok := floatToInt(v); ok {
+					return i, nil
 				}
 			}
 			return 0, fmt.Errorf("argument %q cannot be converted to int", key)
@@ -522,8 +540,8 @@ func (r CallToolRequest) GetIntSlice(key string, defaultValue []int) []int {
 							continue
 						}
 					}
-					if n, ok := checkedSignedInteger(num, strconv.IntSize); ok {
-						result = append(result, int(n))
+					if converted, ok := floatToInt(num); ok {
+						result = append(result, converted)
 					}
 				case string:
 					if i, err := strconv.Atoi(num); err == nil {
@@ -563,11 +581,11 @@ func (r CallToolRequest) RequireIntSlice(key string) ([]int, error) {
 							return nil, fmt.Errorf("item %d in argument %q cannot be converted to int", i, key)
 						}
 					}
-					n, ok := checkedSignedInteger(num, strconv.IntSize)
+					converted, ok := floatToInt(num)
 					if !ok {
 						return nil, fmt.Errorf("item %d in argument %q cannot be converted to int", i, key)
 					}
-					result = append(result, int(n))
+					result = append(result, converted)
 				case string:
 					if n, err := strconv.Atoi(num); err == nil {
 						result = append(result, n)
@@ -920,6 +938,36 @@ func (t Tool) MarshalJSON() ([]byte, error) {
 	}
 
 	return json.Marshal(m)
+}
+
+// InputSchemaJSON returns the tool's input schema as it appears on the wire,
+// whether it was set with InputSchema or RawInputSchema. It is useful for
+// passing an MCP tool's schema on to another API, such as an LLM's tool
+// definitions.
+func (t Tool) InputSchemaJSON() (json.RawMessage, error) {
+	if t.RawInputSchema != nil {
+		if ToolArgumentsSchema(t.InputSchema).hasStructuredKeywords() {
+			return nil, fmt.Errorf("tool %s has both InputSchema and RawInputSchema set: %w", t.Name, errToolSchemaConflict)
+		}
+		return slices.Clone(t.RawInputSchema), nil
+	}
+	return json.Marshal(t.InputSchema)
+}
+
+// OutputSchemaJSON returns the tool's output schema as it appears on the
+// wire, whether it was set with OutputSchema or RawOutputSchema, or nil when
+// the tool declares none.
+func (t Tool) OutputSchemaJSON() (json.RawMessage, error) {
+	if t.RawOutputSchema != nil {
+		if ToolArgumentsSchema(t.OutputSchema).hasStructuredKeywords() {
+			return nil, fmt.Errorf("tool %s has both OutputSchema and RawOutputSchema set: %w", t.Name, errToolSchemaConflict)
+		}
+		return slices.Clone(t.RawOutputSchema), nil
+	}
+	if t.OutputSchema.Type == "" && t.OutputSchema.Types == nil {
+		return nil, nil
+	}
+	return json.Marshal(t.OutputSchema)
 }
 
 // ToolArgumentsSchema represents a JSON Schema for tool arguments.

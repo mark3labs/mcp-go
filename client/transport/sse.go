@@ -19,6 +19,8 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 )
 
+var ErrSSEStreamClosed = errors.New("SSE stream closed before a response was received")
+
 // SSE implements the transport layer of the MCP protocol using Server-Sent Events (SSE).
 // It maintains a persistent HTTP connection to receive server-pushed events
 // while sending requests over regular HTTP POST calls. The client handles
@@ -50,6 +52,10 @@ type SSE struct {
 
 	started          atomic.Bool
 	closed           atomic.Bool
+	streamEnded      atomic.Bool
+	streamGen        atomic.Uint64
+	streamCtx        context.Context
+	streamCancel     context.CancelCauseFunc
 	cancelSSEStream  context.CancelFunc
 	protocolVersion  atomic.Value // string
 	onConnectionLost func(error)
@@ -337,7 +343,17 @@ func (c *SSE) start(ctx context.Context) error {
 		return fmt.Errorf("unexpected status code: %d", resp.StatusCode)
 	}
 
-	go c.readSSE(resp.Body, endpointChan, endpointOnce)
+	streamCtx, streamCancel := context.WithCancelCause(context.Background())
+	c.mu.Lock()
+	gen := c.streamGen.Add(1)
+	c.streamEnded.Store(false)
+	if c.streamCancel != nil {
+		c.streamCancel(ErrSSEStreamClosed)
+	}
+	c.streamCtx = streamCtx
+	c.streamCancel = streamCancel
+	c.mu.Unlock()
+	go c.readSSEGen(resp.Body, gen, endpointChan, endpointOnce)
 
 	// Wait for the endpoint to be received
 	endpointTimeout := c.endpointTimeout
@@ -382,10 +398,15 @@ func (c *SSE) start(ctx context.Context) error {
 // readSSE continuously reads the SSE stream and processes events.
 // It runs until the connection is closed or an error occurs.
 func (c *SSE) readSSE(reader io.ReadCloser, endpointChan chan struct{}, endpointOnce *sync.Once) {
+	c.readSSEGen(reader, c.streamGen.Load(), endpointChan, endpointOnce)
+}
+
+func (c *SSE) readSSEGen(reader io.ReadCloser, gen uint64, endpointChan chan struct{}, endpointOnce *sync.Once) {
 	defer reader.Close()
 
-	br := bufio.NewReader(reader)
-	var event, data string
+	br := bufio.NewReader(newBOMStripReader(reader))
+	var event string
+	var data sseData
 
 	// end handles the stream ending with err.
 	end := func(err error) {
@@ -396,15 +417,17 @@ func (c *SSE) readSSE(reader io.ReadCloser, endpointChan chan struct{}, endpoint
 			return
 		}
 		if err == io.EOF {
-			// Process any pending event before exit
-			if data != "" {
-				// If no event type is specified, use empty string (default event type)
+			// Process any non-empty pending event before exit (preserving
+			// existing EOF behavior without dispatching unterminated empty data:).
+			if data.value != "" {
+				// If no event type is specified, use "message" (default event type)
 				if event == "" {
 					event = "message"
 				}
-				c.handleSSEEvent(event, data, endpointChan, endpointOnce)
+				c.handleSSEEvent(event, data.value, endpointChan, endpointOnce)
 			}
 		}
+		c.endStream(gen, err)
 		c.connectionLostMu.RLock()
 		handler := c.onConnectionLost
 		c.connectionLostMu.RUnlock()
@@ -429,13 +452,13 @@ func (c *SSE) readSSE(reader io.ReadCloser, endpointChan chan struct{}, endpoint
 		line = strings.TrimRight(line, "\r\n")
 		if line == "" {
 			// Empty line means end of event
-			if data != "" {
-				// If no event type is specified, use empty string (default event type)
+			if data.seen {
+				// If no event type is specified, use "message" (default event type)
 				if event == "" {
 					event = "message"
 				}
-				c.handleSSEEvent(event, data, endpointChan, endpointOnce)
-				data = ""
+				c.handleSSEEvent(event, data.value, endpointChan, endpointOnce)
+				data = sseData{}
 			}
 			// The event type resets on every dispatch, even one with no
 			// data, so it cannot leak into the next event.
@@ -446,10 +469,10 @@ func (c *SSE) readSSE(reader io.ReadCloser, endpointChan chan struct{}, endpoint
 		field, value, _ := strings.Cut(line, ":")
 		switch field {
 		case "event":
-			event = strings.TrimSpace(value)
+			event = strings.TrimPrefix(value, " ")
 		case "data":
-			data = appendSSEData(data, value)
-			if c.maxMessageBytes > 0 && int64(len(data)) > c.maxMessageBytes {
+			data.append(value)
+			if c.maxMessageBytes > 0 && int64(len(data.value)) > c.maxMessageBytes {
 				end(ErrMessageTooLarge)
 				return
 			}
@@ -457,22 +480,29 @@ func (c *SSE) readSSE(reader io.ReadCloser, endpointChan chan struct{}, endpoint
 	}
 }
 
-// appendSSEData joins the value of an SSE "data:" field onto any data already
-// accumulated for the current event. Per the Server-Sent Events specification,
-// a single event may carry multiple "data:" lines and they must be
-// concatenated with a newline. The previous implementation overwrote the
-// buffer on every line, silently truncating multi-line payloads to their final
-// line and corrupting JSON-RPC messages that span more than one data line.
-//
-// Only a single optional leading space after "data:" is removed, as the spec
-// requires; any other leading or trailing whitespace in the value is
-// significant and preserved.
-func appendSSEData(existing, line string) string {
+// sseData accumulates one event. Keep a single data field as-is and only
+// allocate a builder when a second field arrives.
+type sseData struct {
+	value string
+	multi strings.Builder
+	seen  bool // An empty first field still contributes a newline before the next.
+}
+
+func (d *sseData) append(line string) {
+	// Only one optional space after "data:" is insignificant.
 	value := strings.TrimPrefix(line, " ")
-	if existing == "" {
-		return value
+	if !d.seen {
+		d.value = value
+		d.seen = true
+		return
 	}
-	return existing + "\n" + value
+	if d.multi.Len() == 0 {
+		d.multi.Grow(len(d.value) + 1 + len(value))
+		d.multi.WriteString(d.value)
+	}
+	d.multi.WriteByte('\n')
+	d.multi.WriteString(value)
+	d.value = d.multi.String()
 }
 
 // handleSSEEvent processes SSE events based on their type.
@@ -480,6 +510,10 @@ func appendSSEData(existing, line string) string {
 func (c *SSE) handleSSEEvent(event, data string, endpointChan chan struct{}, endpointOnce *sync.Once) {
 	switch event {
 	case "endpoint":
+		if data == "" {
+			c.logger.Error("Endpoint event has no URI")
+			return
+		}
 		endpoint, err := c.baseURL.Parse(data)
 		if err != nil {
 			c.logger.Error("Error parsing endpoint URL", "err", err)
@@ -654,19 +688,56 @@ func (c *SSE) SendRequest(
 	// Register response channel
 	responseChan := make(chan *JSONRPCResponse, 1)
 	c.mu.Lock()
+	streamCtx := c.streamCtx
+	if c.streamEnded.Load() && !c.closed.Load() {
+		c.mu.Unlock()
+		return nil, streamEndErr(streamCtx)
+	}
 	c.responses[idKey] = responseChan
 	c.mu.Unlock()
+
+	postCtx, cancelPost := context.WithCancelCause(ctx)
+	defer cancelPost(nil)
+	if streamCtx != nil {
+		stop := context.AfterFunc(streamCtx, func() {
+			cancelPost(context.Cause(streamCtx))
+		})
+		defer stop()
+	}
+	req = req.WithContext(postCtx)
+	postErr := func(err error) error {
+		if ctx.Err() == nil && postCtx.Err() != nil {
+			return context.Cause(postCtx)
+		}
+		return err
+	}
 	deleteResponseChan := func() {
 		c.mu.Lock()
 		delete(c.responses, idKey)
 		c.mu.Unlock()
+	}
+	deliveredBeforeStreamEnd := func() (*JSONRPCResponse, bool) {
+		if ctx.Err() != nil || postCtx.Err() == nil {
+			return nil, false
+		}
+		select {
+		case response, ok := <-responseChan:
+			if ok && response != nil {
+				return response, true
+			}
+		default:
+		}
+		return nil, false
 	}
 
 	// Send request
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		deleteResponseChan()
-		return nil, fmt.Errorf("failed to send request: %w", err)
+		if response, ok := deliveredBeforeStreamEnd(); ok {
+			return response, nil
+		}
+		return nil, fmt.Errorf("failed to send request: %w", postErr(err))
 	}
 
 	// Drain any outstanding io; the body is only used to report an error.
@@ -675,7 +746,12 @@ func (c *SSE) SendRequest(
 
 	if err != nil {
 		deleteResponseChan()
-		return nil, fmt.Errorf("failed to read response body: %w", err)
+		if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusAccepted {
+			if response, ok := deliveredBeforeStreamEnd(); ok {
+				return response, nil
+			}
+		}
+		return nil, fmt.Errorf("failed to read response body: %w", postErr(err))
 	}
 
 	// Check if we got an error response
@@ -713,6 +789,21 @@ func (c *SSE) SendRequest(
 		return nil, fmt.Errorf("request failed with status %d: %s", resp.StatusCode, body)
 	}
 
+	c.mu.RLock()
+	ended := c.streamEnded.Load()
+	c.mu.RUnlock()
+	if ended {
+		select {
+		case response, ok := <-responseChan:
+			if ok {
+				return response, nil
+			}
+		default:
+		}
+		deleteResponseChan()
+		return nil, streamEndErr(streamCtx)
+	}
+
 	// Calculate response timeout
 	responseTimeout := c.responseTimeout
 	if deadline, ok := ctx.Deadline(); ok {
@@ -743,8 +834,50 @@ func (c *SSE) SendRequest(
 		if ok {
 			return response, nil
 		}
+		if !c.closed.Load() && c.streamEnded.Load() {
+			return nil, streamEndErr(streamCtx)
+		}
 		return nil, fmt.Errorf("connection has been closed")
 	}
+}
+
+func streamEndErr(streamCtx context.Context) error {
+	if streamCtx != nil {
+		if cause := context.Cause(streamCtx); cause != nil {
+			return cause
+		}
+	}
+	return ErrSSEStreamClosed
+}
+
+func (c *SSE) endStream(gen uint64, err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.streamGen.Load() != gen {
+		return
+	}
+	c.streamEnded.Store(true)
+	if c.streamCancel != nil {
+		cause := ErrSSEStreamClosed
+		if err != nil {
+			cause = fmt.Errorf("%w: %w", ErrSSEStreamClosed, err)
+		}
+		c.streamCancel(cause)
+	}
+	c.closePendingLocked()
+}
+
+func (c *SSE) failPendingResponses() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.closePendingLocked()
+}
+
+func (c *SSE) closePendingLocked() {
+	for _, ch := range c.responses {
+		close(ch)
+	}
+	c.responses = make(map[string]chan *JSONRPCResponse)
 }
 
 // Close shuts down the SSE client connection and cleans up any pending responses.
@@ -768,12 +901,7 @@ func (c *SSE) Close() error {
 	}
 
 	// Clean up any pending responses
-	c.mu.Lock()
-	for _, ch := range c.responses {
-		close(ch)
-	}
-	c.responses = make(map[string]chan *JSONRPCResponse)
-	c.mu.Unlock()
+	c.failPendingResponses()
 
 	return nil
 }

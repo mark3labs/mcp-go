@@ -55,6 +55,34 @@ type StdioServer struct {
 	writeMu        sync.Mutex // Protects concurrent writes
 	listenMu       sync.Mutex
 	listening      bool
+	// notifyFlush lets a response wait until the notifications queued before
+	// it have been written. It is set for the duration of each Listen.
+	notifyFlush atomic.Pointer[notificationFlusher]
+}
+
+// notificationFlusher asks the notification writer of a Listen to write out
+// what is queued and confirm.
+type notificationFlusher struct {
+	requests chan chan struct{}
+	stopped  chan struct{}
+}
+
+// flush returns once every notification queued before the call is written,
+// or once the notification writer has stopped.
+func (f *notificationFlusher) flush() {
+	if f == nil {
+		return
+	}
+	done := make(chan struct{})
+	select {
+	case f.requests <- done:
+	case <-f.stopped:
+		return
+	}
+	select {
+	case <-done:
+	case <-f.stopped:
+	}
 }
 
 // toolCallWork represents a queued tool call request
@@ -115,11 +143,20 @@ func WithQueueSize(size int) StdioOption {
 	}
 }
 
-// stdioSession is a static client session, since stdio has only one client.
+// Each Listen owns a notification queue. A late send to a previous listener
+// must never be consumed by the next one, even though both use the ID "stdio".
+type stdioListener struct {
+	*stdioSession
+	notifications chan mcp.JSONRPCNotification
+}
+
+func (s *stdioListener) NotificationChannel() chan<- mcp.JSONRPCNotification {
+	return s.notifications
+}
+
 type stdioSession struct {
 	clientInfoStore // provides Get/SetClientInfo and Get/SetClientCapabilities via method promotion
 
-	notifications       chan mcp.JSONRPCNotification
 	initialized         atomic.Bool
 	loggingLevel        atomic.Value
 	writer              io.Writer                           // for sending requests to client
@@ -154,10 +191,6 @@ type rootsResponse struct {
 
 func (s *stdioSession) SessionID() string {
 	return "stdio"
-}
-
-func (s *stdioSession) NotificationChannel() chan<- mcp.JSONRPCNotification {
-	return s.notifications
 }
 
 func (s *stdioSession) Initialize() {
@@ -428,16 +461,15 @@ func (s *stdioSession) markStopped(gen uint64) {
 }
 
 var (
-	_ ClientSession          = (*stdioSession)(nil)
-	_ SessionWithLogging     = (*stdioSession)(nil)
-	_ SessionWithClientInfo  = (*stdioSession)(nil)
-	_ SessionWithSampling    = (*stdioSession)(nil)
-	_ SessionWithElicitation = (*stdioSession)(nil)
-	_ SessionWithRoots       = (*stdioSession)(nil)
+	_ ClientSession          = (*stdioListener)(nil)
+	_ SessionWithLogging     = (*stdioListener)(nil)
+	_ SessionWithClientInfo  = (*stdioListener)(nil)
+	_ SessionWithSampling    = (*stdioListener)(nil)
+	_ SessionWithElicitation = (*stdioListener)(nil)
+	_ SessionWithRoots       = (*stdioListener)(nil)
 )
 
 var stdioSessionInstance = stdioSession{
-	notifications:       make(chan mcp.JSONRPCNotification, 100),
 	pendingRequests:     make(map[int64]chan *samplingResponse),
 	pendingElicitations: make(map[int64]chan *elicitationResponse),
 	pendingRoots:        make(map[int64]chan *rootsResponse),
@@ -474,13 +506,27 @@ func (s *StdioServer) SetContextFunc(fn StdioContextFunc) {
 // handleNotifications continuously processes notifications from the session's notification channel
 // and writes them to the provided output. It runs until the context is cancelled.
 // Any errors encountered while writing notifications are logged but do not stop the handler.
-func (s *StdioServer) handleNotifications(ctx context.Context, stdout io.Writer) {
+func (s *StdioServer) handleNotifications(ctx context.Context, stdout io.Writer, notifications <-chan mcp.JSONRPCNotification, flusher *notificationFlusher) {
+	defer close(flusher.stopped)
+	write := func(notification mcp.JSONRPCNotification) {
+		if err := s.writeResponse(notification, stdout); err != nil {
+			s.errLogger.Printf("Error writing notification: %v", err)
+		}
+	}
 	for {
 		select {
-		case notification := <-stdioSessionInstance.notifications:
-			if err := s.writeResponse(notification, stdout); err != nil {
-				s.errLogger.Printf("Error writing notification: %v", err)
+		case notification := <-notifications:
+			write(notification)
+		case done := <-flusher.requests:
+			// A response is about to be written: write the notifications
+			// its handler queued first, so none follows the response. Only
+			// those already queued: this goroutine is the channel's only
+			// reader, so the count can't shrink, and later notifications
+			// can't hold the response back.
+			for n := len(notifications); n > 0; n-- {
+				write(<-notifications)
 			}
+			close(done)
 		case <-ctx.Done():
 			return
 		}
@@ -578,7 +624,8 @@ func (s *StdioServer) readNextLine(ctx context.Context, reader *bufio.Reader) (s
 // Caller-context cancellation, including cancellation inherited from Listen's
 // context, can release a waiting request with ctx.Err() before listener closure
 // is observed. Once closure is observed, ErrStdioServerClosed takes precedence
-// over context cancellation.
+// over context cancellation. Tasks started over the listener are cancelled
+// when Listen returns.
 func (s *StdioServer) Listen(
 	ctx context.Context,
 	stdin io.Reader,
@@ -616,12 +663,18 @@ func (s *StdioServer) Listen(
 	s.toolCallQueue = make(chan *toolCallWork, s.queueSize)
 	s.rejectionSlots = make(chan struct{}, s.queueSize)
 
-	// Set a static client context since stdio only has one client
-	if err := s.server.RegisterSession(ctx, &stdioSessionInstance); err != nil {
+	session := &stdioListener{
+		stdioSession:  &stdioSessionInstance,
+		notifications: make(chan mcp.JSONRPCNotification, 100),
+	}
+	if err := s.server.RegisterSession(ctx, session); err != nil {
 		return fmt.Errorf("register session: %w", err)
 	}
-	defer s.server.UnregisterSession(ctx, stdioSessionInstance.SessionID())
-	ctx = s.server.WithContext(ctx, &stdioSessionInstance)
+	tasksCtx, cancelTasks := context.WithCancel(context.Background())
+	defer cancelTasks()
+	defer s.server.UnregisterSession(ctx, session.SessionID())
+	ctx = s.server.WithContext(ctx, session)
+	ctx = withTaskLifetime(ctx, tasksCtx)
 
 	// Set the writer for sending requests to the client
 	writeGen = stdioSessionInstance.SetWriter(&lockedWriter{mu: &s.writeMu, w: stdout})
@@ -647,7 +700,12 @@ func (s *StdioServer) Listen(
 	}
 
 	// Start notification handler
-	go s.handleNotifications(ctx, stdout)
+	flusher := &notificationFlusher{
+		requests: make(chan chan struct{}),
+		stopped:  make(chan struct{}),
+	}
+	s.notifyFlush.Store(flusher)
+	go s.handleNotifications(ctx, stdout, session.notifications, flusher)
 
 	// Process input stream
 	err := s.processInputStream(ctx, reader, stdout)
@@ -715,7 +773,9 @@ func (s *StdioServer) processMessage(
 			}
 		}
 	}
-	if parsed && !baseMessage.ID.IsNil() {
+	// A message without a method is a response, whose id belongs to the
+	// server's requests and may equal the id of a client request in flight.
+	if parsed && !baseMessage.ID.IsNil() && baseMessage.Method != "" {
 		// Register before handing the request off, so even queued calls
 		// can receive cancellation notifications.
 		id := baseMessage.ID.Value()
@@ -811,6 +871,7 @@ func (s *StdioServer) handleRequest(ctx context.Context, id any, rawMessage json
 	if response == nil {
 		return nil
 	}
+	s.notifyFlush.Load().flush()
 	return s.writeResponse(response, writer)
 }
 

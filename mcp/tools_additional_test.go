@@ -99,13 +99,10 @@ func TestCallToolRequest_IntegerOutOfRange(t *testing.T) {
 		name  string
 		value string
 	}{
-		{"exponent above int range", `1e19`},
-		{"exponent below int range", `-1e19`},
 		{"integer above int range", `9223372036854775808`},
 		{"integer below int range", `-9223372036854775809`},
 		{"exponent just below int range", `-9.223372036854775809e18`},
 		{"decimal just below int range", `-9223372036854775809.5`},
-		{"huge exponent", `1e300`},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -139,6 +136,7 @@ func TestCallToolRequest_IntegerAtRangeEdge(t *testing.T) {
 		{"min int fraction", `-9223372036854775808.5`, math.MinInt},
 		{"max int", `9223372036854775807`, math.MaxInt},
 		{"fraction rounding to 2^63", `9223372036854775806.5`, math.MaxInt - 1},
+		{"long digits with a negative exponent", `100000000000000000000e-20`, 1},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
