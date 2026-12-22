@@ -46,7 +46,9 @@ func TestModernResultDecorationDoesNotMutateCachedToolResult(t *testing.T) {
 					return cached, nil
 				})
 
-				resp := s.HandleMessage(t.Context(), req)
+				resp, ok := s.HandleMessage(t.Context(), req).(mcp.JSONRPCResponse)
+				require.True(t, ok)
+				require.IsType(t, cached, resp.Result)
 				raw, err := json.Marshal(resp)
 				require.NoError(t, err)
 				var wire struct {
