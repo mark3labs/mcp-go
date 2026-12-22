@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/mark3labs/mcp-go/server"
 	"github.com/stretchr/testify/require"
 )
 
@@ -34,6 +35,41 @@ func TestLogBufferConcurrentReadWrite(t *testing.T) {
 		})
 	}
 	wg.Wait()
+}
+
+func TestCloseReleasesBlockedStart(t *testing.T) {
+	entered := make(chan struct{})
+	release := make(chan struct{})
+
+	srv := NewUnstartedServer(t)
+	// Registered after the server's own cleanup, so it runs first.
+	t.Cleanup(func() { close(release) })
+	srv.errorf = func(string, ...any) {}
+	srv.closeTimeout = 50 * time.Millisecond
+	srv.AddServerOptions(func(*server.MCPServer) {
+		close(entered)
+		<-release
+	})
+
+	started := make(chan error, 1)
+	go func() { started <- srv.Start(t.Context()) }()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the server option was not called")
+	}
+
+	closed := make(chan struct{})
+	go func() {
+		defer close(closed)
+		srv.Close()
+	}()
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close kept waiting for a Start that is blocked")
+	}
+	require.Error(t, <-started)
 }
 
 func TestCloseReportsHandlerThatIgnoresItsContext(t *testing.T) {

@@ -62,6 +62,8 @@ type Server struct {
 	// a callback runs.
 	mu    sync.Mutex
 	state serverState
+	// abortStart makes a running Start fail. It is nil when none is running.
+	abortStart func()
 }
 
 // serverState is where a Server is in its life. It only moves forward:
@@ -295,20 +297,38 @@ func (s *Server) Start(ctx context.Context) error {
 		s.mu.Unlock()
 		return ErrServerClosed
 	}
-	s.state = stateStarted
-	s.mu.Unlock()
-
-	s.wg.Add(1)
-
-	ctx, s.cancel = context.WithCancel(ctx)
-
-	// Handler setters must be called before Start, so there is no data race.
-	samplingHandler := s.samplingHandler
+	ctx, cancel := context.WithCancel(ctx)
+	s.cancel = cancel
 
 	// Capture the pipes before launching the goroutine: a failed Start
 	// calls Close, which clears the pipe fields, and the goroutine must
 	// not race with that when it evaluates the Listen arguments.
 	serverReader, serverWriter := s.serverReader, s.serverWriter
+	clientReader, clientWriter := s.clientReader, s.clientWriter
+
+	// Let an overlapping Close release this Start. Cancelling is not
+	// enough: a write to a pipe that nobody reads returns only when the
+	// pipe is closed. Set together with the state, so a Close that sees a
+	// running Start can always abort it.
+	s.abortStart = func() {
+		cancel()
+		serverWriter.Close()
+		serverReader.Close()
+		clientWriter.Close()
+		clientReader.Close()
+	}
+	s.state = stateStarted
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.abortStart = nil
+	}()
+
+	s.wg.Add(1)
+
+	// Handler setters must be called before Start, so there is no data race.
+	samplingHandler := s.samplingHandler
 
 	// Start the MCP server in a goroutine
 	go func() {
@@ -385,13 +405,20 @@ func (s *Server) Start(ctx context.Context) error {
 // Close stops the server and cleans up resources like temporary directories.
 // It is safe to call Close multiple times, including concurrently and
 // after a failed Start; only the first call does the cleanup. A Close
-// that overlaps a Start waits for it to finish.
+// that overlaps a Start makes it fail and waits for it to return.
 //
 // Close waits for the server goroutine, which waits for the handlers that
 // are still running. A handler that ignores its context would hold Close
 // forever, so after a while Close stops waiting, fails the test the server
 // was created for with a message that names the server, and returns.
 func (s *Server) Close() {
+	s.mu.Lock()
+	abort := s.abortStart
+	s.mu.Unlock()
+	if abort != nil {
+		abort()
+	}
+
 	s.lifecycleMu.Lock()
 	defer s.lifecycleMu.Unlock()
 	s.closeLocked()
