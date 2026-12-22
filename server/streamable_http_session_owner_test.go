@@ -201,7 +201,10 @@ func TestStreamableHTTP_SessionOwner_EmptyOwnerIsEnforced(t *testing.T) {
 
 func TestStreamableHTTP_SessionOwner_Delete(t *testing.T) {
 	mcpServer := NewMCPServer("owner-test", "1.0.0")
-	httpServer := NewStreamableHTTPServer(mcpServer, WithSessionOwner(headerSessionOwner))
+	httpServer := NewStreamableHTTPServer(mcpServer,
+		WithStateful(true),
+		WithSessionOwner(headerSessionOwner),
+	)
 	t.Cleanup(func() { _ = httpServer.Shutdown(t.Context()) })
 	ts := httptest.NewServer(httpServer)
 	t.Cleanup(ts.Close)
@@ -541,7 +544,8 @@ func TestStreamableHTTP_SessionOwner_OptionUnsetUnchanged(t *testing.T) {
 	delResp, err := http.DefaultClient.Do(req)
 	require.NoError(t, err)
 	defer delResp.Body.Close()
-	assert.Equal(t, http.StatusOK, delResp.StatusCode)
+	assert.Equal(t, http.StatusMethodNotAllowed, delResp.StatusCode)
+	assert.Equal(t, "GET, POST", delResp.Header.Get("Allow"))
 
 	assert.Empty(t, ownerRecordCount(httpServer.sessionOwners), "no owner records without the option")
 }
