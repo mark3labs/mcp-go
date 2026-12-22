@@ -800,6 +800,65 @@ func ParseSamplingContent(content any) (any, error) {
 	}
 }
 
+// ParseCreateMessageParams decodes a sampling request from the wire, keeping
+// the original structured tool results alongside the decoded values.
+func ParseCreateMessageParams(data json.RawMessage) (CreateMessageParams, error) {
+	var params CreateMessageParams
+	if err := json.Unmarshal(data, &params); err != nil {
+		return CreateMessageParams{}, fmt.Errorf("failed to unmarshal params: %w", err)
+	}
+	var wire struct {
+		Messages []struct {
+			Content json.RawMessage `json:"content"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return CreateMessageParams{}, err
+	}
+	for i := range params.Messages {
+		content, err := parseWireSamplingContent(params.Messages[i].Content, wire.Messages[i].Content)
+		if err != nil {
+			return CreateMessageParams{}, fmt.Errorf("messages[%d]: %w", i, err)
+		}
+		params.Messages[i].Content = content
+	}
+	return params, nil
+}
+
+func parseWireSamplingContent(value any, raw json.RawMessage) (any, error) {
+	content, err := ParseSamplingContent(value)
+	if err != nil {
+		return nil, err
+	}
+	switch blocks := content.(type) {
+	case ToolResultContent:
+		if blocks.StructuredContent != nil {
+			var fields map[string]json.RawMessage
+			if err := json.Unmarshal(raw, &fields); err != nil {
+				return nil, err
+			}
+			blocks.RawStructuredContent = fields["structuredContent"]
+		}
+		return blocks, nil
+	case []Content:
+		var fields []map[string]json.RawMessage
+		for i, block := range blocks {
+			result, ok := block.(ToolResultContent)
+			if !ok || result.StructuredContent == nil {
+				continue
+			}
+			if fields == nil {
+				if err := json.Unmarshal(raw, &fields); err != nil {
+					return nil, err
+				}
+			}
+			result.RawStructuredContent = fields[i]["structuredContent"]
+			blocks[i] = result
+		}
+	}
+	return content, nil
+}
+
 // resultEnvelope holds the fields a result carries outside its payload: the
 // SEP-2322 round-trip fields and the SEP-2549 cache hints.
 type resultEnvelope struct {
