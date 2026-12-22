@@ -13,12 +13,14 @@ import (
 	"mime"
 	"net/http"
 	"os"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 	"unicode"
+	"weak"
 
 	"github.com/google/uuid"
 
@@ -858,6 +860,7 @@ func (s *StreamableHTTPServer) handlePost(w HTTPResponseWriter, r *HTTPRequest) 
 	// torn down between the check and the session's creation cannot make the
 	// session look unbound.
 	sessionOwnerBound := false
+	var lifetime *sessionLifetime
 	listening := false
 	if era.modern {
 		if !s.validateModernRequest(w, r, era, requestID) {
@@ -904,6 +907,9 @@ func (s *StreamableHTTPServer) handlePost(w HTTPResponseWriter, r *HTTPRequest) 
 			// Get session ID from header.
 			// Stateful servers need the client to carry the session ID.
 			sessionID = r.header().Get(HeaderKeySessionID)
+			// Taken before the checks, so a session that ends between them
+			// and the session's creation is still seen as ended.
+			lifetime = s.pendingRequests.lifetime(sessionID)
 			isTerminated, err := sessionIdManager.Validate(sessionID)
 			if err != nil {
 				// 404 tells the client to start a new session; a request that
@@ -970,6 +976,9 @@ func (s *StreamableHTTPServer) handlePost(w HTTPResponseWriter, r *HTTPRequest) 
 	if session == nil {
 		session = s.newSession(sessionID)
 		session.ownerBound = sessionOwnerBound
+		if lifetime != nil {
+			session.lifetime = lifetime
+		}
 	}
 
 	// Broadcasts only reach sessions the server knows of, and a modern
@@ -1545,7 +1554,7 @@ func (s *StreamableHTTPServer) handleGet(w HTTPResponseWriter, r *HTTPRequest) {
 			return
 		}
 		if !resumable {
-			defer s.cleanupSessionState(r.ctx(), sessionKey)
+			defer s.removeSessionState(r.ctx(), sessionKey)
 		}
 		// A resumable session outlives the connection so that
 		// messages produced while the client is away are recorded for
@@ -2024,8 +2033,19 @@ func (s *StreamableHTTPServer) sessionOwnedBy(r *HTTPRequest, mgr SessionIdManag
 	return ok && owner == s.sessionOwnerFor(r)
 }
 
-// cleanupSessionState removes all per-session transport state for the given session ID.
+// cleanupSessionState ends the session and removes all its transport state.
+// Session objects created for the ID before this call refuse later server
+// requests, whether or not they are in activeSessions.
 func (s *StreamableHTTPServer) cleanupSessionState(ctx context.Context, sessionID string) {
+	s.pendingRequests.endLifetime(sessionID)
+	s.removeSessionState(ctx, sessionID)
+}
+
+// removeSessionState removes all per-session transport state for the given
+// session ID without ending the session, for a GET stream that disconnects: a
+// POST of the same session may still be served and can reach the client on
+// its own stream.
+func (s *StreamableHTTPServer) removeSessionState(ctx context.Context, sessionID string) {
 	if s.eventStore != nil {
 		s.cleanupResumableState(ctx, sessionID)
 	}
@@ -2324,26 +2344,77 @@ type pendingRequestKey struct {
 // The lock serializes registration and delivery against session cleanup.
 // Cleanup ends every request of a session and drops the session's ownership
 // record in one critical section; registration refuses to add a request for a
-// session whose ownership record is already gone. Without that, a request
+// session that has ended or whose ownership record is gone. Without that, a request
 // registered after cleanup's sweep would wait on a session that no longer
 // exists, and a response arriving for it could still be delivered.
 type pendingRequestTable struct {
 	owners   *sessionOwnerStore
 	mu       sync.Mutex
 	requests sync.Map // pendingRequestKey -> pendingClientRequest
+	// lifetimes maps a session ID to the lifetime its session objects share.
+	// Most session objects are never registered anywhere, so nothing else
+	// says when the last one is gone. Holding the lifetimes weakly keeps the
+	// map from growing with every ID a client ever sent.
+	lifetimes map[string]weak.Pointer[sessionLifetime]
+}
+
+// sessionLifetime is shared by the session objects created for one session ID
+// until the session ends. An ID used again afterwards gets a new lifetime.
+type sessionLifetime struct {
+	sessionID string
+	ended     bool // guarded by pendingRequestTable.mu
 }
 
 func newPendingRequestTable(owners *sessionOwnerStore) *pendingRequestTable {
-	return &pendingRequestTable{owners: owners}
+	return &pendingRequestTable{owners: owners, lifetimes: make(map[string]weak.Pointer[sessionLifetime])}
 }
 
-// add records req for key. When the session is owner-bound, the request is
-// only registered while the session's ownership record still exists, which
-// cleanupSessionState deletes under the same lock, so a request cannot be
-// added to a session that is being torn down.
-func (t *pendingRequestTable) add(key pendingRequestKey, req pendingClientRequest, ownerBound bool) error {
+// lifetime returns the current lifetime of the session, or nil for a request
+// without a session ID, which no cleanup can end.
+func (t *pendingRequestTable) lifetime(sessionID string) *sessionLifetime {
+	if sessionID == "" {
+		return nil
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if l := t.lifetimes[sessionID].Value(); l != nil {
+		return l
+	}
+	l := &sessionLifetime{sessionID: sessionID}
+	ref := weak.Make(l)
+	t.lifetimes[sessionID] = ref
+	runtime.AddCleanup(l, func(sessionID string) {
+		t.mu.Lock()
+		defer t.mu.Unlock()
+		if t.lifetimes[sessionID] == ref {
+			delete(t.lifetimes, sessionID)
+		}
+	}, sessionID)
+	return l
+}
+
+// endLifetime makes add refuse requests from every session object created for
+// the ID so far.
+func (t *pendingRequestTable) endLifetime(sessionID string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if l := t.lifetimes[sessionID].Value(); l != nil {
+		l.ended = true
+	}
+	delete(t.lifetimes, sessionID)
+}
+
+// add records req for key unless the session has ended. When the session is
+// owner-bound, the request is only registered while the session's ownership
+// record still exists. Cleanup ends the lifetime and deletes the record under
+// the same lock, so a request cannot be added to a session that is being torn
+// down.
+func (t *pendingRequestTable) add(key pendingRequestKey, req pendingClientRequest, lifetime *sessionLifetime, ownerBound bool) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if lifetime != nil && lifetime.ended {
+		return fmt.Errorf("session %s was terminated", key.sessionID)
+	}
 	// A table created outside a server, as newStreamableHttpSession does for a
 	// standalone session, has no ownership records to consult.
 	if ownerBound && t.owners != nil {
@@ -2531,6 +2602,9 @@ type streamableHttpSession struct {
 	// so a response is routed by session ID and request ID whichever session
 	// object issued the request, and however long that object is registered.
 	pendingRequests *pendingRequestTable
+	// lifetime ends when cleanupSessionState runs for the session's ID, after
+	// which the session refuses new server requests. Nil never ends.
+	lifetime *sessionLifetime
 	// ownerBound reports whether the server had recorded an owner for this
 	// session's ID when the session was created. cleanupSessionState deletes
 	// that record, which is what makes a pending request registered afterwards
@@ -2568,6 +2642,7 @@ func newStreamableHttpSession(sessionID string, toolStore *sessionToolsStore, re
 func (s *StreamableHTTPServer) newSession(sessionID string) *streamableHttpSession {
 	session := newStreamableHttpSession(sessionID, s.sessionTools, s.sessionResources, s.sessionResourceTemplates, s.sessionLogLevels, &s.requestIDCounter)
 	session.pendingRequests = s.pendingRequests
+	session.lifetime = s.pendingRequests.lifetime(sessionID)
 	// Default to whether the server has an owner record for the ID. The request
 	// handlers override this with the result of their ownership check, which
 	// also covers a session torn down between that check and this call.
@@ -2579,10 +2654,10 @@ var errSessionClosed = errors.New("session closed")
 
 // awaitClientResponse queues item for the session's GET stream and waits for
 // the client's response. A nil queue means the request already went out on a
-// POST stream, so only the response is awaited. Both waits end when ctx ends,
-// when the session is closed, or when session cleanup releases the pending
-// request. Cleanup reports through response, which also reaches a session that
-// is not in activeSessions.
+// POST stream, so only the response is awaited, and the GET stream closing does
+// not matter. Every wait ends when ctx ends or when session cleanup releases
+// the pending request, which it reports through response so that it also
+// reaches a session that is not in activeSessions.
 func awaitClientResponse[T any](
 	ctx context.Context,
 	s *streamableHttpSession,
@@ -2599,12 +2674,14 @@ func awaitClientResponse[T any](
 			return samplingResponseItem{}, fmt.Errorf("%s request %s: %w", name, stage, errSessionClosed)
 		}
 	}
+	var done <-chan struct{}
 	if queue != nil {
+		done = s.done
 		select {
 		case queue <- item:
 		case r := <-response:
 			return r, nil
-		case <-s.done:
+		case <-done:
 			return closed("not sent")
 		case <-ctx.Done():
 			return samplingResponseItem{}, ctx.Err()
@@ -2613,7 +2690,7 @@ func awaitClientResponse[T any](
 	select {
 	case r := <-response:
 		return r, nil
-	case <-s.done:
+	case <-done:
 		return closed("not answered")
 	case <-ctx.Done():
 		return samplingResponseItem{}, ctx.Err()
@@ -2749,7 +2826,7 @@ func (s *streamableHttpSession) RequestSampling(ctx context.Context, request mcp
 	if err := s.pendingRequests.add(pendingKey, pendingClientRequest{
 		method:   mcp.MethodSamplingCreateMessage,
 		response: responseChan,
-	}, s.ownerBound); err != nil {
+	}, s.lifetime, s.ownerBound); err != nil {
 		return nil, err
 	}
 	defer s.pendingRequests.requests.Delete(pendingKey)
@@ -2819,7 +2896,7 @@ func (s *streamableHttpSession) ListRoots(ctx context.Context, request mcp.ListR
 	if err := s.pendingRequests.add(pendingKey, pendingClientRequest{
 		method:   mcp.MethodListRoots,
 		response: responseChan,
-	}, s.ownerBound); err != nil {
+	}, s.lifetime, s.ownerBound); err != nil {
 		return nil, err
 	}
 	defer s.pendingRequests.requests.Delete(pendingKey)
@@ -2877,7 +2954,7 @@ func (s *streamableHttpSession) RequestElicitation(ctx context.Context, request 
 	if err := s.pendingRequests.add(pendingKey, pendingClientRequest{
 		method:   mcp.MethodElicitationCreate,
 		response: responseChan,
-	}, s.ownerBound); err != nil {
+	}, s.lifetime, s.ownerBound); err != nil {
 		return nil, err
 	}
 	defer s.pendingRequests.requests.Delete(pendingKey)
