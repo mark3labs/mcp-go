@@ -72,6 +72,37 @@ func TestCloseReleasesBlockedStart(t *testing.T) {
 	require.Error(t, <-started)
 }
 
+// A Close that arrives before Start has set abortStart must still stop it.
+func TestCloseStopsStartThatHasNotBegun(t *testing.T) {
+	release := make(chan struct{})
+	srv := NewUnstartedServer(t)
+	t.Cleanup(func() { close(release) })
+	srv.errorf = func(string, ...any) {}
+	srv.closeTimeout = 50 * time.Millisecond
+	srv.AddServerOptions(func(*server.MCPServer) { <-release })
+
+	// Holding lifecycleMu keeps Start ahead of its state check while Close
+	// reads abortStart.
+	srv.lifecycleMu.Lock()
+	started := make(chan error, 1)
+	go func() { started <- srv.Start(t.Context()) }()
+	time.Sleep(20 * time.Millisecond)
+	closed := make(chan struct{})
+	go func() {
+		defer close(closed)
+		srv.Close()
+	}()
+	time.Sleep(20 * time.Millisecond)
+	srv.lifecycleMu.Unlock()
+
+	select {
+	case <-closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close kept waiting for a Start it could have stopped")
+	}
+	require.ErrorIs(t, <-started, ErrServerClosed)
+}
+
 func TestCloseReportsHandlerThatIgnoresItsContext(t *testing.T) {
 	entered := make(chan struct{})
 	release := make(chan struct{})

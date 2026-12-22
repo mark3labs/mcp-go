@@ -64,6 +64,9 @@ type Server struct {
 	state serverState
 	// abortStart makes a running Start fail. It is nil when none is running.
 	abortStart func()
+	// closing is set once Close is called, before it waits for a running
+	// Start, so a Start that has not set abortStart yet stops by itself.
+	closing bool
 }
 
 // serverState is where a Server is in its life. It only moves forward:
@@ -289,13 +292,13 @@ func (s *Server) Start(ctx context.Context) error {
 	s.lifecycleMu.Lock()
 	defer s.lifecycleMu.Unlock()
 	s.mu.Lock()
-	switch s.state {
-	case stateStarted:
-		s.mu.Unlock()
-		return ErrServerStarted
-	case stateClosed:
+	switch {
+	case s.closing || s.state == stateClosed:
 		s.mu.Unlock()
 		return ErrServerClosed
+	case s.state == stateStarted:
+		s.mu.Unlock()
+		return ErrServerStarted
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	s.cancel = cancel
@@ -413,6 +416,7 @@ func (s *Server) Start(ctx context.Context) error {
 // was created for with a message that names the server, and returns.
 func (s *Server) Close() {
 	s.mu.Lock()
+	s.closing = true
 	abort := s.abortStart
 	s.mu.Unlock()
 	if abort != nil {
