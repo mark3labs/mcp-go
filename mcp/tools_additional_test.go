@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"math"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -103,6 +104,7 @@ func TestCallToolRequest_IntegerOutOfRange(t *testing.T) {
 		{"integer below int range", `-9223372036854775809`},
 		{"exponent just below int range", `-9.223372036854775809e18`},
 		{"decimal just below int range", `-9223372036854775809.5`},
+		{"long decimal just below int range", `-9223372036854775809.` + strings.Repeat("0", 50)},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -137,6 +139,9 @@ func TestCallToolRequest_IntegerAtRangeEdge(t *testing.T) {
 		{"max int", `9223372036854775807`, math.MaxInt},
 		{"fraction rounding to 2^63", `9223372036854775806.5`, math.MaxInt - 1},
 		{"long digits with a negative exponent", `100000000000000000000e-20`, 1},
+		{"long decimal at max int", `9223372036854775807.` + strings.Repeat("0", 50), math.MaxInt},
+		{"fraction the decoded float rounds up", `1.99999999999999999`, 2},
+		{"negative fraction the decoded float rounds down", `-1.99999999999999999`, -2},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

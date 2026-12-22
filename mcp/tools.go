@@ -295,20 +295,28 @@ func parseRawInt(rawVal json.RawMessage, value float64) (n int, ok, outOfRange b
 		f, ferr := strconv.ParseFloat(s, 64)
 		return 0, false, errors.Is(err, strconv.ErrRange) && ferr == nil && f == value
 	}
-	if len(s) > 64 {
-		return 0, false, false
-	}
 	f, err := strconv.ParseFloat(s, 64)
 	if err != nil || f != value || (f > -1 && f < 1) || f < float64(math.MinInt) || f > float64(math.MaxInt) {
 		return 0, false, false
 	}
-	rat, ok := new(big.Rat).SetString(s)
-	if !ok {
-		return 0, false, false
+	whole, frac, _ := strings.Cut(s, ".")
+	integral := strings.Trim(frac, "0") == ""
+	if strings.ContainsAny(s, "eE") {
+		if len(s) > 64 {
+			return 0, false, false
+		}
+		rat, ok := new(big.Rat).SetString(s)
+		if !ok {
+			return 0, false, false
+		}
+		whole, integral = new(big.Int).Quo(rat.Num(), rat.Denom()).String(), rat.IsInt()
 	}
-	i, err = strconv.Atoi(new(big.Int).Quo(rat.Num(), rat.Denom()).String())
+	i, err = strconv.Atoi(whole)
 	if err != nil {
 		return 0, false, true
+	}
+	if _, fits := floatToInt(value); fits && !integral {
+		return 0, false, false
 	}
 	return i, true, false
 }
