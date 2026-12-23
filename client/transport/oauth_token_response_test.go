@@ -154,24 +154,34 @@ func TestOAuthHandler_RefreshAcceptsExpiresInForms(t *testing.T) {
 	}
 }
 
-func TestOAuthHandler_CodeExchangeAcceptsStringExpiresIn(t *testing.T) {
-	server := newRefreshServer(t, answer(`{"access_token":"new-access","token_type":"Bearer","expires_in":"3600"}`))
-	store := NewMemoryTokenStore()
-	handler := NewOAuthHandler(OAuthConfig{
-		ClientID:              "client",
-		RedirectURI:           "http://127.0.0.1:33418/callback",
-		TokenStore:            store,
-		AuthServerMetadataURL: server.URL + "/.well-known/oauth-authorization-server",
-	})
+func TestOAuthHandler_CodeExchangeAcceptsExpiresInForms(t *testing.T) {
+	for expiresIn, want := range map[string]int64{`"3600"`: 3600, `0.5`: 1, `"0.5"`: 1} {
+		t.Run(expiresIn, func(t *testing.T) {
+			server := newRefreshServer(t, answer(
+				`{"access_token":"new-access","token_type":"Bearer","refresh_token":"next","expires_in":`+expiresIn+`}`))
+			store := NewMemoryTokenStore()
+			handler := NewOAuthHandler(OAuthConfig{
+				ClientID:              "client",
+				RedirectURI:           "http://127.0.0.1:33418/callback",
+				TokenStore:            store,
+				AuthServerMetadataURL: server.URL + "/.well-known/oauth-authorization-server",
+			})
 
-	_, err := handler.GetAuthorizationURL(t.Context(), "st", "")
-	require.NoError(t, err)
-	require.NoError(t, handler.ProcessAuthorizationResponse(t.Context(), "CODE", "st", ""))
+			_, err := handler.GetAuthorizationURL(t.Context(), "st", "")
+			require.NoError(t, err)
+			require.NoError(t, handler.ProcessAuthorizationResponse(t.Context(), "CODE", "st", ""))
 
-	saved, err := store.GetToken(t.Context())
-	require.NoError(t, err)
-	assert.Equal(t, "new-access", saved.AccessToken)
-	assert.WithinDuration(t, time.Now().Add(time.Hour), saved.ExpiresAt, time.Minute)
+			saved, err := store.GetToken(t.Context())
+			require.NoError(t, err)
+			assert.Equal(t, "new-access", saved.AccessToken)
+			assert.Equal(t, want, saved.ExpiresIn)
+			assert.WithinDuration(t, time.Now().Add(time.Duration(want)*time.Second), saved.ExpiresAt, time.Minute)
+
+			// Once that lifetime is over, the token is refreshed.
+			saved.ExpiresAt = saved.ExpiresAt.Add(-time.Duration(want) * time.Second)
+			assert.True(t, saved.needsRefresh())
+		})
+	}
 }
 
 // An expires_in that can't be read leaves the expiry to expires_at.
