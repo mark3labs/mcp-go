@@ -66,6 +66,7 @@ func TestOAuthHandler_RefreshUsesExpiresAtWithoutExpiresIn(t *testing.T) {
 	}{
 		{"unix seconds", `1794307530`, at},
 		{"RFC 3339 string", `"` + at.UTC().Format(time.RFC3339) + `"`, at},
+		{"overflows a duration", `32503680000`, time.Unix(32503680000, 0)},
 		{"unreadable", `"soon"`, time.Time{}},
 		{"null", `null`, time.Time{}},
 	}
@@ -81,6 +82,7 @@ func TestOAuthHandler_RefreshUsesExpiresAtWithoutExpiresIn(t *testing.T) {
 			saved, err := store.GetToken(t.Context())
 			require.NoError(t, err)
 			assert.True(t, tt.want.Equal(saved.ExpiresAt), "ExpiresAt = %v, want %v", saved.ExpiresAt, tt.want)
+			assert.True(t, saved.ExpiresIn >= 0 && saved.ExpiresIn <= math.MaxInt32, "ExpiresIn = %d", saved.ExpiresIn)
 		})
 	}
 }
@@ -112,12 +114,18 @@ func TestOAuthHandler_RefreshAcceptsExpiresInForms(t *testing.T) {
 		{"integer", `3600`, 3600},
 		{"string", `"3600"`, 3600},
 		{"whole-number float", `3600.0`, 3600},
+		{"fraction", `3599.5`, 3600},
+		{"string fraction", `"3599.5"`, 3600},
 		{"overflows a duration", `10000000000`, math.MaxInt32},
 		{"overflows an int64", `1e30`, math.MaxInt32},
+		{"overflows a float64", `1e400`, math.MaxInt32},
+		{"string overflows a float64", `"1e400"`, math.MaxInt32},
 		{"null", `null`, 0},
 		{"empty string", `""`, 0},
 		{"not a number", `"soon"`, 0},
 		{"negative", `-1`, 0},
+		{"negative overflows a float64", `-1e400`, 0},
+		{"NaN string", `"NaN"`, 0},
 		{"wrong type", `{}`, 0},
 	}
 	for _, tt := range tests {

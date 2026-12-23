@@ -196,28 +196,31 @@ func decodeTokenResponse(body []byte) (*Token, error) {
 		token.ExpiresAt = time.Now().Add(time.Duration(token.ExpiresIn) * time.Second)
 	} else {
 		token.ExpiresAt = parseExpiresAt(resp.ExpiresAt)
-		// Record the lifetime the token was issued with, rounded up to a
-		// second, which expiryDelta caps the refresh margin with.
+		// Record the lifetime the token was issued with, rounded up and
+		// capped like expires_in, which expiryDelta caps the refresh margin
+		// with.
 		if lifetime := time.Until(token.ExpiresAt); !token.ExpiresAt.IsZero() && lifetime > 0 {
-			token.ExpiresIn = int64((lifetime + time.Second - 1) / time.Second)
+			token.ExpiresIn = int64(min((lifetime-1)/time.Second+1, math.MaxInt32))
 		}
 	}
 	return token, nil
 }
 
 // parseExpiresIn reads a server's expires_in, a number or a string holding
-// one, or returns 0. It is capped at math.MaxInt32 seconds, as in
+// one, or returns 0. A fraction is rounded up, so that a short lifetime does
+// not become no expiry. It is capped at math.MaxInt32 seconds, as in
 // golang.org/x/oauth2, so that it does not overflow a time.Duration.
 func parseExpiresIn(raw json.RawMessage) int64 {
 	var number json.Number
 	if err := json.Unmarshal(raw, &number); err != nil {
 		return 0
 	}
-	seconds, err := number.Float64()
-	if err != nil || seconds <= 0 {
+	// On an error, seconds is 0, or infinite if the number is out of range.
+	seconds, _ := number.Float64()
+	if seconds <= 0 {
 		return 0
 	}
-	return int64(min(seconds, math.MaxInt32))
+	return int64(min(math.Ceil(seconds), math.MaxInt32))
 }
 
 // parseExpiresAt reads a server's expires_at, or returns the zero time.
