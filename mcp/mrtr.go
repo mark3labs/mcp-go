@@ -100,7 +100,9 @@ func (r *InputRequest) UnmarshalJSON(data []byte) error {
 	case MethodSamplingCreateMessage:
 		var params CreateMessageParams
 		if len(envelope.Params) > 0 {
-			if err := json.Unmarshal(envelope.Params, &params); err != nil {
+			var err error
+			params, err = ParseCreateMessageParams(envelope.Params)
+			if err != nil {
 				return fmt.Errorf("input request %s: %w", envelope.Method, err)
 			}
 		}
@@ -188,6 +190,17 @@ func (r *InputResponse) DecodeFor(method MCPMethod) error {
 		if err := json.Unmarshal(r.raw, &result); err != nil {
 			return fmt.Errorf("input response %s: %w", method, err)
 		}
+		var wire struct {
+			Content json.RawMessage `json:"content"`
+		}
+		if err := json.Unmarshal(r.raw, &wire); err != nil {
+			return fmt.Errorf("input response %s: %w", method, err)
+		}
+		content, err := parseWireSamplingContent(result.Content, wire.Content)
+		if err != nil {
+			return fmt.Errorf("input response %s: %w", method, err)
+		}
+		result.Content = content
 		r.Sampling = &result
 	case MethodListRoots:
 		var result ListRootsResult
