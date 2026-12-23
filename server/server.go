@@ -11,6 +11,7 @@ import (
 	"log"
 	"log/slog"
 	"maps"
+	"runtime/debug"
 	"slices"
 	"sort"
 	"strings"
@@ -288,6 +289,7 @@ type MCPServer struct {
 	allowServerInitiatedRequests bool
 	paginationLimit              *int
 	toolResultSizeLimit          int
+	toolTimeout                  time.Duration
 	sessions                     sync.Map
 	listenSessions               sync.Map // see registerListenSession
 	hooks                        *Hooks
@@ -380,6 +382,39 @@ func WithPaginationLimit(limit int) ServerOption {
 func WithToolResultSizeLimit(maxBytes int) ServerOption {
 	return func(s *MCPServer) {
 		s.toolResultSizeLimit = maxBytes
+	}
+}
+
+// WithToolTimeout limits how long a tool handler may run. When timeout passes,
+// the handler's context is cancelled and the call is answered with an error
+// result the model can read, whether or not the handler has returned. Zero and
+// negative timeouts disable the limit.
+//
+// Go cannot stop a goroutine from outside. A handler that ignores ctx.Done()
+// keeps running, and keeps its resources, after the call has been answered;
+// its eventual result is discarded. Such handlers do not count against the
+// stdio worker pool or [WithMaxConcurrentTasks], so repeated calls to a tool
+// that never returns accumulate goroutines. Handlers should pass ctx to
+// blocking calls and return once it is done. After that they must not modify
+// the request's arguments, which hooks and middleware may be reading, or send
+// progress notifications.
+//
+// A panic in a handler is logged with its stack, then raised again for
+// [WithRecovery] or the transport to handle. After the timeout it is only
+// logged.
+//
+// Time a handler spends blocked on the client, for example in
+// [MCPServer.RequestElicitation], counts toward the timeout. A handler that
+// asks through [InputRequestBuilder] returns while the user answers, and gets
+// the full timeout again when it is re-invoked.
+//
+// The limit covers tools registered as a [ServerTool], including when they run
+// as a task. Tool handler middleware runs outside it and sees the error result.
+// A [ServerTaskTool] is not limited: its call returns immediately, and the task
+// ends through its TTL or tasks/cancel.
+func WithToolTimeout(timeout time.Duration) ServerOption {
+	return func(s *MCPServer) {
+		s.toolTimeout = timeout
 	}
 }
 
@@ -2422,7 +2457,7 @@ func (s *MCPServer) handleToolCall(
 		}
 	}
 
-	finalHandler := tool.Handler
+	finalHandler := s.limitToolDuration(tool.Handler)
 
 	s.toolMiddlewareMu.RLock()
 	mw := slices.Clone(s.toolHandlerMiddlewares)
@@ -2491,6 +2526,64 @@ func (s *MCPServer) limitToolResult(result *mcp.CallToolResult) *mcp.CallToolRes
 		return result
 	}
 	return mcp.NewToolResultError(fmt.Sprintf("tool result exceeds %d bytes", s.toolResultSizeLimit))
+}
+
+// limitToolDuration wraps handler so that a call is answered within the
+// configured timeout. The handler runs in its own goroutine, which outlives the
+// call if the handler ignores its context.
+func (s *MCPServer) limitToolDuration(handler ToolHandlerFunc) ToolHandlerFunc {
+	timeout := s.toolTimeout
+	if timeout <= 0 {
+		return handler
+	}
+	return func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		name := request.Params.Name
+		start := time.Now()
+		ctx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+
+		// Cancelling the call must not end the wait early: as without a
+		// timeout, a cancelled handler gets to clean up before the call
+		// returns. So the wait has its own timer rather than using ctx.
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+
+		type outcome struct {
+			result   *mcp.CallToolResult
+			err      error
+			panicked any
+		}
+		// The buffer lets a handler that outlives the call exit.
+		finished := make(chan outcome, 1)
+		go func() {
+			var out outcome
+			defer func() {
+				if out.panicked = recover(); out.panicked != nil {
+					// The handler's stack is lost once this goroutine ends,
+					// and nobody else reports a panic after the timeout.
+					log.Printf("mcp-go: panic in tool handler %s: %v\n%s", name, out.panicked, debug.Stack())
+				}
+				finished <- out
+			}()
+			out.result, out.err = handler(ctx, request)
+		}()
+
+		select {
+		case out := <-finished:
+			// A handler that honors its deadline can get here just before
+			// timer fires.
+			if time.Since(start) < timeout {
+				if out.panicked != nil {
+					// Panic again here, where WithRecovery and the transports
+					// recover panics.
+					panic(out.panicked)
+				}
+				return out.result, out.err
+			}
+		case <-timer.C:
+		}
+		return mcp.NewToolResultError(fmt.Sprintf("tool '%s' timed out after %s", name, timeout)), nil
+	}
 }
 
 // handleTaskAugmentedToolCall handles tool calls that are executed as tasks.
@@ -2784,7 +2877,7 @@ func (s *MCPServer) executeRegularToolAsTask(
 	defer stop()
 
 	// Execute the regular tool handler with middleware applied
-	finalHandler := regularTool.Handler
+	finalHandler := s.limitToolDuration(regularTool.Handler)
 
 	s.toolMiddlewareMu.RLock()
 	mw := slices.Clone(s.toolHandlerMiddlewares)
