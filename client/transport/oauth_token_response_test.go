@@ -169,16 +169,18 @@ func TestOAuthHandler_CodeExchangeAcceptsExpiresInForms(t *testing.T) {
 
 			_, err := handler.GetAuthorizationURL(t.Context(), "st", "")
 			require.NoError(t, err)
+			start := time.Now()
 			require.NoError(t, handler.ProcessAuthorizationResponse(t.Context(), "CODE", "st", ""))
 
 			saved, err := store.GetToken(t.Context())
 			require.NoError(t, err)
 			assert.Equal(t, "new-access", saved.AccessToken)
 			assert.Equal(t, want, saved.ExpiresIn)
-			assert.WithinDuration(t, time.Now().Add(time.Duration(want)*time.Second), saved.ExpiresAt, time.Minute)
+			lifetime := time.Duration(want) * time.Second
+			assert.WithinRange(t, saved.ExpiresAt, start.Add(lifetime), time.Now().Add(lifetime))
 
 			// Once that lifetime is over, the token is refreshed.
-			saved.ExpiresAt = saved.ExpiresAt.Add(-time.Duration(want) * time.Second)
+			saved.ExpiresAt = saved.ExpiresAt.Add(-lifetime)
 			assert.True(t, saved.needsRefresh())
 		})
 	}
