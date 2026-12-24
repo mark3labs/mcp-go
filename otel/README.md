@@ -44,9 +44,11 @@ cli := client.NewClient(t,
 | `mcp.prompts/get` | `prompts/get code_review`   |
 | `mcp.tools/list`  | `tools/list`                |
 
-The server adds the tool or prompt name once it has found it, so a call to an
-unknown or filtered one stays `tools/call` and clients can't create unbounded
-span names. Samplers see the name without it.
+The server adds the tool or prompt name once it has found it. A request for an
+unknown or filtered one keeps just the method, `tools/call` or `prompts/get`, so
+rejected names don't end up in server span names. Server samplers see the name
+without the target. Client spans use the requested name as is, and the method
+of an unsupported request is still used as the server span name.
 
 Attributes (string-valued):
 
