@@ -662,6 +662,29 @@ const (
 	// protocol version the request declared (SEP-2575). The error data carries
 	// an [UnsupportedProtocolVersionData].
 	UNSUPPORTED_PROTOCOL_VERSION = -32022
+
+	// NOT_FOUND reports that a referenced entity does not exist, such as an
+	// unknown event name (SEP-3415). The error is a [NotFoundError].
+	NOT_FOUND = -32023
+
+	// FORBIDDEN reports that the authenticated principal is not permitted for
+	// the request, or that its access was revoked (SEP-3415). The error is a
+	// [ForbiddenError].
+	FORBIDDEN = -32024
+
+	// RESOURCE_EXHAUSTED reports that a server limit or quota was reached
+	// (SEP-3415). The error is a [ResourceExhaustedError].
+	RESOURCE_EXHAUSTED = -32025
+
+	// UNSUPPORTED reports a well-formed request for a capability or option
+	// the server does not offer (SEP-3415). The error is an
+	// [UnsupportedError].
+	UNSUPPORTED = -32026
+
+	// CALLBACK_ENDPOINT_ERROR reports a client-supplied callback endpoint that
+	// failed verification or could not be reached (SEP-3415). The error is a
+	// [CallbackEndpointError].
+	CALLBACK_ENDPOINT_ERROR = -32027
 )
 
 /* Empty result */

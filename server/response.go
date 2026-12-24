@@ -232,17 +232,23 @@ func (s *MCPServer) validateStandardHeadersForMessage(
 		return err
 	}
 
-	// Tool parameters annotated with x-mcp-header travel in headers as well as
-	// in the body, and the two must agree.
-	if method != mcp.MethodToolsCall {
+	// Tool parameters and event subscription arguments annotated with
+	// x-mcp-header travel in headers as well as in the body, and the two must
+	// agree.
+	if method != mcp.MethodToolsCall && method != mcp.MethodEventsPoll {
 		return nil
 	}
 	name, ok := headerFieldString(probe.Params.Name)
 	if !ok || name == "" {
 		return nil
 	}
-	bindings, ok := s.headerBindingsForCall(ctx, name)
-	if !ok || len(bindings) == 0 {
+	var bindings []mcp.ParamHeaderBinding
+	if method == mcp.MethodEventsPoll {
+		bindings = s.eventHeaderBindings(name)
+	} else {
+		bindings, _ = s.headerBindingsForCall(ctx, name)
+	}
+	if len(bindings) == 0 {
 		return nil
 	}
 

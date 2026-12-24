@@ -59,6 +59,14 @@ type Client struct {
 	knownTools map[string]mcp.Tool
 	toolsMu    sync.RWMutex
 
+	// knownEvents caches event type descriptors so that events/poll requests
+	// can mirror x-mcp-header annotated arguments into HTTP headers.
+	knownEvents map[string]mcp.EventDescriptor
+	// eventsGen advances when knownEvents is invalidated, so a listing that
+	// started before does not write stale descriptors back.
+	eventsGen uint64
+	eventsMu  sync.RWMutex
+
 	// maxInputRoundTrips bounds the multi round-trip retry loop.
 	maxInputRoundTrips int
 
@@ -246,6 +254,9 @@ func (c *Client) Start(ctx context.Context) error {
 	}
 
 	c.transport.SetNotificationHandler(func(notification mcp.JSONRPCNotification) {
+		if notification.Method == mcp.MethodNotificationEventsListChanged {
+			c.forgetEvents()
+		}
 		c.notifyMu.RLock()
 		handlers := slices.Clone(c.notifications)
 		c.notifyMu.RUnlock()

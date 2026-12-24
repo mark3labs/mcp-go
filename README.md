@@ -105,6 +105,7 @@ MCP Go handles all the complex protocol details and server management, so you ca
   - [Request Hooks](#request-hooks)
   - [Tool Handler Middleware](#tool-handler-middleware)
   - [Regenerating Server Code](#regenerating-server-code)
+  - [Events](#events)
 
 ## Installation
 
@@ -1135,3 +1136,68 @@ When returning completion results:
 - Maximum 100 items per response
 - Use `Total` to indicate the total number of available matches
 - Use `HasMore` to signal if additional results exist beyond the returned values
+
+### Events
+
+mcp-go supports the [Events extension](https://github.com/modelcontextprotocol/ext-events/blob/main/specification/beta/events/events.mdx) (SEP-3415, `io.modelcontextprotocol/events`) for clients and servers speaking protocol version 2026-07-28. A server lists event types with `events/list`, and a client reads their occurrences with `events/poll`. Push and webhook delivery are not implemented yet.
+
+An event type either reads its events from the upstream since a cursor (`Check`), or is emit-only and fed with `EmitEvent`, in which case poll clients read a bounded in-memory buffer. An upstream that pushes its events, or cannot resume from a cursor, is emit-only: `OnSubscribe` starts its listener for the subscription's arguments, and `Match` routes each emitted event to the subscriptions it belongs to:
+
+```go
+s := server.NewMCPServer("inbox", "1.0.0", server.WithEvents(server.EventsOptions{ListChanged: true}))
+
+s.AddEvent(server.ServerEvent{
+    Event: mcp.EventDescriptor{
+        Name:        "email.received",
+        Description: "Fires when a new email arrives",
+        InputSchema: json.RawMessage(`{"type":"object","properties":{"from":{"type":"string"}}}`),
+    },
+    // A Check that resumes from a cursor: the upstream has replay.
+    Check: func(ctx context.Context, req server.EventCheckRequest) (*server.EventResult, error) {
+        // Return the events since req.Cursor and the cursor to resume from.
+        return &server.EventResult{Cursor: &historyID}, nil
+    },
+})
+
+s.AddEvent(server.ServerEvent{
+    Event: mcp.EventDescriptor{
+        Name:        "incident.created",
+        Description: "A new incident",
+        InputSchema: json.RawMessage(`{"type":"object","properties":{"severity":{"type":"string"}}}`),
+    },
+    // Emit-only: no Check. Match runs per subscription for every emitted event.
+    Match: func(_ server.EventContext, event server.EventInput, arguments map[string]any) bool {
+        severity, _ := arguments["severity"].(string)
+        return severity == "" || event.Data["severity"] == severity
+    },
+})
+_ = s.EmitEvent(ctx, "incident.created", server.EventInput{Data: map[string]any{"id": "INC-1", "severity": "P1"}})
+```
+
+Poll subscriptions are leased per principal (`EventsOptions.PrincipalFunc`), event name and arguments, and `OnSubscribe` runs once per lease, so it is where a principal's permission is checked; a server that authenticates its callers must set `PrincipalFunc`, since without it every caller shares one subscription. Refuse with `server.NewHandlerError(mcp.ForbiddenError{...})`. To revoke access later, return a `ForbiddenError` from `Check` or call `TerminateEventSubscriptions`, which answers the subscription's next poll with the error. `EventsOptions.MaxSubscriptions` caps live subscriptions (default 1024). With `PrincipalFunc`, `EventsOptions.MaxSubscriptionsPerPrincipal` caps one principal's subscriptions, and callers without a principal share one such allowance; it defaults to a quarter of `MaxSubscriptions`, at least one. A poll beyond either limit gets `RESOURCE_EXHAUSTED`. Replacing an event type with `AddEvent` keeps its subscriptions when the input schema and the kind (check or emit-only) are unchanged.
+
+The error codes SEP-3415 defines are general-purpose and have their own types in the `mcp` package: `NotFoundError`, `ForbiddenError`, `ResourceExhaustedError`, `UnsupportedError` and `CallbackEndpointError`. Clients get them back from failed requests.
+
+On the client, `SubscribeToEvent` picks the delivery mode, runs the poll loop at the interval the server suggests, tracks the cursor and drops duplicates:
+
+```go
+sub, err := c.SubscribeToEvent(ctx, client.EventSubscriptionOptions{
+    Name:      "incident.created",
+    Arguments: map[string]any{"severity": "P1"},
+})
+if err != nil {
+    return err
+}
+defer sub.Close()
+for event := range sub.Events() {
+    if err := handle(event); err != nil {
+        return err
+    }
+    // Persist sub.Cursor() after successful handling to resume after a restart.
+}
+if err := sub.Err(); err != nil {
+    return err
+}
+```
+
+`SubscribeToEvent` retries `RESOURCE_EXHAUSTED` with backoff. On a header mismatch it lists the event types again and retries once with the headers the current schema needs; on `UNSUPPORTED` with `reason: "schema_changed"` it lists them again and subscribes from now, reporting the gap to `OnGap`. `ListEvents` and `PollEvents` give access to the requests themselves. Events are available on protocol version 2026-07-28 and later only. See [examples/events](examples/events) for a runnable server and client.

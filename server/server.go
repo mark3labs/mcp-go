@@ -307,6 +307,8 @@ type MCPServer struct {
 	requestLogger                *slog.Logger
 	// rateLimit, when set by WithRateLimit, admits tools/call requests.
 	rateLimit *rateLimitStore
+	// events holds the SEP-3415 event types and poll leases.
+	events eventsState
 }
 
 // WithCacheHints sets the default SEP-2549 caching hints advertised on
@@ -395,6 +397,7 @@ type serverCapabilities struct {
 	roots        *bool
 	tasks        *taskCapabilities
 	completions  *bool
+	events       *eventsCapabilities
 	experimental map[string]any
 	extensions   map[string]any
 }
@@ -1437,6 +1440,14 @@ func (s *MCPServer) serverCapabilitiesSnapshot() mcp.ServerCapabilities {
 		capabilities.Extensions = s.capabilities.extensions
 	}
 
+	if s.capabilities.events != nil {
+		capabilities.Extensions = maps.Clone(capabilities.Extensions)
+		if capabilities.Extensions == nil {
+			capabilities.Extensions = make(map[string]any, 1)
+		}
+		capabilities.Extensions[mcp.ExtensionEvents] = mcp.EventsCapability{ListChanged: s.capabilities.events.listChanged}
+	}
+
 	return capabilities
 }
 
@@ -1458,6 +1469,15 @@ func (s *MCPServer) handleInitialize(
 	request mcp.InitializeRequest,
 ) (*mcp.InitializeResult, *requestError) {
 	capabilities := s.serverCapabilitiesSnapshot()
+	// The events extension is defined for protocol version 2026-07-28 and
+	// later, which initialize never negotiates.
+	if _, ok := capabilities.Extensions[mcp.ExtensionEvents]; ok {
+		capabilities.Extensions = maps.Clone(capabilities.Extensions)
+		delete(capabilities.Extensions, mcp.ExtensionEvents)
+		if len(capabilities.Extensions) == 0 {
+			capabilities.Extensions = nil
+		}
+	}
 
 	result := mcp.InitializeResult{
 		ProtocolVersion: s.protocolVersion(request.Params.ProtocolVersion),

@@ -200,6 +200,9 @@ func (s *MCPServer) allowedSubscriptions(want mcp.SubscriptionFilter) mcp.Subscr
 	if len(want.ResourceSubscriptions) > 0 && s.capabilities.resources != nil && s.capabilities.resources.subscribe {
 		allowed.ResourceSubscriptions = append([]string(nil), want.ResourceSubscriptions...)
 	}
+	if want.EventsListChanged && s.capabilities.events != nil && s.capabilities.events.listChanged {
+		allowed.EventsListChanged = true
+	}
 	return allowed
 }
 
@@ -228,6 +231,8 @@ func subscriptionFilterAllowsNotification(filter mcp.SubscriptionFilter, method 
 		return filter.PromptsListChanged
 	case mcp.MethodNotificationResourcesListChanged:
 		return filter.ResourcesListChanged
+	case mcp.MethodNotificationEventsListChanged:
+		return filter.EventsListChanged
 	default:
 		// Opt-in is absolute: a server MUST NOT deliver a notification type
 		// the client did not request. Anything outside the filter's
