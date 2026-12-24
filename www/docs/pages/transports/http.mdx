@@ -916,7 +916,9 @@ The headers are automatically populated by the transport layer and are available
 
 ## Sampling Support
 
-StreamableHTTP transport now supports bidirectional sampling, allowing servers to request LLM completions from clients. This enables advanced scenarios where servers can leverage client-side LLM capabilities.
+StreamableHTTP transport supports bidirectional sampling on sessions that use a protocol version before `2026-07-28`, allowing servers to request LLM completions from clients. This enables advanced scenarios where servers can leverage client-side LLM capabilities.
+
+From protocol version `2026-07-28`, `RequestSampling` returns `server.ErrServerInitiatedRequestUnsupported` by default, and sampling goes through [multi round-trip requests](/protocol-2026-07-28#multi-round-trip-requests). `RequestSampling` is deprecated as of that version.
 
 :::warning[Security: Human-in-the-Loop Required]
 Per the [MCP specification](https://modelcontextprotocol.io/specification/2025-06-18/client/sampling), implementations **SHOULD** always include a human in the loop with the ability to deny sampling requests.

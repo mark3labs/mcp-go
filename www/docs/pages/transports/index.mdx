@@ -17,8 +17,10 @@ Transport layers handle the communication between MCP clients and servers. Each 
 |-----------|----------|------|------|------------------|
 | **STDIO** | CLI tools, desktop apps | Simple, secure, no network | Single client, local only | ✅ Full support |
 | **SSE** | Web apps, real-time | Multi-client, real-time, web-friendly | HTTP overhead, one-way streaming | ❌ Not supported |
-| **StreamableHTTP** | Web services, APIs | Standard protocol, caching, load balancing | No real-time, more complex | ❌ Not supported |
+| **StreamableHTTP** | Web services, APIs | Standard protocol, caching, load balancing | No real-time, more complex | ✅ Supported |
 | **In-Process** | Embedded, testing | No serialization, fastest | Same process only | ✅ Full support |
+
+StreamableHTTP sampling applies to sessions before protocol version `2026-07-28`. From that version, `RequestSampling` returns `ErrServerInitiatedRequestUnsupported` by default, and sampling goes through [multi round-trip requests](/protocol-2026-07-28#multi-round-trip-requests). See [StreamableHTTP sampling](/transports/http#sampling-support).
 
 ## Quick Example
 

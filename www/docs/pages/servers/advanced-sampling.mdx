@@ -486,13 +486,17 @@ if err != nil {
 - **Direct Method Calls**: No JSON-RPC serialization overhead
 - **Type Safety**: Compile-time type checking
 
+### StreamableHTTP Transport
+
+StreamableHTTP supports sampling on sessions that use a protocol version before `2026-07-28`. Enable sampling on the server, and have the client register a sampling handler. See [StreamableHTTP sampling](/transports/http#sampling-support) and the `examples/sampling_http_server` example.
+
+From protocol version `2026-07-28`, `RequestSampling` returns `ErrServerInitiatedRequestUnsupported` by default, and sampling goes through [multi round-trip requests](/protocol-2026-07-28#multi-round-trip-requests). `RequestSampling` is deprecated as of that version.
+
 ### Unsupported Transports
 
-The following transports do not currently support sampling:
-- **SSE Transport**: One-way streaming nature prevents bidirectional sampling
-- **StreamableHTTP Transport**: Stateless HTTP requests don't support sampling callbacks
+The SSE transport does not support sampling. The SSE client has no handler for requests from the server.
 
-For these transports, consider implementing LLM integration directly in your tool handlers rather than using sampling.
+For SSE, implement LLM integration directly in your tool handlers rather than using sampling.
 
 ## Next Steps
 
