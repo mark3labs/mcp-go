@@ -157,8 +157,8 @@ func WithHeartbeatInterval(interval time.Duration) StreamableHTTPOption {
 // carrying the standard Last-Event-ID header to be redelivered everything it
 // missed on that stream and keep receiving from it.
 //
-// A standalone GET with neither a supplied nor a generated session ID uses
-// an SSE stream scoped to the lifetime of the connection.
+// A standalone GET without a client-supplied session ID uses an SSE stream
+// scoped to the lifetime of the connection.
 //
 // With an event store configured, session transport state survives client
 // disconnects so that messages produced while no client is connected can
@@ -1519,7 +1519,7 @@ func (s *StreamableHTTPServer) handleGet(w HTTPResponseWriter, r *HTTPRequest) {
 		sessionKey = uuid.NewString()
 	}
 	// Resuming a listening stream uses the session ID supplied by the client.
-	resumable := sessionID != "" && s.eventStore != nil
+	resumable := sessionIDSupplied && s.eventStore != nil
 
 	// Get or create session atomically to prevent TOCTOU races
 	// where concurrent GETs could both create and register duplicate sessions

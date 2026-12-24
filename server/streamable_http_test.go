@@ -659,6 +659,56 @@ func TestStreamableHTTP_GET_StatelessStreamsAreIndependent(t *testing.T) {
 	}
 }
 
+// With an event store, a GET without a session ID must not leave state behind:
+// the client never learns the generated ID, so it can neither resume nor delete
+// the session.
+func TestStreamableHTTP_GET_AnonymousSessionRemovedOnDisconnect(t *testing.T) {
+	hooks := &Hooks{}
+	registered := make(chan string, 1)
+	unregistered := make(chan string, 1)
+	hooks.AddOnRegisterSession(func(_ context.Context, session ClientSession) {
+		registered <- session.SessionID()
+	})
+	hooks.AddOnUnregisterSession(func(_ context.Context, session ClientSession) {
+		unregistered <- session.SessionID()
+	})
+	mcpServer := NewMCPServer("test", "1.0", WithHooks(hooks))
+	handler := NewStreamableHTTPServer(mcpServer, WithEventStore(NewInMemoryEventStore()))
+	handlerDone := make(chan struct{})
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(handlerDone)
+		handler.ServeHTTP(w, r)
+	}))
+	defer ts.Close()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL, nil)
+	require.NoError(t, err)
+	req.Header.Set("Accept", "text/event-stream")
+	resp, err := ts.Client().Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.Empty(t, resp.Header.Get(HeaderKeySessionID))
+	sessionID := <-registered
+	require.NotEmpty(t, sessionID)
+
+	cancel()
+	select {
+	case <-handlerDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("GET handler did not exit after the client disconnected")
+	}
+
+	require.Len(t, unregistered, 1, "session is still registered after disconnect")
+	assert.Equal(t, sessionID, <-unregistered)
+	_, active := handler.activeSessions.Load(sessionID)
+	assert.False(t, active, "session is still active after disconnect")
+	_, listening := handler.listeningStreams.Load(sessionID)
+	assert.False(t, listening, "listening stream is still tracked after disconnect")
+}
+
 func TestStreamableHTTP_HttpHandler(t *testing.T) {
 	t.Run("Works with custom mux", func(t *testing.T) {
 		mcpServer := NewMCPServer("test", "1.0.0")
