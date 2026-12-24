@@ -312,7 +312,15 @@ func structTypeKey(t reflect.Type, seen map[reflect.Type]int) string {
 			key.WriteString(";")
 		}
 		key.WriteString(" ")
-		if !field.Anonymous {
+		if field.Anonymous {
+			// An embedded field's name is its type's name, so mark it:
+			// embedding a named type and declaring a field of that name
+			// with the same definition must not share a key. No field
+			// prefix can read "embedded ": exported names start with a
+			// capital letter and unexported ones with their package path
+			// and a dot.
+			key.WriteString("embedded ")
+		} else {
 			if field.PkgPath != "" {
 				key.WriteString(field.PkgPath)
 				key.WriteString(".")

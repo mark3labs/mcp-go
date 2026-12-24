@@ -135,3 +135,50 @@ func TestSchemaTypeKeyWritesRepeatedTypesOnce(t *testing.T) {
 	}
 	assert.Equal(t, 2, strings.Count(key, "schemaKeyLevel1@"))
 }
+
+type schemaKeyEmbeddedInner struct {
+	Count int `json:"count"`
+}
+
+// The outer types are unnamed, so only the embedded-or-not difference can
+// tell their keys apart.
+type (
+	schemaKeyEmbedsInner = struct {
+		schemaKeyEmbeddedInner
+	}
+	schemaKeyFieldNamedLikeInner = struct {
+		schemaKeyEmbeddedInner struct {
+			Count int `json:"count"`
+		}
+	}
+)
+
+func TestSchemaTypeKeyTellsEmbeddedFromNamedField(t *testing.T) {
+	_ = schemaKeyFieldNamedLikeInner{}.schemaKeyEmbeddedInner
+	embedded := TypeKey[schemaKeyEmbedsInner]()
+	named := TypeKey[schemaKeyFieldNamedLikeInner]()
+	assert.NotEqual(t, embedded, named)
+
+	fresh := func(opt ToolOption) json.RawMessage {
+		return NewTool("fresh", opt).RawInputSchema
+	}
+	wantEmbedded := fresh(WithCachedInputSchema[schemaKeyEmbedsInner](NewSchemaCache()))
+	wantNamed := fresh(WithCachedInputSchema[schemaKeyFieldNamedLikeInner](NewSchemaCache()))
+	require.NotEqual(t, string(wantEmbedded), string(wantNamed),
+		"the embedded field is promoted into the schema; the unexported named field is not")
+
+	t.Run("embedded first", func(t *testing.T) {
+		cache := NewSchemaCache()
+		gotEmbedded := NewTool("a", WithCachedInputSchema[schemaKeyEmbedsInner](cache)).RawInputSchema
+		gotNamed := NewTool("b", WithCachedInputSchema[schemaKeyFieldNamedLikeInner](cache)).RawInputSchema
+		assert.JSONEq(t, string(wantEmbedded), string(gotEmbedded))
+		assert.JSONEq(t, string(wantNamed), string(gotNamed))
+	})
+	t.Run("named field first", func(t *testing.T) {
+		cache := NewSchemaCache()
+		gotNamed := NewTool("b", WithCachedInputSchema[schemaKeyFieldNamedLikeInner](cache)).RawInputSchema
+		gotEmbedded := NewTool("a", WithCachedInputSchema[schemaKeyEmbedsInner](cache)).RawInputSchema
+		assert.JSONEq(t, string(wantEmbedded), string(gotEmbedded))
+		assert.JSONEq(t, string(wantNamed), string(gotNamed))
+	})
+}
