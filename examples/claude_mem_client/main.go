@@ -206,6 +206,7 @@ func authorizeOAuth(parentCtx context.Context, authErr error, redirectURI string
 	}
 
 	callbackChan := make(chan oauthCallbackRequest, 1)
+	abortedCh := make(chan struct{})
 	var sendOnce sync.Once
 	mux := http.NewServeMux()
 	mux.HandleFunc(callbackPath, func(w http.ResponseWriter, r *http.Request) {
@@ -232,10 +233,10 @@ func authorizeOAuth(parentCtx context.Context, authErr error, redirectURI string
 		var cbErr error
 		select {
 		case cbErr = <-resultCh:
-		case <-r.Context().Done():
-			return
-		case <-authCtx.Done():
+		case <-abortedCh:
 			http.Error(w, "Authorization timed out", http.StatusRequestTimeout)
+			return
+		case <-r.Context().Done():
 			return
 		}
 
@@ -262,6 +263,12 @@ func authorizeOAuth(parentCtx context.Context, authErr error, redirectURI string
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	defer server.Close()
+	accepted := false
+	defer func() {
+		if !accepted {
+			close(abortedCh)
+		}
+	}()
 
 	go func() {
 		if serveErr := server.Serve(ln); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
@@ -286,6 +293,7 @@ func authorizeOAuth(parentCtx context.Context, authErr error, redirectURI string
 	var req oauthCallbackRequest
 	select {
 	case req = <-callbackChan:
+		accepted = true
 	case <-authCtx.Done():
 		return fmt.Errorf("timed out waiting for OAuth callback: %w", authCtx.Err())
 	}
