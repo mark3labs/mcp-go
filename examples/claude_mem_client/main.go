@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os/exec"
 	"runtime"
+	"strings"
 	"sync"
 	"time"
 
@@ -21,7 +22,8 @@ import (
 const (
 	claudeMemRemoteURL = "https://cmem.ai/api/mcp"
 	defaultRedirectURI = "http://127.0.0.1:8085/oauth/callback"
-	defaultTimeout     = 2 * time.Minute
+	oauthTimeout       = 2 * time.Minute
+	callTimeout        = 30 * time.Second
 )
 
 func main() {
@@ -36,8 +38,8 @@ func main() {
 }
 
 func run(mode, query, redirectURI string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), defaultTimeout)
-	defer cancel()
+	runCtx, cancelRun := context.WithCancel(context.Background())
+	defer cancelRun()
 
 	var (
 		c   *client.Client
@@ -66,14 +68,14 @@ func run(mode, query, redirectURI string) error {
 	}
 	defer c.Close()
 
-	if err := c.Start(ctx); err != nil {
+	if err := c.Start(runCtx); err != nil {
 		if !client.IsOAuthAuthorizationRequiredError(err) {
 			return fmt.Errorf("failed to start client: %w", err)
 		}
-		if err := authorizeOAuth(ctx, err, redirectURI); err != nil {
+		if err := authorizeOAuth(runCtx, err, redirectURI); err != nil {
 			return err
 		}
-		if err := c.Start(ctx); err != nil {
+		if err := c.Start(runCtx); err != nil {
 			return fmt.Errorf("failed to start client after authorization: %w", err)
 		}
 	}
@@ -88,15 +90,19 @@ func run(mode, query, redirectURI string) error {
 		},
 	}
 
-	initResult, err := c.Initialize(ctx, initReq)
+	initResult, err := callWithTimeout(runCtx, callTimeout, func(callCtx context.Context) (*mcp.InitializeResult, error) {
+		return c.Initialize(callCtx, initReq)
+	})
 	if err != nil {
 		if !client.IsOAuthAuthorizationRequiredError(err) {
 			return fmt.Errorf("failed to initialize client: %w", err)
 		}
-		if err := authorizeOAuth(ctx, err, redirectURI); err != nil {
+		if err := authorizeOAuth(runCtx, err, redirectURI); err != nil {
 			return err
 		}
-		initResult, err = c.Initialize(ctx, initReq)
+		initResult, err = callWithTimeout(runCtx, callTimeout, func(callCtx context.Context) (*mcp.InitializeResult, error) {
+			return c.Initialize(callCtx, initReq)
+		})
 		if err != nil {
 			return fmt.Errorf("failed to initialize client after authorization: %w", err)
 		}
@@ -104,7 +110,9 @@ func run(mode, query, redirectURI string) error {
 
 	fmt.Printf("Connected to %s %s\n", initResult.ServerInfo.Name, initResult.ServerInfo.Version)
 
-	toolsResult, err := c.ListTools(ctx, mcp.ListToolsRequest{})
+	toolsResult, err := callWithTimeout(runCtx, callTimeout, func(callCtx context.Context) (*mcp.ListToolsResult, error) {
+		return c.ListTools(callCtx, mcp.ListToolsRequest{})
+	})
 	if err != nil {
 		return fmt.Errorf("failed to list tools: %w", err)
 	}
@@ -125,9 +133,26 @@ func run(mode, query, redirectURI string) error {
 		"limit": 5,
 	}
 
-	callResult, err := c.CallTool(ctx, callReq)
+	callResult, err := callWithTimeout(runCtx, callTimeout, func(callCtx context.Context) (*mcp.CallToolResult, error) {
+		return c.CallTool(callCtx, callReq)
+	})
 	if err != nil {
 		return fmt.Errorf("failed to call search tool: %w", err)
+	}
+	if callResult.IsError {
+		var diag strings.Builder
+		for _, content := range callResult.Content {
+			if textContent, ok := content.(mcp.TextContent); ok && textContent.Text != "" {
+				if diag.Len() > 0 {
+					diag.WriteString("; ")
+				}
+				diag.WriteString(textContent.Text)
+			}
+		}
+		if diag.Len() == 0 {
+			return errors.New("search tool returned an error")
+		}
+		return fmt.Errorf("search tool returned an error: %s", diag.String())
 	}
 
 	fmt.Println("\nSearch results:")
@@ -140,7 +165,21 @@ func run(mode, query, redirectURI string) error {
 	return nil
 }
 
-func authorizeOAuth(ctx context.Context, authErr error, redirectURI string) error {
+func callWithTimeout[T any](parent context.Context, timeout time.Duration, fn func(context.Context) (T, error)) (T, error) {
+	ctx, cancel := context.WithTimeout(parent, timeout)
+	defer cancel()
+	return fn(ctx)
+}
+
+type oauthCallbackRequest struct {
+	params   url.Values
+	resultCh chan error
+}
+
+func authorizeOAuth(parentCtx context.Context, authErr error, redirectURI string) error {
+	authCtx, cancel := context.WithTimeout(parentCtx, oauthTimeout)
+	defer cancel()
+
 	oauthHandler := client.GetOAuthHandler(authErr)
 	if oauthHandler == nil {
 		return errors.New("missing OAuth handler in authorization error")
@@ -155,21 +194,66 @@ func authorizeOAuth(ctx context.Context, authErr error, redirectURI string) erro
 		callbackPath = "/"
 	}
 
-	callbackChan := make(chan url.Values, 1)
+	codeVerifier, err := client.GenerateCodeVerifier()
+	if err != nil {
+		return fmt.Errorf("failed to generate PKCE code verifier: %w", err)
+	}
+	codeChallenge := client.GenerateCodeChallenge(codeVerifier)
+
+	state, err := client.GenerateState()
+	if err != nil {
+		return fmt.Errorf("failed to generate OAuth state: %w", err)
+	}
+
+	callbackChan := make(chan oauthCallbackRequest, 1)
 	var sendOnce sync.Once
 	mux := http.NewServeMux()
 	mux.HandleFunc(callbackPath, func(w http.ResponseWriter, r *http.Request) {
+		query := r.URL.Query()
+		states := query["state"]
+		if len(states) != 1 || states[0] != state {
+			http.Error(w, "Invalid or missing OAuth state", http.StatusBadRequest)
+			return
+		}
+
+		var resultCh chan error
 		sendOnce.Do(func() {
-			callbackChan <- r.URL.Query()
+			resultCh = make(chan error, 1)
+			callbackChan <- oauthCallbackRequest{
+				params:   query,
+				resultCh: resultCh,
+			}
 		})
-		w.Header().Set("Content-Type", "text/html")
+		if resultCh == nil {
+			http.Error(w, "OAuth callback already processed", http.StatusConflict)
+			return
+		}
+
+		var cbErr error
+		select {
+		case cbErr = <-resultCh:
+		case <-r.Context().Done():
+			return
+		case <-authCtx.Done():
+			http.Error(w, "Authorization timed out", http.StatusRequestTimeout)
+			return
+		}
+
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		if cbErr != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			if _, writeErr := w.Write([]byte("<html><body><h1>Authorization Failed</h1><p>Authorization was denied or could not be completed. Return to the terminal for details.</p></body></html>")); writeErr != nil {
+				log.Printf("Error writing OAuth failure response: %v", writeErr)
+			}
+			return
+		}
 		if _, writeErr := w.Write([]byte("<html><body><h1>Authorization Successful</h1><p>You can close this window.</p></body></html>")); writeErr != nil {
 			log.Printf("Error writing OAuth callback response: %v", writeErr)
 		}
 	})
 
 	lc := net.ListenConfig{}
-	ln, err := lc.Listen(ctx, "tcp", redirectURL.Host)
+	ln, err := lc.Listen(authCtx, "tcp", redirectURL.Host)
 	if err != nil {
 		return fmt.Errorf("failed to listen on %s: %w", redirectURL.Host, err)
 	}
@@ -185,24 +269,13 @@ func authorizeOAuth(ctx context.Context, authErr error, redirectURI string) erro
 		}
 	}()
 
-	codeVerifier, err := client.GenerateCodeVerifier()
-	if err != nil {
-		return fmt.Errorf("failed to generate PKCE code verifier: %w", err)
-	}
-	codeChallenge := client.GenerateCodeChallenge(codeVerifier)
-
-	state, err := client.GenerateState()
-	if err != nil {
-		return fmt.Errorf("failed to generate OAuth state: %w", err)
-	}
-
 	if oauthHandler.GetClientID() == "" {
-		if err := oauthHandler.RegisterClient(ctx, "mcp-go-claude-mem-example"); err != nil {
+		if err := oauthHandler.RegisterClient(authCtx, "mcp-go-claude-mem-example"); err != nil {
 			return fmt.Errorf("failed to register OAuth client: %w", err)
 		}
 	}
 
-	authURL, err := oauthHandler.GetAuthorizationURL(ctx, state, codeChallenge)
+	authURL, err := oauthHandler.GetAuthorizationURL(authCtx, state, codeChallenge)
 	if err != nil {
 		return fmt.Errorf("failed to get authorization URL: %w", err)
 	}
@@ -210,15 +283,24 @@ func authorizeOAuth(ctx context.Context, authErr error, redirectURI string) erro
 	fmt.Printf("Open the following URL to authorize Claude-Mem:\n%s\n", authURL)
 	openBrowser(authURL)
 
-	var params url.Values
+	var req oauthCallbackRequest
 	select {
-	case params = <-callbackChan:
-	case <-ctx.Done():
-		return fmt.Errorf("timed out waiting for OAuth callback: %w", ctx.Err())
+	case req = <-callbackChan:
+	case <-authCtx.Done():
+		return fmt.Errorf("timed out waiting for OAuth callback: %w", authCtx.Err())
 	}
 
-	if err := oauthHandler.ProcessAuthorizationCallback(ctx, params, codeVerifier); err != nil {
-		return fmt.Errorf("failed to complete OAuth callback: %w", err)
+	cbErr := oauthHandler.ProcessAuthorizationCallback(authCtx, req.params, codeVerifier)
+	req.resultCh <- cbErr
+
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer shutdownCancel()
+	if shutdownErr := server.Shutdown(shutdownCtx); shutdownErr != nil {
+		log.Printf("Error shutting down OAuth callback server: %v", shutdownErr)
+	}
+
+	if cbErr != nil {
+		return fmt.Errorf("failed to complete OAuth callback: %w", cbErr)
 	}
 
 	return nil
