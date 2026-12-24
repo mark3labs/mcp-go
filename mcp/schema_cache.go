@@ -242,7 +242,8 @@ func LoadSchemaCache(path string) (*SchemaCache, error) {
 // pointers, slices, arrays, maps, and anonymous structs. A named type also
 // records its definition (a struct's fields, at every level, or the
 // underlying type), so function-local types with the same name get distinct
-// keys; a type that refers back to itself is only named at that point.
+// keys. Each named type is written out once; a later use of it, such as a
+// recursive one, refers back to that first definition.
 // Renaming or moving the type, or changing its definition, will change this
 // key, so callers that need a stable identifier across refactors should pass
 // an explicit key to [SchemaCache.Warm] and [WithCachedInputSchemaKey].
@@ -253,44 +254,45 @@ func TypeKey[T any]() string {
 }
 
 func schemaTypeKey(t reflect.Type) string {
-	return schemaTypeKeyFor(t, map[reflect.Type]bool{})
+	return schemaTypeKeyFor(t, map[reflect.Type]int{})
 }
 
 // schemaTypeKeyFor builds the key for t. Function-local types share their
 // package path and name, so a named type also records its definition: a
-// struct's fields, or the underlying type. path holds the named types being
-// expanded above t; a type that refers back to one of them is only named
-// there, which keeps keys finite for recursive types.
-func schemaTypeKeyFor(t reflect.Type, path map[reflect.Type]bool) string {
+// struct's fields, or the underlying type. Each named type is written out
+// once, the first time it appears; seen numbers them in that order, and any
+// later use, recursive or repeated, is written as a reference to that number.
+// That keeps keys finite for recursive types and small for types that reuse
+// a named type in many fields.
+func schemaTypeKeyFor(t reflect.Type, seen map[reflect.Type]int) string {
 	if t.Name() != "" {
 		if t.PkgPath() == "" {
 			// Predeclared types such as int and string.
 			return t.Name()
 		}
 		key := t.PkgPath() + "." + t.Name()
-		if path[t] {
-			return key
+		if n, ok := seen[t]; ok {
+			return key + "@" + strconv.Itoa(n)
 		}
-		path[t] = true
-		defer delete(path, t)
-		return key + " " + underlyingTypeKey(t, path)
+		seen[t] = len(seen)
+		return key + " " + underlyingTypeKey(t, seen)
 	}
-	return underlyingTypeKey(t, path)
+	return underlyingTypeKey(t, seen)
 }
 
 // underlyingTypeKey builds the key for t's structure, ignoring its name.
-func underlyingTypeKey(t reflect.Type, path map[reflect.Type]bool) string {
+func underlyingTypeKey(t reflect.Type, seen map[reflect.Type]int) string {
 	switch t.Kind() {
 	case reflect.Pointer:
-		return "*" + schemaTypeKeyFor(t.Elem(), path)
+		return "*" + schemaTypeKeyFor(t.Elem(), seen)
 	case reflect.Slice:
-		return "[]" + schemaTypeKeyFor(t.Elem(), path)
+		return "[]" + schemaTypeKeyFor(t.Elem(), seen)
 	case reflect.Array:
-		return "[" + strconv.Itoa(t.Len()) + "]" + schemaTypeKeyFor(t.Elem(), path)
+		return "[" + strconv.Itoa(t.Len()) + "]" + schemaTypeKeyFor(t.Elem(), seen)
 	case reflect.Map:
-		return "map[" + schemaTypeKeyFor(t.Key(), path) + "]" + schemaTypeKeyFor(t.Elem(), path)
+		return "map[" + schemaTypeKeyFor(t.Key(), seen) + "]" + schemaTypeKeyFor(t.Elem(), seen)
 	case reflect.Struct:
-		return structTypeKey(t, path)
+		return structTypeKey(t, seen)
 	case reflect.Interface, reflect.Func, reflect.Chan:
 		if t.Name() == "" {
 			return t.String()
@@ -301,7 +303,7 @@ func underlyingTypeKey(t reflect.Type, path map[reflect.Type]bool) string {
 	}
 }
 
-func structTypeKey(t reflect.Type, path map[reflect.Type]bool) string {
+func structTypeKey(t reflect.Type, seen map[reflect.Type]int) string {
 	var key strings.Builder
 	key.WriteString("struct {")
 	for i := range t.NumField() {
@@ -318,7 +320,7 @@ func structTypeKey(t reflect.Type, path map[reflect.Type]bool) string {
 			key.WriteString(field.Name)
 			key.WriteString(" ")
 		}
-		key.WriteString(schemaTypeKeyFor(field.Type, path))
+		key.WriteString(schemaTypeKeyFor(field.Type, seen))
 		if field.Tag != "" {
 			key.WriteString(" ")
 			key.WriteString(strconv.Quote(string(field.Tag)))

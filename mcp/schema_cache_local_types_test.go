@@ -3,6 +3,7 @@ package mcp
 import (
 	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -109,4 +110,28 @@ func TestSchemaTypeKeyStopsAtRecursiveTypes(t *testing.T) {
 	assert.Contains(t, key, "Next *github.com/mark3labs/mcp-go/mcp.schemaKeyNode")
 	assert.Contains(t, key, "Back *github.com/mark3labs/mcp-go/mcp.schemaKeyNode")
 	assert.Equal(t, "int", schemaTypeKey(reflect.TypeFor[int]()))
+}
+
+type schemaKeyLevel3 struct {
+	A string `json:"a"`
+}
+
+type schemaKeyLevel2 struct {
+	A, B, C schemaKeyLevel3
+}
+
+type schemaKeyLevel1 struct {
+	A, B, C schemaKeyLevel2
+}
+
+type schemaKeyLevel0 struct {
+	A, B, C schemaKeyLevel1
+}
+
+func TestSchemaTypeKeyWritesRepeatedTypesOnce(t *testing.T) {
+	key := schemaTypeKey(reflect.TypeFor[schemaKeyLevel0]())
+	for _, name := range []string{"schemaKeyLevel1 struct", "schemaKeyLevel2 struct", "schemaKeyLevel3 struct"} {
+		assert.Equal(t, 1, strings.Count(key, name), "%s should be written out once in %q", name, key)
+	}
+	assert.Equal(t, 2, strings.Count(key, "schemaKeyLevel1@"))
 }
