@@ -3470,6 +3470,7 @@ func (s *MCPServer) sendTaskStatusNotification(entry *taskEntry, task mcp.Task) 
 		"status":        task.Status,
 		"createdAt":     task.CreatedAt,
 		"lastUpdatedAt": task.LastUpdatedAt,
+		"ttl":           nil, // required by the spec, null means unlimited
 	}
 
 	if task.StatusMessage != "" {
