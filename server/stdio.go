@@ -55,6 +55,34 @@ type StdioServer struct {
 	writeMu        sync.Mutex // Protects concurrent writes
 	listenMu       sync.Mutex
 	listening      bool
+	// notifyFlush lets a response wait until the notifications queued before
+	// it have been written. It is set for the duration of each Listen.
+	notifyFlush atomic.Pointer[notificationFlusher]
+}
+
+// notificationFlusher asks the notification writer of a Listen to write out
+// what is queued and confirm.
+type notificationFlusher struct {
+	requests chan chan struct{}
+	stopped  chan struct{}
+}
+
+// flush returns once every notification queued before the call is written,
+// or once the notification writer has stopped.
+func (f *notificationFlusher) flush() {
+	if f == nil {
+		return
+	}
+	done := make(chan struct{})
+	select {
+	case f.requests <- done:
+	case <-f.stopped:
+		return
+	}
+	select {
+	case <-done:
+	case <-f.stopped:
+	}
 }
 
 // toolCallWork represents a queued tool call request
@@ -478,13 +506,27 @@ func (s *StdioServer) SetContextFunc(fn StdioContextFunc) {
 // handleNotifications continuously processes notifications from the session's notification channel
 // and writes them to the provided output. It runs until the context is cancelled.
 // Any errors encountered while writing notifications are logged but do not stop the handler.
-func (s *StdioServer) handleNotifications(ctx context.Context, stdout io.Writer, notifications <-chan mcp.JSONRPCNotification) {
+func (s *StdioServer) handleNotifications(ctx context.Context, stdout io.Writer, notifications <-chan mcp.JSONRPCNotification, flusher *notificationFlusher) {
+	defer close(flusher.stopped)
+	write := func(notification mcp.JSONRPCNotification) {
+		if err := s.writeResponse(notification, stdout); err != nil {
+			s.errLogger.Printf("Error writing notification: %v", err)
+		}
+	}
 	for {
 		select {
 		case notification := <-notifications:
-			if err := s.writeResponse(notification, stdout); err != nil {
-				s.errLogger.Printf("Error writing notification: %v", err)
+			write(notification)
+		case done := <-flusher.requests:
+			// A response is about to be written: write the notifications
+			// its handler queued first, so none follows the response. Only
+			// those already queued: this goroutine is the channel's only
+			// reader, so the count can't shrink, and later notifications
+			// can't hold the response back.
+			for n := len(notifications); n > 0; n-- {
+				write(<-notifications)
 			}
+			close(done)
 		case <-ctx.Done():
 			return
 		}
@@ -658,7 +700,12 @@ func (s *StdioServer) Listen(
 	}
 
 	// Start notification handler
-	go s.handleNotifications(ctx, stdout, session.notifications)
+	flusher := &notificationFlusher{
+		requests: make(chan chan struct{}),
+		stopped:  make(chan struct{}),
+	}
+	s.notifyFlush.Store(flusher)
+	go s.handleNotifications(ctx, stdout, session.notifications, flusher)
 
 	// Process input stream
 	err := s.processInputStream(ctx, reader, stdout)
@@ -824,6 +871,7 @@ func (s *StdioServer) handleRequest(ctx context.Context, id any, rawMessage json
 	if response == nil {
 		return nil
 	}
+	s.notifyFlush.Load().flush()
 	return s.writeResponse(response, writer)
 }
 

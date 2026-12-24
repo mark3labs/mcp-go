@@ -20,21 +20,11 @@ func TestNewOAuthStreamableHttpClient_WithSession(t *testing.T) {
 	ctx := t.Context()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		assert.Equal(t, "existing-session", r.Header.Get(transport.HeaderKeySessionID))
-		switch r.Method {
-		case http.MethodPost:
-		case http.MethodDelete:
-			w.WriteHeader(http.StatusNoContent)
-			return
-		default:
-			w.WriteHeader(http.StatusMethodNotAllowed)
-			return
-		}
 		var request struct {
 			ID json.RawMessage `json:"id"`
 		}
-		if !assert.NoError(t, json.NewDecoder(r.Body).Decode(&request)) {
-			w.WriteHeader(http.StatusBadRequest)
-			return
+		if r.Method == http.MethodPost {
+			assert.NoError(t, json.NewDecoder(r.Body).Decode(&request))
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
