@@ -301,6 +301,7 @@ type MCPServer struct {
 	outputValidator              *outputSchemaValidator
 	strictInputSchemaDefault     bool
 	tracer                       tracing.Tracer
+	semConvSpanNames             bool
 	propagator                   tracing.Propagator
 	metaPropagator               tracing.MetaPropagator
 	requestLogger                *slog.Logger
@@ -2118,6 +2119,7 @@ func (s *MCPServer) handleGetPrompt(
 			err:  fmt.Errorf("prompt '%s' not found: %w", request.Params.Name, ErrPromptNotFound),
 		}
 	}
+	s.nameMessageSpan(ctx, mcp.MethodPromptsGet, request.Params.Name)
 
 	finalHandler := handler
 
@@ -2380,6 +2382,7 @@ func (s *MCPServer) handleToolCall(
 			err:  fmt.Errorf("tool '%s' not found: %w", request.Params.Name, ErrToolNotFound),
 		}
 	}
+	s.nameMessageSpan(ctx, mcp.MethodToolsCall, request.Params.Name)
 
 	// Validate task support requirements
 	if tool.Tool.Execution != nil && tool.Tool.Execution.TaskSupport == mcp.TaskSupportRequired {
