@@ -69,6 +69,53 @@ func TestTaskAugmentedToolCallHonorsInputSchemaValidation(t *testing.T) {
 	})
 }
 
+type changingToolSession struct {
+	sessionTestClientWithTools
+	lookups     atomic.Int32
+	replacement ServerTool
+}
+
+func (s *changingToolSession) GetSessionTools() map[string]ServerTool {
+	if s.lookups.Add(1) == 1 {
+		return s.sessionTestClientWithTools.GetSessionTools()
+	}
+	return map[string]ServerTool{"work": s.replacement}
+}
+
+func TestTaskCallExecutesValidatedSessionTool(t *testing.T) {
+	srv := NewMCPServer("tasks", "1.0", WithToolCapabilities(false), WithInputSchemaValidation(), WithTaskCapabilities(true, true, true))
+	ran := make(chan string, 1)
+	handler := func(label string) ToolHandlerFunc {
+		return func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			ran <- label
+			return mcp.NewToolResultText(label), nil
+		}
+	}
+	support := mcp.WithTaskSupport(mcp.TaskSupportOptional)
+	session := &changingToolSession{
+		sessionTestClientWithTools: sessionTestClientWithTools{sessionID: "session", initialized: true},
+		replacement:                ServerTool{Tool: mcp.NewTool("work", support), Handler: handler("replacement")},
+	}
+	session.SetSessionTools(map[string]ServerTool{
+		"work": {
+			Tool:    mcp.NewTool("work", support, mcp.WithString("name", mcp.Required())),
+			Handler: handler("original"),
+		},
+	})
+
+	ctx := srv.WithContext(t.Context(), session)
+	resp := srv.HandleMessage(ctx, []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"work","arguments":{"name":"Ada"},"task":{}}}`))
+	require.IsType(t, mcp.JSONRPCResponse{}, resp, "%+v", resp)
+	require.IsType(t, &mcp.CreateTaskResult{}, resp.(mcp.JSONRPCResponse).Result)
+	select {
+	case got := <-ran:
+		assert.Equal(t, "original", got)
+	case <-time.After(time.Second):
+		t.Fatal("task handler did not run")
+	}
+	assert.Equal(t, int32(1), session.lookups.Load())
+}
+
 func TestTaskToolHonorsInputSchemaValidation(t *testing.T) {
 	var called atomic.Int32
 	srv := NewMCPServer("tasks", "1.0", WithInputSchemaValidation(), WithTaskCapabilities(true, true, true))
