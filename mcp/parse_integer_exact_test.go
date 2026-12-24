@@ -16,7 +16,9 @@ func TestParseIntegerHelpersKeepExactJSONIntegers(t *testing.T) {
 		"max": 9223372036854775807,
 		"umax": 18446744073709551615,
 		"small": 42,
-		"negzero": -0
+		"negzero": -0,
+		"neg": -9007199254740993,
+		"edge": 9007199254740992
 	}}}`), &req))
 
 	// Above 2^53 the decoded float64 rounds; the helpers must read the
@@ -43,7 +45,16 @@ func TestParseIntegerHelpersKeepExactJSONIntegers(t *testing.T) {
 	assert.Equal(t, uint64(0), ParseUInt64(req, "negzero", 7))
 	assert.Equal(t, uint8(0), ParseUInt8(req, "negzero", 7))
 
+	// Negative values and the 2^53 boundary keep their literal too.
+	assert.Equal(t, int64(-9007199254740993), ParseInt64(req, "neg", 1))
+	assert.Equal(t, int64(9007199254740992), ParseInt64(req, "edge", -1))
+
 	// Ordinary values are unchanged.
 	assert.Equal(t, int8(42), ParseInt8(req, "small", -1))
 	assert.Equal(t, uint16(42), ParseUInt16(req, "small", 0))
+
+	// Below 2^53 the decoded value is used as it stands, so a handler's
+	// change to it is kept.
+	req.GetArguments()["small"] = float64(7)
+	assert.Equal(t, int8(7), ParseInt8(req, "small", -1))
 }

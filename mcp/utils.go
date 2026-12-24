@@ -1067,9 +1067,10 @@ func ParseBoolean(request CallToolRequest, key string, defaultValue bool) bool {
 func integerArgument(request CallToolRequest, key string, defaultValue any) any {
 	value := ParseArgument(request, key, defaultValue)
 	decoded, ok := value.(float64)
-	if !ok || decoded == 0 {
-		// Zero is exact as a float64, and keeping it there lets a JSON -0
-		// still parse as an unsigned zero.
+	if !ok || math.Abs(decoded) < 1<<53 {
+		// Below 2^53 the decoded float64 is already exact, so skip
+		// re-reading the raw arguments. This also keeps a JSON -0 an
+		// unsigned zero.
 		return value
 	}
 	raw := strings.TrimSpace(string(request.rawArgument(key)))
