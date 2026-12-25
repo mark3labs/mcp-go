@@ -2,6 +2,7 @@ package transport
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -23,9 +24,10 @@ import (
 // can be exercised deterministically without spawning a subprocess.
 func newBareStdio() *Stdio {
 	return &Stdio{
-		responses: make(map[string]chan *JSONRPCResponse),
-		done:      make(chan struct{}),
-		logger:    slog.New(slog.NewTextHandler(io.Discard, nil)),
+		stdinWriteSlot: make(chan struct{}, 1),
+		responses:      make(map[string]chan *JSONRPCResponse),
+		done:           make(chan struct{}),
+		logger:         slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
 }
 
@@ -268,6 +270,91 @@ func TestStdio_SendNotification_WriteError(t *testing.T) {
 	require.EqualError(t, err, "failed to write notification: stdin broken")
 }
 
+type stdioMarshalHook func()
+
+func (hook stdioMarshalHook) MarshalJSON() ([]byte, error) {
+	hook()
+	return []byte("null"), nil
+}
+
+func TestStdio_QueuedWriteStopsBeforeReachingStdin(t *testing.T) {
+	for _, kind := range []string{"request", "notification"} {
+		for _, stop := range []string{"cancel", "close"} {
+			t.Run(kind+"/"+stop, func(t *testing.T) {
+				writer := &blockingWriter{entered: make(chan struct{}), release: make(chan struct{})}
+				var releaseOnce sync.Once
+				defer releaseOnce.Do(func() { close(writer.release) })
+				var wire bytes.Buffer
+				stdio := NewIO(strings.NewReader(""), nopWriteCloser{io.MultiWriter(writer, &wire)}, nil)
+				first := make(chan error, 1)
+				go func() {
+					first <- stdio.SendNotification(t.Context(), mcp.JSONRPCNotification{
+						JSONRPC: "2.0", Notification: mcp.Notification{Method: "active"},
+					})
+				}()
+				select {
+				case <-writer.entered:
+				case <-time.After(2 * time.Second):
+					t.Fatal("first message did not reach stdin")
+				}
+
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				marshaled := make(chan struct{})
+				hook := stdioMarshalHook(func() { close(marshaled) })
+				queued := make(chan error, 1)
+				id := mcp.NewRequestId(int64(1))
+				go func() {
+					if kind == "request" {
+						_, err := stdio.SendRequest(ctx, JSONRPCRequest{
+							JSONRPC: "2.0", ID: id, Method: "queued", Params: hook,
+						})
+						queued <- err
+					} else {
+						queued <- stdio.SendNotification(ctx, mcp.JSONRPCNotification{
+							JSONRPC: "2.0",
+							Notification: mcp.Notification{
+								Method: "queued",
+								Params: mcp.NotificationParams{AdditionalFields: map[string]any{"hook": hook}},
+							},
+						})
+					}
+				}()
+				select {
+				case <-marshaled:
+				case <-time.After(2 * time.Second):
+					t.Fatal("queued message did not pass its initial context check")
+				}
+
+				wantErr := context.Canceled
+				if stop == "close" {
+					require.NoError(t, stdio.Close())
+					wantErr = ErrTransportClosed
+				} else {
+					cancel()
+				}
+				select {
+				case err := <-queued:
+					require.ErrorIs(t, err, wantErr)
+				case <-time.After(2 * time.Second):
+					t.Fatal("queued message did not return while stdin was busy")
+				}
+				releaseOnce.Do(func() { close(writer.release) })
+				select {
+				case err := <-first:
+					require.NoError(t, err)
+				case <-time.After(2 * time.Second):
+					t.Fatal("active write did not finish")
+				}
+				require.NotContains(t, wire.String(), "queued")
+				stdio.mu.RLock()
+				defer stdio.mu.RUnlock()
+				require.NotContains(t, stdio.responses, id.String())
+			})
+		}
+	}
+}
+
 // TestStdio_SendNotification_Success verifies a notification is written to
 // stdin without error.
 func TestStdio_SendNotification_Success(t *testing.T) {
@@ -488,6 +575,56 @@ func TestStdio_StartAfterClose(t *testing.T) {
 	require.True(t, output.IsClosed())
 	_, err := logging.Read(make([]byte, 1))
 	require.ErrorIs(t, err, io.ErrClosedPipe)
+}
+
+func TestStdio_ConcurrentStartWaitsForInitialization(t *testing.T) {
+	startErr := errors.New("could not create subprocess")
+	entered, release := make(chan struct{}), make(chan struct{})
+	var enteredOnce, releaseOnce sync.Once
+	defer releaseOnce.Do(func() { close(release) })
+	stdio := NewStdioWithOptions("unused", nil, nil, WithCommandFunc(
+		func(context.Context, string, []string, []string) (*exec.Cmd, error) {
+			enteredOnce.Do(func() { close(entered) })
+			<-release
+			return nil, startErr
+		}))
+	first := make(chan error, 1)
+	go func() { first <- stdio.Start(t.Context()) }()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first Start did not reach the command factory")
+	}
+
+	waiting := make(chan struct{})
+	waitCtx := &closeOnDoneContext{
+		Context: t.Context(),
+		armed:   true,
+		close:   func() { close(waiting) },
+	}
+	second := make(chan error, 1)
+	go func() { second <- stdio.Start(waitCtx) }()
+	select {
+	case err := <-second:
+		t.Fatalf("second Start returned before initialization finished: %v", err)
+	case <-waiting:
+	case <-time.After(5 * time.Second):
+		t.Fatal("second Start did not wait for initialization")
+	}
+
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.ErrorIs(t, stdio.Start(canceled), context.Canceled)
+
+	releaseOnce.Do(func() { close(release) })
+	for _, result := range []<-chan error{first, second} {
+		select {
+		case err := <-result:
+			require.ErrorIs(t, err, startErr)
+		case <-time.After(5 * time.Second):
+			t.Fatal("Start did not return after initialization failed")
+		}
+	}
 }
 
 // TestStdio_CloseDuringCommandFactory keeps factory callbacks outside cleanup locks.

@@ -877,7 +877,9 @@ func TestStdio_Close_KillsHungChildOnWindows(t *testing.T) {
 	}()
 
 	select {
-	case <-closeErrCh:
+	case err := <-closeErrCh:
+		var exitErr *exec.ExitError
+		require.ErrorAs(t, err, &exitErr)
 	case <-time.After(deadline):
 		t.Fatalf("Close() did not return within %s", deadline)
 	}
@@ -1004,7 +1006,7 @@ func TestStdio_LargeMessages(t *testing.T) {
 
 // TestStdio_ConcurrentWritesDoNotInterleave verifies that concurrent calls to
 // SendRequest and SendNotification do not interleave bytes on the subprocess's
-// stdin. Without the stdinMu serialization, large JSON-RPC frames written from
+// stdin. Without write serialization, large JSON-RPC frames written from
 // different goroutines can be fragmented by the Go runtime or the OS pipe
 // buffer (POSIX guarantees atomicity only up to PIPE_BUF == 4096 bytes), which
 // corrupts messages read line-by-line by the subprocess.
