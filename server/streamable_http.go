@@ -2643,6 +2643,14 @@ func (s *StreamableHTTPServer) newSession(sessionID string) *streamableHttpSessi
 	session := newStreamableHttpSession(sessionID, s.sessionTools, s.sessionResources, s.sessionResourceTemplates, s.sessionLogLevels, &s.requestIDCounter)
 	session.pendingRequests = s.pendingRequests
 	session.lifetime = s.pendingRequests.lifetime(sessionID)
+	if sessionID == "" {
+		// The shared stores are keyed by session ID, so without one all requests
+		// would share an entry. Each is a session of its own.
+		session.tools = newSessionToolsStore()
+		session.resources = newSessionResourcesStore()
+		session.resourceTemplates = newSessionResourceTemplatesStore()
+		session.logLevels = newSessionLogLevelsStore()
+	}
 	// Default to whether the server has an owner record for the ID. The request
 	// handlers override this with the result of their ownership check, which
 	// also covers a session torn down between that check and this call.

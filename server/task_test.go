@@ -1128,7 +1128,7 @@ func TestMCPServer_TaskStatusNotifications(t *testing.T) {
 		}
 	})
 
-	t.Run("notification omits optional fields when nil", func(t *testing.T) {
+	t.Run("notification sends null ttl and omits pollInterval when nil", func(t *testing.T) {
 		// Create a task without TTL and pollInterval
 		entry, err := server.createTask(ctx, "task-notify-no-fields", "test-tool", nil, nil)
 		require.NoError(t, err)
@@ -1147,8 +1147,9 @@ func TestMCPServer_TaskStatusNotifications(t *testing.T) {
 			params := notification.Params.AdditionalFields
 			require.NotNil(t, params)
 
-			_, hasTTL := params["ttl"]
-			assert.False(t, hasTTL, "ttl should not be present when nil")
+			ttl, hasTTL := params["ttl"]
+			assert.True(t, hasTTL, "ttl is required, null means unlimited")
+			assert.Nil(t, ttl)
 
 			_, hasPollInterval := params["pollInterval"]
 			assert.False(t, hasPollInterval, "pollInterval should not be present when nil")

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -126,4 +127,46 @@ func TestListenAndUnsubscribeDoNotRaceOnFilter(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+type activeListenTransport struct {
+	pendingSubscriptionTransport
+	started chan context.Context
+}
+
+func (s *activeListenTransport) SendRequest(ctx context.Context, _ transport.JSONRPCRequest) (*transport.JSONRPCResponse, error) {
+	s.started <- ctx
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestListenWithDoneContextKeepsActiveSubscription(t *testing.T) {
+	tr := &activeListenTransport{started: make(chan context.Context, 1)}
+	c := NewClient(tr)
+	c.initialized.Store(true)
+	c.protocolVersion = mcp.ProtocolVersion20260728
+
+	filter := mcp.SubscriptionFilter{ToolsListChanged: true}
+	stop, err := c.ListenAsync(t.Context(), filter, nil)
+	require.NoError(t, err)
+	defer stop()
+	var active context.Context
+	select {
+	case active = <-tr.started:
+	case <-time.After(time.Second):
+		t.Fatal("listener did not start")
+	}
+
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	expired, cancelDeadline := context.WithDeadline(t.Context(), time.Time{})
+	defer cancelDeadline()
+	for _, ctx := range []context.Context{cancelled, expired} {
+		err := c.Listen(ctx, mcp.SubscriptionFilter{ResourceSubscriptions: []string{"file:///new"}})
+		require.ErrorIs(t, err, ctx.Err())
+		require.ErrorAs(t, err, new(*transport.Error))
+		require.NoError(t, active.Err(), "a replacement that cannot start must not stop the active stream")
+		require.Equal(t, filter, c.PendingSubscriptionFilter())
+		require.Empty(t, tr.started)
+	}
 }

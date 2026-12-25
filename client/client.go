@@ -32,6 +32,7 @@ type Client struct {
 	elicitationHandler ElicitationHandler
 	invalidToolHandler InvalidToolHandler
 	tracer             tracing.Tracer
+	semConvSpanNames   bool
 	propagator         tracing.Propagator
 	metaPropagator     tracing.MetaPropagator
 
@@ -300,9 +301,12 @@ func (c *Client) sendRequest(
 		return nil, fmt.Errorf("client not initialized")
 	}
 
-	var toolName string
-	if toolParams, ok := params.(mcp.CallToolParams); ok {
-		toolName = toolParams.Name
+	var target string
+	switch p := params.(type) {
+	case mcp.CallToolParams:
+		target = p.Name
+	case mcp.GetPromptParams:
+		target = p.Name
 	}
 
 	// Protocol version 2026-07-28 carries the protocol version, client
@@ -314,7 +318,7 @@ func (c *Client) sendRequest(
 
 	id := c.nextRequestID()
 
-	ctx, header, span := c.startSendSpan(ctx, method, header, toolName)
+	ctx, header, span := c.startSendSpan(ctx, method, header, target)
 
 	request := transport.JSONRPCRequest{
 		JSONRPC: mcp.JSONRPC_VERSION,
