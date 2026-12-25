@@ -174,6 +174,9 @@ func (c *InProcessTransport) sessionForSend() (*server.InProcessSession, error) 
 	return c.pendingSession, nil
 }
 
+// SendRequest handles the request on the server and returns its response.
+// Close cancels the context of a request still being handled, and the request
+// then returns ErrTransportClosed.
 func (c *InProcessTransport) SendRequest(ctx context.Context, request JSONRPCRequest) (*JSONRPCResponse, error) {
 	session, err := c.sessionForSend()
 	if err != nil {
@@ -191,7 +194,22 @@ func (c *InProcessTransport) SendRequest(ctx context.Context, request JSONRPCReq
 		ctx = c.server.WithContext(ctx, session)
 	}
 
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() {
+		select {
+		case <-c.done:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+
 	respMessage := c.server.HandleMessage(ctx, requestBytes)
+	select {
+	case <-c.done:
+		return nil, ErrTransportClosed
+	default:
+	}
 	respByte, err := json.Marshal(respMessage)
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal response message: %w", err)
