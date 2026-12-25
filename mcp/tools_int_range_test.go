@@ -64,8 +64,11 @@ func TestCallToolRequest_RejectsRawNumbersThatRoundIntoIntRange(t *testing.T) {
 	}{
 		{"integer", belowMin},
 		{"decimal", belowMin + ".0"},
+		{"fraction outside range", belowMin + ".5"},
 		{"exponent", belowMin + "0e-1"},
 		{"long decimal", belowMin + "." + strings.Repeat("0", 70)},
+		{"long exponent", belowMin + strings.Repeat("0", 70) + "E-70"},
+		{"shifted fraction", "-0." + strings.Repeat("0", 70) + belowMin[1:] + "e" + strconv.Itoa(70+len(belowMin)-1)},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -98,19 +101,32 @@ func TestCallToolRequest_RejectsRawNumbersThatRoundIntoIntRange(t *testing.T) {
 }
 
 func TestCallToolRequest_IntTruncatesFractionsInsideRange(t *testing.T) {
-	raw := strconv.Itoa(math.MinInt) + ".9"
-	var request CallToolRequest
-	require.NoError(t, json.Unmarshal(
-		[]byte(`{"params":{"name":"lookup","arguments":{"count":`+raw+`,"ids":[`+raw+`]}}}`),
-		&request,
-	))
+	minimum := strconv.Itoa(math.MinInt)
+	tests := []struct {
+		name string
+		raw  string
+	}{
+		{"decimal", minimum + ".9"},
+		{"long decimal", minimum + ".9" + strings.Repeat("0", 70)},
+		{"long exponent", minimum + strings.Repeat("0", 70) + "e-70"},
+		{"shifted fraction", "-0." + strings.Repeat("0", 70) + minimum[1:] + "9e" + strconv.Itoa(70+len(minimum)-1)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var request CallToolRequest
+			require.NoError(t, json.Unmarshal(
+				[]byte(`{"params":{"name":"lookup","arguments":{"count":`+tt.raw+`,"ids":[`+tt.raw+`]}}}`),
+				&request,
+			))
 
-	assert.Equal(t, math.MinInt, request.GetInt("count", 99))
-	count, err := request.RequireInt("count")
-	require.NoError(t, err)
-	assert.Equal(t, math.MinInt, count)
-	assert.Equal(t, []int{math.MinInt}, request.GetIntSlice("ids", nil))
-	ids, err := request.RequireIntSlice("ids")
-	require.NoError(t, err)
-	assert.Equal(t, []int{math.MinInt}, ids)
+			assert.Equal(t, math.MinInt, request.GetInt("count", 99))
+			count, err := request.RequireInt("count")
+			require.NoError(t, err)
+			assert.Equal(t, math.MinInt, count)
+			assert.Equal(t, []int{math.MinInt}, request.GetIntSlice("ids", nil))
+			ids, err := request.RequireIntSlice("ids")
+			require.NoError(t, err)
+			assert.Equal(t, []int{math.MinInt}, ids)
+		})
+	}
 }

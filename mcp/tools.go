@@ -295,19 +295,57 @@ func floatArgumentToInt(rawVal json.RawMessage, value float64) (int, bool) {
 	if err != nil || f != value || (f > -1 && f < 1) || f < float64(math.MinInt) || f > float64(math.MaxInt) {
 		return floatToInt(value)
 	}
+	if atMin {
+		return parseNegativeIntegerPart(s)
+	}
 	rat, ok := new(big.Rat).SetString(s)
-	if !ok || (!rat.IsInt() && !atMin) {
+	if !ok || !rat.IsInt() {
 		return floatToInt(value)
 	}
-	// Integer accessors truncate fractions toward zero. Check the exact
-	// integer part when rounding might hide an overflow at the lower bound.
-	var whole big.Int
-	whole.Quo(rat.Num(), rat.Denom())
-	i, err := strconv.Atoi(whole.String())
+	i, err := strconv.Atoi(rat.Num().String())
 	if err != nil {
 		return 0, false
 	}
 	return i, true
+}
+
+// parseNegativeIntegerPart truncates a valid negative JSON number toward zero.
+// Only the significant integer digits are copied, even for long fractions.
+func parseNegativeIntegerPart(s string) (int, bool) {
+	const maxIntDigits = 19 // The largest signed 64-bit magnitude has 19 digits.
+	mantissa := s[1:]
+	exponent := 0
+	if i := strings.IndexAny(mantissa, "eE"); i >= 0 {
+		var err error
+		exponent, err = strconv.Atoi(mantissa[i+1:])
+		if err != nil {
+			return 0, false
+		}
+		mantissa = mantissa[:i]
+	}
+
+	whole, fraction, _ := strings.Cut(mantissa, ".")
+	whole = strings.TrimLeft(whole, "0")
+	digitsBeforePoint := len(whole)
+	if whole == "" {
+		significant := strings.TrimLeft(fraction, "0")
+		digitsBeforePoint = len(significant) - len(fraction)
+		fraction = significant
+	}
+	if exponent < 1-digitsBeforePoint || exponent > maxIntDigits-digitsBeforePoint {
+		return 0, false
+	}
+	digits := digitsBeforePoint + exponent
+	var integer [1 + maxIntDigits]byte
+	integer[0] = '-'
+	dst := integer[1 : 1+digits]
+	written := copy(dst, whole)
+	written += copy(dst[written:], fraction)
+	for i := written; i < len(dst); i++ {
+		dst[i] = '0'
+	}
+	n, err := strconv.Atoi(string(integer[:1+digits]))
+	return n, err == nil
 }
 
 // floatToInt converts a float argument the way int(v) does, truncating
