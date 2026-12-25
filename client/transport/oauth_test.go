@@ -344,96 +344,58 @@ func TestOAuthHandler_ProcessAuthorizationResponse_StateValidation(t *testing.T)
 }
 
 func TestOAuthHandler_SetExpectedState_CrossRequestScenario(t *testing.T) {
-	// Simulate the scenario where different OAuthHandler instances are used
-	// for initialization and callback steps (different HTTP request handlers)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/.well-known/oauth-authorization-server":
+			issuer := "http://" + r.Host
+			_ = json.NewEncoder(w).Encode(AuthServerMetadata{
+				Issuer:                issuer,
+				AuthorizationEndpoint: issuer + "/authorize",
+				TokenEndpoint:         issuer + "/token",
+			})
+		case "/token":
+			assert.Equal(t, http.MethodPost, r.Method)
+			assert.NoError(t, r.ParseForm())
+			assert.Equal(t, "test-code", r.PostForm.Get("code"))
+			assert.Equal(t, "test-code-verifier", r.PostForm.Get("code_verifier"))
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(OAuthError{ErrorCode: "invalid_grant"})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(server.Close)
 
 	config := OAuthConfig{
 		ClientID:              "test-client",
 		RedirectURI:           "http://localhost:8085/callback",
 		Scopes:                []string{"mcp.read", "mcp.write"},
 		TokenStore:            NewMemoryTokenStore(),
-		AuthServerMetadataURL: "http://example.com/.well-known/oauth-authorization-server",
+		AuthServerMetadataURL: server.URL + "/.well-known/oauth-authorization-server",
 		PKCEEnabled:           true,
 	}
+	ctx := t.Context()
+	const state = "generated-state-value-123"
+	initiator := NewOAuthHandler(config)
+	_, err := initiator.GetAuthorizationURL(ctx, state, GenerateCodeChallenge("test-code-verifier"))
+	require.NoError(t, err)
+	require.Equal(t, state, initiator.GetExpectedState())
 
-	// Step 1: First handler instance (initialization request)
-	// This simulates the handler that generates the authorization URL
-	handler1 := NewOAuthHandler(config)
+	callback := NewOAuthHandler(config)
+	require.Empty(t, callback.GetExpectedState())
+	callback.SetExpectedState(initiator.GetExpectedState())
+	require.Equal(t, state, callback.GetExpectedState())
 
-	// Mock the server metadata for the first handler
-	handler1.serverMetadata = &AuthServerMetadata{
-		Issuer:                "http://example.com",
-		AuthorizationEndpoint: "http://example.com/authorize",
-		TokenEndpoint:         "http://example.com/token",
-	}
+	err = callback.ProcessAuthorizationResponse(ctx, "test-code", "wrong-state", "test-code-verifier")
+	require.ErrorIs(t, err, ErrInvalidState)
+	require.Equal(t, state, callback.GetExpectedState())
 
-	// Generate state and get authorization URL (this would typically be done in the init handler)
-	testState := "generated-state-value-123"
-	_, err := handler1.GetAuthorizationURL(t.Context(), testState, "test-code-challenge")
-	if err != nil {
-		// We expect this to fail since we're not actually connecting to a server,
-		// but it should still store the expected state
-		if !strings.Contains(err.Error(), "connection") && !strings.Contains(err.Error(), "dial") {
-			t.Errorf("Expected connection error, got: %v", err)
-		}
-	}
-
-	// Verify the state was stored in the first handler
-	if handler1.GetExpectedState() != testState {
-		t.Errorf("Expected state %s to be stored in first handler, got %s", testState, handler1.GetExpectedState())
-	}
-
-	// Step 2: Second handler instance (callback request)
-	// This simulates a completely separate handler instance that would be created
-	// in a different HTTP request handler for processing the OAuth callback
-	handler2 := NewOAuthHandler(config)
-
-	// Mock the server metadata for the second handler
-	handler2.serverMetadata = &AuthServerMetadata{
-		Issuer:                "http://example.com",
-		AuthorizationEndpoint: "http://example.com/authorize",
-		TokenEndpoint:         "http://example.com/token",
-	}
-
-	// Initially, the second handler has no expected state
-	if handler2.GetExpectedState() != "" {
-		t.Errorf("Expected second handler to have empty state initially, got %s", handler2.GetExpectedState())
-	}
-
-	// Step 3: Transfer the state from the first handler to the second
-	// This is the key functionality being tested - setting the expected state
-	// in a different handler instance
-	handler2.SetExpectedState(testState)
-
-	// Verify the state was transferred correctly
-	if handler2.GetExpectedState() != testState {
-		t.Errorf("Expected state %s to be set in second handler, got %s", testState, handler2.GetExpectedState())
-	}
-
-	// Step 4: Test that state validation works correctly in the second handler
-
-	// Test with correct state - should pass validation but fail at token exchange
-	// (since we're not actually running a real OAuth server)
-	err = handler2.ProcessAuthorizationResponse(t.Context(), "test-code", testState, "test-code-verifier")
-	if err == nil {
-		t.Errorf("Expected error due to token exchange failure, got nil")
-	}
-	// Should NOT be ErrInvalidState since the state matches
-	if errors.Is(err, ErrInvalidState) {
-		t.Errorf("Got ErrInvalidState with matching state, should have failed at token exchange instead")
-	}
-
-	// Verify state was cleared after processing (even though token exchange failed)
-	if handler2.GetExpectedState() != "" {
-		t.Errorf("Expected state to be cleared after processing, got %s", handler2.GetExpectedState())
-	}
-
-	// Step 5: Test with wrong state after resetting
-	handler2.SetExpectedState("different-state-value")
-	err = handler2.ProcessAuthorizationResponse(t.Context(), "test-code", testState, "test-code-verifier")
-	if !errors.Is(err, ErrInvalidState) {
-		t.Errorf("Expected ErrInvalidState with wrong state, got %v", err)
-	}
+	err = callback.ProcessAuthorizationResponse(ctx, "test-code", state, "test-code-verifier")
+	var tokenErr OAuthError
+	require.ErrorAs(t, err, &tokenErr)
+	require.Equal(t, "invalid_grant", tokenErr.ErrorCode)
+	require.Empty(t, callback.GetExpectedState())
 }
 
 func TestMemoryTokenStore_ContextCancellation(t *testing.T) {
