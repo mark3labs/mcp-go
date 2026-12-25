@@ -77,6 +77,9 @@ var (
 
 // asType attempts to cast the given interface to the given type
 func asType[T any](content any) (*T, bool) {
+	if ptr, ok := content.(*T); ok {
+		return ptr, ptr != nil
+	}
 	tc, ok := content.(T)
 	if !ok {
 		return nil, false
@@ -535,6 +538,26 @@ func NewListToolsResult(tools []Tool, nextCursor Cursor) *ListToolsResult {
 	}
 }
 
+// NewListSkillsResult creates a skills/list result. A nil skills slice is
+// stored as an empty slice so the result marshals as "skills":[] and can be
+// decoded again. ListSkillsResult rejects a JSON null skills member.
+func NewListSkillsResult(skills []Skill, nextCursor Cursor) *ListSkillsResult {
+	if skills == nil {
+		skills = []Skill{}
+	}
+	return &ListSkillsResult{
+		PaginatedResult: PaginatedResult{
+			NextCursor: nextCursor,
+		},
+		Skills: skills,
+	}
+}
+
+// NewGetSkillResult creates a skills/get result.
+func NewGetSkillResult(skill Skill) *GetSkillResult {
+	return &GetSkillResult{Skill: skill}
+}
+
 // NewInitializeResult creates a new InitializeResult
 func NewInitializeResult(
 	protocolVersion string,
@@ -670,6 +693,15 @@ func ParseContent(contentMap map[string]any) (Content, error) {
 				c.Size = &size
 			}
 		}
+		if icons := contentMap["icons"]; icons != nil {
+			raw, err := json.Marshal(icons)
+			if err != nil {
+				return nil, fmt.Errorf("encoding resource_link icons: %w", err)
+			}
+			if err := json.Unmarshal(raw, &c.Icons); err != nil {
+				return nil, fmt.Errorf("decoding resource_link icons: %w", err)
+			}
+		}
 		c.Annotations = annotations
 		c.Meta = meta
 		return c, nil
@@ -712,7 +744,13 @@ func ParseContent(contentMap map[string]any) (Content, error) {
 		}
 		isError, _ := contentMap["isError"].(bool)
 		var contentItems []Content
-		if rawContent, ok := contentMap["content"].([]any); ok {
+		if value := contentMap["content"]; value != nil {
+			rawContent, ok := value.([]any)
+			if !ok {
+				return nil, fmt.Errorf("tool_result content: expected array, got %T", value)
+			}
+			// An explicitly empty array stays [] when encoded again.
+			contentItems = make([]Content, 0, len(rawContent))
 			for i, item := range rawContent {
 				itemMap, ok := item.(map[string]any)
 				if !ok {
@@ -762,6 +800,65 @@ func ParseSamplingContent(content any) (any, error) {
 	}
 }
 
+// ParseCreateMessageParams decodes a sampling request from the wire, keeping
+// the original structured tool results alongside the decoded values.
+func ParseCreateMessageParams(data json.RawMessage) (CreateMessageParams, error) {
+	var params CreateMessageParams
+	if err := json.Unmarshal(data, &params); err != nil {
+		return CreateMessageParams{}, fmt.Errorf("failed to unmarshal params: %w", err)
+	}
+	var wire struct {
+		Messages []struct {
+			Content json.RawMessage `json:"content"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return CreateMessageParams{}, err
+	}
+	for i := range params.Messages {
+		content, err := parseWireSamplingContent(params.Messages[i].Content, wire.Messages[i].Content)
+		if err != nil {
+			return CreateMessageParams{}, fmt.Errorf("messages[%d]: %w", i, err)
+		}
+		params.Messages[i].Content = content
+	}
+	return params, nil
+}
+
+func parseWireSamplingContent(value any, raw json.RawMessage) (any, error) {
+	content, err := ParseSamplingContent(value)
+	if err != nil {
+		return nil, err
+	}
+	switch blocks := content.(type) {
+	case ToolResultContent:
+		if blocks.StructuredContent != nil {
+			var fields map[string]json.RawMessage
+			if err := json.Unmarshal(raw, &fields); err != nil {
+				return nil, err
+			}
+			blocks.RawStructuredContent = fields["structuredContent"]
+		}
+		return blocks, nil
+	case []Content:
+		var fields []map[string]json.RawMessage
+		for i, block := range blocks {
+			result, ok := block.(ToolResultContent)
+			if !ok || result.StructuredContent == nil {
+				continue
+			}
+			if fields == nil {
+				if err := json.Unmarshal(raw, &fields); err != nil {
+					return nil, err
+				}
+			}
+			result.RawStructuredContent = fields[i]["structuredContent"]
+			blocks[i] = result
+		}
+	}
+	return content, nil
+}
+
 // resultEnvelope holds the fields a result carries outside its payload: the
 // SEP-2322 round-trip fields and the SEP-2549 cache hints.
 type resultEnvelope struct {
@@ -780,6 +877,20 @@ func parseResultEnvelope(rawMessage json.RawMessage) (resultEnvelope, error) {
 		return resultEnvelope{}, fmt.Errorf("failed to unmarshal response: %w", err)
 	}
 	return envelope, nil
+}
+
+// parseResultMeta keeps integer progress tokens intact and matches only the
+// exact _meta key, unlike the case-insensitive matching on struct fields.
+func parseResultMeta(raw json.RawMessage) (*Meta, error) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return nil, err
+	}
+	var meta Meta
+	if err := json.Unmarshal(fields["_meta"], &meta); err != nil {
+		return nil, err
+	}
+	return &meta, nil
 }
 
 func ParseGetPromptResult(rawMessage *json.RawMessage) (*GetPromptResult, error) {
@@ -802,10 +913,10 @@ func ParseGetPromptResult(rawMessage *json.RawMessage) (*GetPromptResult, error)
 	result.InputRequests = envelope.InputRequests
 	result.RequestState = envelope.RequestState
 
-	meta, ok := jsonContent["_meta"]
-	if ok {
-		if metaMap, ok := meta.(map[string]any); ok {
-			result.Meta = NewMetaFromMap(metaMap)
+	if _, ok := jsonContent["_meta"].(map[string]any); ok {
+		result.Meta, err = parseResultMeta(*rawMessage)
+		if err != nil {
+			return nil, err
 		}
 	}
 
@@ -949,10 +1060,10 @@ func ParseReadResourceResult(rawMessage *json.RawMessage) (*ReadResourceResult, 
 	result.TTLMs = envelope.TTLMs
 	result.CacheScope = envelope.CacheScope
 
-	meta, ok := jsonContent["_meta"]
-	if ok {
-		if metaMap, ok := meta.(map[string]any); ok {
-			result.Meta = NewMetaFromMap(metaMap)
+	if _, ok := jsonContent["_meta"].(map[string]any); ok {
+		result.Meta, err = parseResultMeta(*rawMessage)
+		if err != nil {
+			return nil, err
 		}
 	}
 
@@ -1311,6 +1422,11 @@ func ToInt64Ptr(i int64) *int64 {
 func GetTextFromContent(content any) string {
 	switch c := content.(type) {
 	case TextContent:
+		return c.Text
+	case *TextContent:
+		if c == nil {
+			return fmt.Sprint(c)
+		}
 		return c.Text
 	case map[string]any:
 		// Handle JSON unmarshaled content

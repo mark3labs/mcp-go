@@ -102,7 +102,11 @@ func (r CallToolRequest) BindArguments(target any) error {
 	}
 
 	if len(r.Params.RawArguments) > 0 {
-		return json.Unmarshal(r.Params.RawArguments, target)
+		data, err := r.Params.marshalArguments()
+		if err != nil {
+			return err
+		}
+		return json.Unmarshal(data, target)
 	}
 
 	// Fast-path: already raw JSON
@@ -159,9 +163,13 @@ func (p *CallToolParams) UnmarshalJSON(data []byte) error {
 	return json.Unmarshal(raw.Arguments, &p.Arguments)
 }
 
-// MarshalJSON re-emits preserved raw arguments when available.
+// MarshalJSON preserves exact numbers while honoring changes to Arguments.
 func (p CallToolParams) MarshalJSON() ([]byte, error) {
 	if len(p.RawArguments) > 0 {
+		arguments, err := p.marshalArguments()
+		if err != nil {
+			return nil, err
+		}
 		type params struct {
 			Name      string          `json:"name"`
 			Arguments json.RawMessage `json:"arguments,omitempty"`
@@ -171,7 +179,7 @@ func (p CallToolParams) MarshalJSON() ([]byte, error) {
 		}
 		return json.Marshal(params{
 			Name:                 p.Name,
-			Arguments:            p.RawArguments,
+			Arguments:            arguments,
 			Meta:                 p.Meta,
 			Task:                 p.Task,
 			MultiRoundTripParams: p.MultiRoundTripParams,
@@ -180,6 +188,62 @@ func (p CallToolParams) MarshalJSON() ([]byte, error) {
 
 	type alias CallToolParams
 	return json.Marshal(alias(p))
+}
+
+func (p CallToolParams) marshalArguments() ([]byte, error) {
+	var original any
+	if err := json.Unmarshal(p.RawArguments, &original); err != nil {
+		return nil, err
+	}
+	if reflect.DeepEqual(p.Arguments, original) {
+		return p.RawArguments, nil
+	}
+
+	decoder := json.NewDecoder(bytes.NewReader(p.RawArguments))
+	decoder.UseNumber()
+	if err := decoder.Decode(&original); err != nil {
+		return nil, err
+	}
+	return json.Marshal(preserveArgumentNumbers(p.Arguments, original))
+}
+
+// preserveArgumentNumbers restores exact numbers only at unchanged positions.
+// Recursion follows the original JSON tree, so changed cyclic values still reach
+// json.Marshal's cycle detection rather than being traversed indefinitely here.
+func preserveArgumentNumbers(value, original any) any {
+	switch current := value.(type) {
+	case float64:
+		if number, ok := original.(json.Number); ok {
+			if decoded, err := number.Float64(); err == nil && decoded == current {
+				return number
+			}
+		}
+	case map[string]any:
+		previous, ok := original.(map[string]any)
+		if !ok || current == nil {
+			break
+		}
+		updated := make(map[string]any, len(current))
+		for key, item := range current {
+			updated[key] = preserveArgumentNumbers(item, previous[key])
+		}
+		return updated
+	case []any:
+		previous, ok := original.([]any)
+		if !ok || current == nil {
+			break
+		}
+		updated := make([]any, len(current))
+		for i, item := range current {
+			var old any
+			if i < len(previous) {
+				old = previous[i]
+			}
+			updated[i] = preserveArgumentNumbers(item, old)
+		}
+		return updated
+	}
+	return value
 }
 
 // RequireString returns a string argument by key, or an error if not found or not a string
@@ -192,11 +256,6 @@ func (r CallToolRequest) RequireString(key string) (string, error) {
 		return "", fmt.Errorf("argument %q is not a string", key)
 	}
 	return "", fmt.Errorf("required argument %q not found", key)
-}
-
-// rawIntArgument parses an exact int argument from RawArguments when present.
-func (r CallToolRequest) rawIntArgument(key string) (int, bool) {
-	return parseRawInt(r.rawArgument(key))
 }
 
 func (r CallToolRequest) rawArgument(key string) json.RawMessage {
@@ -218,50 +277,55 @@ func (r CallToolRequest) rawArgumentSlice(key string) []json.RawMessage {
 	return items
 }
 
-func parseRawInt(rawVal json.RawMessage) (int, bool) {
+// floatArgumentToInt uses raw JSON only when it still matches the decoded value.
+// In particular, a raw number below MinInt can round up to MinInt in float64.
+func floatArgumentToInt(rawVal json.RawMessage, value float64) (int, bool) {
 	s := strings.TrimSpace(string(rawVal))
 	if i, err := strconv.Atoi(s); err == nil {
-		return i, true
+		if float64(i) == value {
+			return i, true
+		}
+		return floatToInt(value)
 	}
-	if len(s) > 64 || !strings.ContainsAny(s, ".eE") {
-		return 0, false
+	atMin := value == float64(math.MinInt)
+	if !atMin && (len(s) > 64 || !strings.ContainsAny(s, ".eE")) {
+		return floatToInt(value)
 	}
 	f, err := strconv.ParseFloat(s, 64)
-	if err != nil || (f > -1 && f < 1) || f < float64(math.MinInt) || f > float64(math.MaxInt) {
-		return 0, false
+	if err != nil || f != value || (f > -1 && f < 1) || f < float64(math.MinInt) || f > float64(math.MaxInt) {
+		return floatToInt(value)
 	}
 	rat, ok := new(big.Rat).SetString(s)
-	if !ok || !rat.IsInt() {
-		return 0, false
+	if !ok || (!rat.IsInt() && !atMin) {
+		return floatToInt(value)
 	}
-	i, err := strconv.Atoi(rat.Num().String())
+	// Integer accessors truncate fractions toward zero. Check the exact
+	// integer part when rounding might hide an overflow at the lower bound.
+	var whole big.Int
+	whole.Quo(rat.Num(), rat.Denom())
+	i, err := strconv.Atoi(whole.String())
 	if err != nil {
 		return 0, false
 	}
 	return i, true
 }
 
-// float64ToInt converts a float64 to int without overflowing. It reports
-// false for NaN, infinities, and values outside the int range, in which case
-// callers must fall back instead of performing an overflowing conversion.
-//
-// The upper bound uses a strict comparison against float64(math.MaxInt)+1
-// because float64(math.MaxInt) rounds up to the next power of two, which is
-// one past the largest representable int.
-func float64ToInt(v float64) (int, bool) {
-	if math.IsNaN(v) || math.IsInf(v, 0) || v < float64(math.MinInt) || v >= float64(math.MaxInt)+1 {
+// floatToInt converts a float argument the way int(v) does, truncating
+// toward zero, but reports false for values int cannot hold. Converting
+// those directly is implementation-defined in Go: on amd64 a count of 1e30
+// from a client silently became math.MinInt instead of an error or the
+// caller's default. The upper bound is exclusive because float64(math.MaxInt)
+// rounds up to 2^63, which no int holds; exact raw JSON integers at the
+// boundary still arrive through floatArgumentToInt before this is consulted.
+func floatToInt(v float64) (int, bool) {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
 		return 0, false
 	}
-	return int(v), true
-}
-
-// rawIsIntegerLiteral reports whether raw is a JSON integer literal (no
-// fractional or exponent part). An integer literal that parseRawInt rejects
-// is outside the int range, so callers must not fall back to a lossy float64
-// conversion that would round it back into range.
-func rawIsIntegerLiteral(raw json.RawMessage) bool {
-	s := strings.TrimSpace(string(raw))
-	return len(s) > 0 && !strings.ContainsAny(s, ".eE")
+	n := math.Trunc(v)
+	if n < float64(math.MinInt) || n >= math.Ldexp(1, strconv.IntSize-1) {
+		return 0, false
+	}
+	return int(n), true
 }
 
 // GetInt returns an int argument by key, or the default value if not found
@@ -272,13 +336,7 @@ func (r CallToolRequest) GetInt(key string, defaultValue int) int {
 		case int:
 			return v
 		case float64:
-			if i, ok := r.rawIntArgument(key); ok {
-				return i
-			}
-			if raw := r.rawArgument(key); raw != nil && rawIsIntegerLiteral(raw) {
-				return defaultValue
-			}
-			if i, ok := float64ToInt(v); ok {
+			if i, ok := floatArgumentToInt(r.rawArgument(key), v); ok {
 				return i
 			}
 		case string:
@@ -298,16 +356,10 @@ func (r CallToolRequest) RequireInt(key string) (int, error) {
 		case int:
 			return v, nil
 		case float64:
-			if i, ok := r.rawIntArgument(key); ok {
+			if i, ok := floatArgumentToInt(r.rawArgument(key), v); ok {
 				return i, nil
 			}
-			if raw := r.rawArgument(key); raw != nil && rawIsIntegerLiteral(raw) {
-				return 0, fmt.Errorf("argument %q is out of int range", key)
-			}
-			if i, ok := float64ToInt(v); ok {
-				return i, nil
-			}
-			return 0, fmt.Errorf("argument %q is out of int range", key)
+			return 0, fmt.Errorf("argument %q cannot be converted to int", key)
 		case string:
 			if i, err := strconv.Atoi(v); err == nil {
 				return i, nil
@@ -462,13 +514,13 @@ func (r CallToolRequest) GetIntSlice(key string, defaultValue []int) []int {
 				case int:
 					result = append(result, num)
 				case float64:
+					var raw json.RawMessage
 					if i < len(rawItems) {
-						if exact, ok := parseRawInt(rawItems[i]); ok {
-							result = append(result, exact)
-							continue
-						}
+						raw = rawItems[i]
 					}
-					result = append(result, int(num))
+					if converted, ok := floatArgumentToInt(raw, num); ok {
+						result = append(result, converted)
+					}
 				case string:
 					if i, err := strconv.Atoi(num); err == nil {
 						result = append(result, i)
@@ -497,13 +549,15 @@ func (r CallToolRequest) RequireIntSlice(key string) ([]int, error) {
 				case int:
 					result = append(result, num)
 				case float64:
+					var raw json.RawMessage
 					if i < len(rawItems) {
-						if exact, ok := parseRawInt(rawItems[i]); ok {
-							result = append(result, exact)
-							continue
-						}
+						raw = rawItems[i]
 					}
-					result = append(result, int(num))
+					converted, ok := floatArgumentToInt(raw, num)
+					if !ok {
+						return nil, fmt.Errorf("item %d in argument %q cannot be converted to int", i, key)
+					}
+					result = append(result, converted)
 				case string:
 					if n, err := strconv.Atoi(num); err == nil {
 						result = append(result, n)
@@ -730,7 +784,7 @@ func (r *CallToolResult) UnmarshalJSON(data []byte) error {
 	r.RawStructuredContent = nil
 	r.StructuredContent = nil
 	if len(raw.StructuredContent) > 0 {
-		r.RawStructuredContent = append(json.RawMessage(nil), raw.StructuredContent...)
+		r.RawStructuredContent = raw.StructuredContent
 		if err := json.Unmarshal(raw.StructuredContent, &r.StructuredContent); err != nil {
 			return err
 		}
@@ -815,7 +869,7 @@ func (t Tool) MarshalJSON() ([]byte, error) {
 
 	// Determine which input schema to use
 	if t.RawInputSchema != nil {
-		if t.InputSchema.Type != "" || t.InputSchema.Types != nil {
+		if ToolArgumentsSchema(t.InputSchema).hasStructuredKeywords() {
 			return nil, fmt.Errorf("tool %s has both InputSchema and RawInputSchema set: %w", t.Name, errToolSchemaConflict)
 		}
 		m["inputSchema"] = t.RawInputSchema
@@ -826,7 +880,7 @@ func (t Tool) MarshalJSON() ([]byte, error) {
 
 	// Add output schema if present
 	if t.RawOutputSchema != nil {
-		if t.OutputSchema.Type != "" || t.OutputSchema.Types != nil {
+		if ToolArgumentsSchema(t.OutputSchema).hasStructuredKeywords() {
 			return nil, fmt.Errorf("tool %s has both OutputSchema and RawOutputSchema set: %w", t.Name, errToolSchemaConflict)
 		}
 		m["outputSchema"] = t.RawOutputSchema
@@ -858,6 +912,36 @@ func (t Tool) MarshalJSON() ([]byte, error) {
 	return json.Marshal(m)
 }
 
+// InputSchemaJSON returns the tool's input schema as it appears on the wire,
+// whether it was set with InputSchema or RawInputSchema. It is useful for
+// passing an MCP tool's schema on to another API, such as an LLM's tool
+// definitions.
+func (t Tool) InputSchemaJSON() (json.RawMessage, error) {
+	if t.RawInputSchema != nil {
+		if ToolArgumentsSchema(t.InputSchema).hasStructuredKeywords() {
+			return nil, fmt.Errorf("tool %s has both InputSchema and RawInputSchema set: %w", t.Name, errToolSchemaConflict)
+		}
+		return slices.Clone(t.RawInputSchema), nil
+	}
+	return json.Marshal(t.InputSchema)
+}
+
+// OutputSchemaJSON returns the tool's output schema as it appears on the
+// wire, whether it was set with OutputSchema or RawOutputSchema, or nil when
+// the tool declares none.
+func (t Tool) OutputSchemaJSON() (json.RawMessage, error) {
+	if t.RawOutputSchema != nil {
+		if ToolArgumentsSchema(t.OutputSchema).hasStructuredKeywords() {
+			return nil, fmt.Errorf("tool %s has both OutputSchema and RawOutputSchema set: %w", t.Name, errToolSchemaConflict)
+		}
+		return slices.Clone(t.RawOutputSchema), nil
+	}
+	if t.OutputSchema.Type == "" && t.OutputSchema.Types == nil {
+		return nil, nil
+	}
+	return json.Marshal(t.OutputSchema)
+}
+
 // ToolArgumentsSchema represents a JSON Schema for tool arguments.
 type ToolArgumentsSchema struct {
 	Defs map[string]any `json:"$defs,omitempty"`
@@ -880,6 +964,11 @@ type ToolArgumentsSchema struct {
 	// in Properties are skipped, and keys that are not listed follow in
 	// sorted order. A nil PropertyOrder marshals all keys in sorted order.
 	PropertyOrder []string `json:"-"`
+}
+
+func (s ToolArgumentsSchema) hasStructuredKeywords() bool {
+	return s.Type != "" || s.Types != nil || len(s.Properties) > 0 || len(s.Required) > 0 ||
+		len(s.Defs) > 0 || s.AdditionalProperties != nil || len(s.AdditionalFields) > 0
 }
 
 // ToolInputSchema remains a named type for retro-compatibility, so its JSON
@@ -1602,6 +1691,16 @@ func DefaultArray[T any](value []T) PropertyOption {
 // Property Type Helpers
 //
 
+func setInputProperty(input *ToolInputSchema, name string, schema map[string]any) {
+	if required, ok := schema["required"].(bool); ok && required {
+		delete(schema, "required")
+		if !slices.Contains(input.Required, name) {
+			input.Required = append(input.Required, name)
+		}
+	}
+	input.Properties[name] = schema
+}
+
 // WithInteger adds an integer property to the tool schema.
 // It accepts property options to configure the integer property's behavior and constraints.
 func WithInteger(name string, opts ...PropertyOption) ToolOption {
@@ -1614,13 +1713,7 @@ func WithInteger(name string, opts ...PropertyOption) ToolOption {
 			opt(schema)
 		}
 
-		// Remove required from property schema and add to InputSchema.required
-		if required, ok := schema["required"].(bool); ok && required {
-			delete(schema, "required")
-			t.InputSchema.Required = append(t.InputSchema.Required, name)
-		}
-
-		t.InputSchema.Properties[name] = schema
+		setInputProperty(&t.InputSchema, name, schema)
 	}
 }
 
@@ -1636,13 +1729,7 @@ func WithBoolean(name string, opts ...PropertyOption) ToolOption {
 			opt(schema)
 		}
 
-		// Remove required from property schema and add to InputSchema.required
-		if required, ok := schema["required"].(bool); ok && required {
-			delete(schema, "required")
-			t.InputSchema.Required = append(t.InputSchema.Required, name)
-		}
-
-		t.InputSchema.Properties[name] = schema
+		setInputProperty(&t.InputSchema, name, schema)
 	}
 }
 
@@ -1658,13 +1745,7 @@ func WithNumber(name string, opts ...PropertyOption) ToolOption {
 			opt(schema)
 		}
 
-		// Remove required from property schema and add to InputSchema.required
-		if required, ok := schema["required"].(bool); ok && required {
-			delete(schema, "required")
-			t.InputSchema.Required = append(t.InputSchema.Required, name)
-		}
-
-		t.InputSchema.Properties[name] = schema
+		setInputProperty(&t.InputSchema, name, schema)
 	}
 }
 
@@ -1680,13 +1761,7 @@ func WithString(name string, opts ...PropertyOption) ToolOption {
 			opt(schema)
 		}
 
-		// Remove required from property schema and add to InputSchema.required
-		if required, ok := schema["required"].(bool); ok && required {
-			delete(schema, "required")
-			t.InputSchema.Required = append(t.InputSchema.Required, name)
-		}
-
-		t.InputSchema.Properties[name] = schema
+		setInputProperty(&t.InputSchema, name, schema)
 	}
 }
 
@@ -1703,13 +1778,7 @@ func WithObject(name string, opts ...PropertyOption) ToolOption {
 			opt(schema)
 		}
 
-		// Remove required from property schema and add to InputSchema.required
-		if required, ok := schema["required"].(bool); ok && required {
-			delete(schema, "required")
-			t.InputSchema.Required = append(t.InputSchema.Required, name)
-		}
-
-		t.InputSchema.Properties[name] = schema
+		setInputProperty(&t.InputSchema, name, schema)
 	}
 }
 
@@ -1727,13 +1796,7 @@ func WithArray(name string, opts ...PropertyOption) ToolOption {
 			opt(schema)
 		}
 
-		// Remove required from property schema and add to InputSchema.required
-		if required, ok := schema["required"].(bool); ok && required {
-			delete(schema, "required")
-			t.InputSchema.Required = append(t.InputSchema.Required, name)
-		}
-
-		t.InputSchema.Properties[name] = schema
+		setInputProperty(&t.InputSchema, name, schema)
 	}
 }
 
@@ -1748,13 +1811,7 @@ func WithAny(name string, opts ...PropertyOption) ToolOption {
 			opt(schema)
 		}
 
-		// Remove required from property schema and add to InputSchema.required
-		if required, ok := schema["required"].(bool); ok && required {
-			delete(schema, "required")
-			t.InputSchema.Required = append(t.InputSchema.Required, name)
-		}
-
-		t.InputSchema.Properties[name] = schema
+		setInputProperty(&t.InputSchema, name, schema)
 	}
 }
 
@@ -1849,17 +1906,7 @@ func UniqueItems(unique bool) PropertyOption {
 //
 // Limitations: Only supports simple string arrays. Use Items() for complex objects.
 func WithStringItems(opts ...PropertyOption) PropertyOption {
-	return func(schema map[string]any) {
-		itemSchema := map[string]any{
-			"type": "string",
-		}
-
-		for _, opt := range opts {
-			opt(itemSchema)
-		}
-
-		schema["items"] = itemSchema
-	}
+	return primitiveItems("string", opts)
 }
 
 // WithStringEnumItems configures an array's items to be of type string with a specified enum.
@@ -1889,17 +1936,7 @@ func WithStringEnumItems(values []string) PropertyOption {
 //
 // Limitations: Only supports simple number arrays. Use Items() for complex objects.
 func WithNumberItems(opts ...PropertyOption) PropertyOption {
-	return func(schema map[string]any) {
-		itemSchema := map[string]any{
-			"type": "number",
-		}
-
-		for _, opt := range opts {
-			opt(itemSchema)
-		}
-
-		schema["items"] = itemSchema
-	}
+	return primitiveItems("number", opts)
 }
 
 // WithIntegerItems configures an array's items to be of type integer.
@@ -1914,21 +1951,7 @@ func WithNumberItems(opts ...PropertyOption) PropertyOption {
 //
 // Limitations: Only supports simple integer arrays. Use Items() for complex objects.
 func WithIntegerItems(opts ...PropertyOption) PropertyOption {
-	return func(schema map[string]any) {
-		itemSchema := map[string]any{
-			"type": "integer",
-		}
-
-		for _, opt := range opts {
-			opt(itemSchema)
-		}
-
-		if required, ok := itemSchema["required"].(bool); ok && required {
-			delete(itemSchema, "required")
-		}
-
-		schema["items"] = itemSchema
-	}
+	return primitiveItems("integer", opts)
 }
 
 // WithBooleanItems configures an array's items to be of type boolean.
@@ -1943,15 +1966,18 @@ func WithIntegerItems(opts ...PropertyOption) PropertyOption {
 //
 // Limitations: Only supports simple boolean arrays. Use Items() for complex objects.
 func WithBooleanItems(opts ...PropertyOption) PropertyOption {
+	return primitiveItems("boolean", opts)
+}
+
+func primitiveItems(kind string, opts []PropertyOption) PropertyOption {
 	return func(schema map[string]any) {
-		itemSchema := map[string]any{
-			"type": "boolean",
-		}
-
+		items := map[string]any{"type": kind}
 		for _, opt := range opts {
-			opt(itemSchema)
+			opt(items)
 		}
-
-		schema["items"] = itemSchema
+		if required, ok := items["required"].(bool); ok && required {
+			delete(items, "required")
+		}
+		schema["items"] = items
 	}
 }

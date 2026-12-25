@@ -12,6 +12,15 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// waitForClockPast waits until the clock has moved past start, so a duration
+// measured from start is positive even on a coarse clock such as Windows'.
+func waitForClockPast(t *testing.T, start time.Time) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		return time.Since(start) > 0
+	}, time.Second, time.Millisecond)
+}
+
 func TestTaskHooks_TaskCreated(t *testing.T) {
 	var mu sync.Mutex
 	var capturedMetrics []TaskMetrics
@@ -68,6 +77,7 @@ func TestTaskHooks_TaskCompleted(t *testing.T) {
 	ctx := t.Context()
 	entry, err := server.createTask(ctx, "test-task-2", "test-tool", nil, nil)
 	require.NoError(t, err)
+	waitForClockPast(t, entry.createdAt)
 
 	// Complete the task successfully
 	server.completeTask(entry, "result", nil)
@@ -110,6 +120,7 @@ func TestTaskHooks_TaskFailed(t *testing.T) {
 	ctx := t.Context()
 	entry, err := server.createTask(ctx, "test-task-3", "test-tool", nil, nil)
 	require.NoError(t, err)
+	waitForClockPast(t, entry.createdAt)
 
 	// Fail the task
 	testErr := errors.New("task failed")
@@ -154,6 +165,7 @@ func TestTaskHooks_TaskCancelled(t *testing.T) {
 	ctx := t.Context()
 	entry, err := server.createTask(ctx, "test-task-4", "test-tool", nil, nil)
 	require.NoError(t, err)
+	waitForClockPast(t, entry.createdAt)
 
 	// Add cancel function
 	cancelCtx, cancel := context.WithCancel(ctx)

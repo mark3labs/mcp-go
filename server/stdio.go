@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -15,6 +16,19 @@ import (
 	"syscall"
 
 	"github.com/mark3labs/mcp-go/mcp"
+)
+
+var (
+	// ErrStdioServerListening is returned when Listen is called while a
+	// previous Listen on the same StdioServer is still running.
+	ErrStdioServerListening = errors.New("stdio server is already listening")
+	// ErrStdioServerClosed is returned when a server-initiated request is
+	// attempted after listener input processing ends, or when a pending
+	// request loses its writer to listener shutdown or writer replacement.
+	ErrStdioServerClosed = errors.New("stdio server closed")
+	// ErrStdioServerOverloaded is returned when the queue-full response
+	// backlog is full and Listen must stop accepting input.
+	ErrStdioServerOverloaded = errors.New("stdio server overloaded")
 )
 
 // StdioContextFunc is a function that takes an existing context and returns
@@ -33,11 +47,42 @@ type StdioServer struct {
 
 	// Thread-safe tool call processing
 	toolCallQueue  chan *toolCallWork
+	rejectionSlots chan struct{}
 	workerWg       sync.WaitGroup
 	requestWg      sync.WaitGroup // Tracks in-flight request handlers
 	workerPoolSize int
 	queueSize      int
 	writeMu        sync.Mutex // Protects concurrent writes
+	listenMu       sync.Mutex
+	listening      bool
+	// notifyFlush lets a response wait until the notifications queued before
+	// it have been written. It is set for the duration of each Listen.
+	notifyFlush atomic.Pointer[notificationFlusher]
+}
+
+// notificationFlusher asks the notification writer of a Listen to write out
+// what is queued and confirm.
+type notificationFlusher struct {
+	requests chan chan struct{}
+	stopped  chan struct{}
+}
+
+// flush returns once every notification queued before the call is written,
+// or once the notification writer has stopped.
+func (f *notificationFlusher) flush() {
+	if f == nil {
+		return
+	}
+	done := make(chan struct{})
+	select {
+	case f.requests <- done:
+	case <-f.stopped:
+		return
+	}
+	select {
+	case <-done:
+	case <-f.stopped:
+	}
 }
 
 // toolCallWork represents a queued tool call request
@@ -81,7 +126,11 @@ func WithWorkerPoolSize(size int) StdioOption {
 	}
 }
 
-// WithQueueSize sets the size of the tool call queue
+// WithQueueSize sets the size of the tool call queue.
+// Tool calls received while the queue is full are rejected with a JSON-RPC
+// internal error. The size also limits outstanding queue-full responses.
+// When that limit is exhausted, Listen stops processing input and returns
+// ErrStdioServerOverloaded after pending work finishes.
 func WithQueueSize(size int) StdioOption {
 	return func(s *StdioServer) {
 		const maxQueueSize = 10000
@@ -94,16 +143,28 @@ func WithQueueSize(size int) StdioOption {
 	}
 }
 
-// stdioSession is a static client session, since stdio has only one client.
+// Each Listen owns a notification queue. A late send to a previous listener
+// must never be consumed by the next one, even though both use the ID "stdio".
+type stdioListener struct {
+	*stdioSession
+	notifications chan mcp.JSONRPCNotification
+}
+
+func (s *stdioListener) NotificationChannel() chan<- mcp.JSONRPCNotification {
+	return s.notifications
+}
+
 type stdioSession struct {
 	clientInfoStore // provides Get/SetClientInfo and Get/SetClientCapabilities via method promotion
 
-	notifications       chan mcp.JSONRPCNotification
 	initialized         atomic.Bool
 	loggingLevel        atomic.Value
 	writer              io.Writer                           // for sending requests to client
 	requestID           atomic.Int64                        // for generating unique request IDs
-	mu                  sync.RWMutex                        // protects writer
+	mu                  sync.RWMutex                        // protects writer, done, closed, and generation
+	done                chan struct{}                       // closed when this writer stops serving requests
+	closed              bool                                // input processing ended for the active generation
+	generation          uint64                              // bumped by every SetWriter
 	pendingRequests     map[int64]chan *samplingResponse    // for tracking pending sampling requests
 	pendingElicitations map[int64]chan *elicitationResponse // for tracking pending elicitation requests
 	pendingRoots        map[int64]chan *rootsResponse       // for tracking pending list roots requests
@@ -132,10 +193,6 @@ func (s *stdioSession) SessionID() string {
 	return "stdio"
 }
 
-func (s *stdioSession) NotificationChannel() chan<- mcp.JSONRPCNotification {
-	return s.notifications
-}
-
 func (s *stdioSession) Initialize() {
 	// set default logging level
 	s.loggingLevel.Store(mcp.LoggingLevelError)
@@ -160,12 +217,9 @@ func (s *stdioSession) GetLogLevel() mcp.LoggingLevel {
 
 // RequestSampling sends a sampling request to the client and waits for the response.
 func (s *stdioSession) RequestSampling(ctx context.Context, request mcp.CreateMessageRequest) (*mcp.CreateMessageResult, error) {
-	s.mu.RLock()
-	writer := s.writer
-	s.mu.RUnlock()
-
-	if writer == nil {
-		return nil, fmt.Errorf("no writer available for sending requests")
+	writer, done, err := s.outboundWriter()
+	if err != nil {
+		return nil, err
 	}
 
 	// Generate a unique request ID
@@ -211,7 +265,14 @@ func (s *stdioSession) RequestSampling(ctx context.Context, request mcp.CreateMe
 
 	// Wait for the response or context cancellation
 	select {
+	case <-done:
+		return nil, ErrStdioServerClosed
 	case <-ctx.Done():
+		select {
+		case <-done:
+			return nil, ErrStdioServerClosed
+		default:
+		}
 		return nil, ctx.Err()
 	case response := <-responseChan:
 		if response.err != nil {
@@ -223,12 +284,9 @@ func (s *stdioSession) RequestSampling(ctx context.Context, request mcp.CreateMe
 
 // ListRoots sends an list roots request to the client and waits for the response.
 func (s *stdioSession) ListRoots(ctx context.Context, request mcp.ListRootsRequest) (*mcp.ListRootsResult, error) {
-	s.mu.RLock()
-	writer := s.writer
-	s.mu.RUnlock()
-
-	if writer == nil {
-		return nil, fmt.Errorf("no writer available for sending requests")
+	writer, done, err := s.outboundWriter()
+	if err != nil {
+		return nil, err
 	}
 
 	// Generate a unique request ID
@@ -272,7 +330,14 @@ func (s *stdioSession) ListRoots(ctx context.Context, request mcp.ListRootsReque
 
 	// Wait for the response or context cancellation
 	select {
+	case <-done:
+		return nil, ErrStdioServerClosed
 	case <-ctx.Done():
+		select {
+		case <-done:
+			return nil, ErrStdioServerClosed
+		default:
+		}
 		return nil, ctx.Err()
 	case response := <-responseChan:
 		if response.err != nil {
@@ -284,12 +349,9 @@ func (s *stdioSession) ListRoots(ctx context.Context, request mcp.ListRootsReque
 
 // RequestElicitation sends an elicitation request to the client and waits for the response.
 func (s *stdioSession) RequestElicitation(ctx context.Context, request mcp.ElicitationRequest) (*mcp.ElicitationResult, error) {
-	s.mu.RLock()
-	writer := s.writer
-	s.mu.RUnlock()
-
-	if writer == nil {
-		return nil, fmt.Errorf("no writer available for sending requests")
+	writer, done, err := s.outboundWriter()
+	if err != nil {
+		return nil, err
 	}
 
 	// Generate a unique request ID
@@ -335,7 +397,14 @@ func (s *stdioSession) RequestElicitation(ctx context.Context, request mcp.Elici
 
 	// Wait for the response or context cancellation
 	select {
+	case <-done:
+		return nil, ErrStdioServerClosed
 	case <-ctx.Done():
+		select {
+		case <-done:
+			return nil, ErrStdioServerClosed
+		default:
+		}
 		return nil, ctx.Err()
 	case response := <-responseChan:
 		if response.err != nil {
@@ -345,24 +414,62 @@ func (s *stdioSession) RequestElicitation(ctx context.Context, request mcp.Elici
 	}
 }
 
-// SetWriter sets the writer for sending requests to the client.
-func (s *stdioSession) SetWriter(writer io.Writer) {
+// SetWriter sets the writer for sending requests to the client and returns
+// the generation Listen must pass to markStopped. A later SetWriter advances
+// the generation so an older Listen cannot mark the newer writer closed.
+// Replacing a writer releases its pending requests with ErrStdioServerClosed.
+func (s *stdioSession) SetWriter(writer io.Writer) uint64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.done != nil && !s.closed {
+		close(s.done)
+	}
+	s.generation++
 	s.writer = writer
+	s.done = make(chan struct{})
+	s.closed = false
+	return s.generation
+}
+
+// outboundWriter returns the writer and closure signal for a server-initiated request.
+// After listener input processing ends, it reports ErrStdioServerClosed.
+func (s *stdioSession) outboundWriter() (io.Writer, <-chan struct{}, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.closed {
+		return nil, nil, ErrStdioServerClosed
+	}
+	if s.writer == nil {
+		return nil, nil, fmt.Errorf("no writer available for sending requests")
+	}
+	return s.writer, s.done, nil
+}
+
+// markStopped closes server-initiated sends for gen. A newer SetWriter
+// leaves its writer in place.
+func (s *stdioSession) markStopped(gen uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.generation != gen {
+		return
+	}
+	if s.done != nil && !s.closed {
+		close(s.done)
+	}
+	s.closed = true
+	s.writer = nil
 }
 
 var (
-	_ ClientSession          = (*stdioSession)(nil)
-	_ SessionWithLogging     = (*stdioSession)(nil)
-	_ SessionWithClientInfo  = (*stdioSession)(nil)
-	_ SessionWithSampling    = (*stdioSession)(nil)
-	_ SessionWithElicitation = (*stdioSession)(nil)
-	_ SessionWithRoots       = (*stdioSession)(nil)
+	_ ClientSession          = (*stdioListener)(nil)
+	_ SessionWithLogging     = (*stdioListener)(nil)
+	_ SessionWithClientInfo  = (*stdioListener)(nil)
+	_ SessionWithSampling    = (*stdioListener)(nil)
+	_ SessionWithElicitation = (*stdioListener)(nil)
+	_ SessionWithRoots       = (*stdioListener)(nil)
 )
 
 var stdioSessionInstance = stdioSession{
-	notifications:       make(chan mcp.JSONRPCNotification, 100),
 	pendingRequests:     make(map[int64]chan *samplingResponse),
 	pendingElicitations: make(map[int64]chan *elicitationResponse),
 	pendingRoots:        make(map[int64]chan *rootsResponse),
@@ -399,13 +506,27 @@ func (s *StdioServer) SetContextFunc(fn StdioContextFunc) {
 // handleNotifications continuously processes notifications from the session's notification channel
 // and writes them to the provided output. It runs until the context is cancelled.
 // Any errors encountered while writing notifications are logged but do not stop the handler.
-func (s *StdioServer) handleNotifications(ctx context.Context, stdout io.Writer) {
+func (s *StdioServer) handleNotifications(ctx context.Context, stdout io.Writer, notifications <-chan mcp.JSONRPCNotification, flusher *notificationFlusher) {
+	defer close(flusher.stopped)
+	write := func(notification mcp.JSONRPCNotification) {
+		if err := s.writeResponse(notification, stdout); err != nil {
+			s.errLogger.Printf("Error writing notification: %v", err)
+		}
+	}
 	for {
 		select {
-		case notification := <-stdioSessionInstance.notifications:
-			if err := s.writeResponse(notification, stdout); err != nil {
-				s.errLogger.Printf("Error writing notification: %v", err)
+		case notification := <-notifications:
+			write(notification)
+		case done := <-flusher.requests:
+			// A response is about to be written: write the notifications
+			// its handler queued first, so none follows the response. Only
+			// those already queued: this goroutine is the channel's only
+			// reader, so the count can't shrink, and later notifications
+			// can't hold the response back.
+			for n := len(notifications); n > 0; n-- {
+				write(<-notifications)
 			}
+			close(done)
 		case <-ctx.Done():
 			return
 		}
@@ -495,23 +616,69 @@ func (s *StdioServer) readNextLine(ctx context.Context, reader *bufio.Reader) (s
 // Listen starts listening for JSON-RPC messages on the provided input and writes responses to the provided output.
 // It runs until the context is cancelled or an error occurs.
 // Returns an error if there are issues with reading input or writing output.
+// A context that is already cancelled returns ctx.Err() before a session is
+// registered. A second call while this one is still running returns
+// ErrStdioServerListening. When input processing ends, server-initiated
+// requests on the stdio session fail with ErrStdioServerClosed before Listen
+// waits for handlers to finish. A later Listen installs a new writer.
+// Caller-context cancellation, including cancellation inherited from Listen's
+// context, can release a waiting request with ctx.Err() before listener closure
+// is observed. Once closure is observed, ErrStdioServerClosed takes precedence
+// over context cancellation. Tasks started over the listener are cancelled
+// when Listen returns.
 func (s *StdioServer) Listen(
 	ctx context.Context,
 	stdin io.Reader,
 	stdout io.Writer,
 ) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	s.listenMu.Lock()
+	if s.listening {
+		s.listenMu.Unlock()
+		return ErrStdioServerListening
+	}
+	if err := ctx.Err(); err != nil {
+		s.listenMu.Unlock()
+		return err
+	}
+	s.listening = true
+	s.listenMu.Unlock()
+
+	var (
+		writeGen uint64
+		armed    bool
+	)
+	defer func() {
+		if armed {
+			stdioSessionInstance.markStopped(writeGen)
+		}
+		s.listenMu.Lock()
+		s.listening = false
+		s.listenMu.Unlock()
+	}()
+
 	// Initialize the tool call queue
 	s.toolCallQueue = make(chan *toolCallWork, s.queueSize)
+	s.rejectionSlots = make(chan struct{}, s.queueSize)
 
-	// Set a static client context since stdio only has one client
-	if err := s.server.RegisterSession(ctx, &stdioSessionInstance); err != nil {
+	session := &stdioListener{
+		stdioSession:  &stdioSessionInstance,
+		notifications: make(chan mcp.JSONRPCNotification, 100),
+	}
+	if err := s.server.RegisterSession(ctx, session); err != nil {
 		return fmt.Errorf("register session: %w", err)
 	}
-	defer s.server.UnregisterSession(ctx, stdioSessionInstance.SessionID())
-	ctx = s.server.WithContext(ctx, &stdioSessionInstance)
+	tasksCtx, cancelTasks := context.WithCancel(context.Background())
+	defer cancelTasks()
+	defer s.server.UnregisterSession(ctx, session.SessionID())
+	ctx = s.server.WithContext(ctx, session)
+	ctx = withTaskLifetime(ctx, tasksCtx)
 
 	// Set the writer for sending requests to the client
-	stdioSessionInstance.SetWriter(&lockedWriter{mu: &s.writeMu, w: stdout})
+	writeGen = stdioSessionInstance.SetWriter(&lockedWriter{mu: &s.writeMu, w: stdout})
+	armed = true
 
 	// Add in any custom context.
 	if s.contextFunc != nil {
@@ -533,12 +700,18 @@ func (s *StdioServer) Listen(
 	}
 
 	// Start notification handler
-	go s.handleNotifications(ctx, stdout)
+	flusher := &notificationFlusher{
+		requests: make(chan chan struct{}),
+		stopped:  make(chan struct{}),
+	}
+	s.notifyFlush.Store(flusher)
+	go s.handleNotifications(ctx, stdout, session.notifications, flusher)
 
 	// Process input stream
 	err := s.processInputStream(ctx, reader, stdout)
 
 	// Shutdown workers gracefully
+	stdioSessionInstance.markStopped(writeGen)
 	cancelRequests()
 	close(s.toolCallQueue)
 	s.workerWg.Wait()
@@ -600,7 +773,9 @@ func (s *StdioServer) processMessage(
 			}
 		}
 	}
-	if parsed && !baseMessage.ID.IsNil() {
+	// A message without a method is a response, whose id belongs to the
+	// server's requests and may equal the id of a client request in flight.
+	if parsed && !baseMessage.ID.IsNil() && baseMessage.Method != "" {
 		// Register before handing the request off, so even queued calls
 		// can receive cancellation notifications.
 		id := baseMessage.ID.Value()
@@ -628,9 +803,23 @@ func (s *StdioServer) processMessage(
 				finish()
 				return ctx.Err()
 			default:
-				// Queue is full, process synchronously as fallback.
-				s.errLogger.Printf("Tool call queue full, processing synchronously")
-				return s.handleRequest(reqCtx, id, rawMessage, writer, finish)
+				slots := s.rejectionSlots
+				select {
+				case slots <- struct{}{}:
+				default:
+					finish()
+					return ErrStdioServerOverloaded
+				}
+				s.errLogger.Printf("Tool call queue full, rejecting request")
+				s.requestWg.Go(func() {
+					defer func() { <-slots }()
+					defer finish()
+					response := createErrorResponse(id, mcp.INTERNAL_ERROR, "Tool call queue is full")
+					if err := s.writeResponse(response, writer); err != nil {
+						s.errLogger.Printf("Error writing tool queue full response: %v", err)
+					}
+				})
+				return nil
 			}
 		}
 
@@ -682,6 +871,7 @@ func (s *StdioServer) handleRequest(ctx context.Context, id any, rawMessage json
 	if response == nil {
 		return nil
 	}
+	s.notifyFlush.Load().flush()
 	return s.writeResponse(response, writer)
 }
 
@@ -879,7 +1069,7 @@ func (s *StdioServer) writeResponse(
 	response mcp.JSONRPCMessage,
 	writer io.Writer,
 ) error {
-	responseBytes, err := json.Marshal(response)
+	responseBytes, err := marshalResponse(response)
 	if err != nil {
 		return err
 	}

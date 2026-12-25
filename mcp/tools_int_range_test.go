@@ -3,55 +3,114 @@ package mcp
 import (
 	"encoding/json"
 	"math"
+	"math/big"
 	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-// TestCallToolRequest_IntOutOfRange verifies that integer accessors do not
-// silently overflow when a JSON number lies outside the int range.
-func TestCallToolRequest_IntOutOfRange(t *testing.T) {
-	if strconv.IntSize < 64 {
-		t.Skip("out-of-range integer tests require a 64-bit int")
-	}
-
-	const defaultVal = -999
-
+func TestCallToolRequest_IntOutOfRangeFloat(t *testing.T) {
 	tests := []struct {
-		name          string
-		arguments     string // JSON value for the "n" key
-		wantGet       int
-		wantRequireOK bool
-		wantRequire   int
+		name  string
+		value float64
 	}{
-		{"max int64", `9223372036854775807`, math.MaxInt, true, math.MaxInt},
-		{"min int64", `-9223372036854775808`, math.MinInt, true, math.MinInt},
-		{"above max int64", `9223372036854775808`, defaultVal, false, 0},
-		{"below min int64", `-9223372036854775809`, defaultVal, false, 0},
-		{"large positive overflow", `1e20`, defaultVal, false, 0},
-		{"large negative overflow", `-1e20`, defaultVal, false, 0},
-		{"non-integer truncates", `3.14`, 3, true, 3},
+		{"huge positive", 1e30},
+		{"huge negative", -1e30},
+		{"positive infinity", math.Inf(1)},
+		{"negative infinity", math.Inf(-1)},
+		{"not a number", math.NaN()},
 	}
-
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			var req CallToolRequest
-			require.NoError(t, json.Unmarshal(
-				[]byte(`{"params":{"name":"t","arguments":{"n":`+tt.arguments+`}}}`),
-				&req,
-			))
+			request := CallToolRequest{Params: CallToolParams{Arguments: map[string]any{
+				"count": tt.value,
+				"ids":   []any{1.0, tt.value, 3.0},
+			}}}
 
-			assert.Equal(t, tt.wantGet, req.GetInt("n", defaultVal))
+			assert.Equal(t, 42, request.GetInt("count", 42))
+			_, err := request.RequireInt("count")
+			require.EqualError(t, err, `argument "count" cannot be converted to int`)
 
-			got, err := req.RequireInt("n")
-			if tt.wantRequireOK {
-				require.NoError(t, err)
-				assert.Equal(t, tt.wantRequire, got)
-			} else {
-				require.Error(t, err)
-			}
+			assert.Equal(t, []int{1, 3}, request.GetIntSlice("ids", nil))
+			_, err = request.RequireIntSlice("ids")
+			require.EqualError(t, err, `item 1 in argument "ids" cannot be converted to int`)
 		})
 	}
+}
+
+func TestCallToolRequest_IntOutOfRangeWireValue(t *testing.T) {
+	var request CallToolRequest
+	require.NoError(t, json.Unmarshal(
+		[]byte(`{"params":{"name":"lookup","arguments":{"count":1e30,"ids":[1,1e30]}}}`),
+		&request,
+	))
+
+	assert.Equal(t, 42, request.GetInt("count", 42))
+	_, err := request.RequireInt("count")
+	require.EqualError(t, err, `argument "count" cannot be converted to int`)
+	_, err = request.RequireIntSlice("ids")
+	require.EqualError(t, err, `item 1 in argument "ids" cannot be converted to int`)
+}
+
+func TestCallToolRequest_RejectsRawNumbersThatRoundIntoIntRange(t *testing.T) {
+	minimum := big.NewInt(int64(math.MinInt))
+	belowMin := new(big.Int).Sub(minimum, big.NewInt(1)).String()
+	tests := []struct {
+		name string
+		raw  string
+	}{
+		{"integer", belowMin},
+		{"decimal", belowMin + ".0"},
+		{"exponent", belowMin + "0e-1"},
+		{"long decimal", belowMin + "." + strings.Repeat("0", 70)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var request CallToolRequest
+			require.NoError(t, json.Unmarshal(
+				[]byte(`{"params":{"name":"lookup","arguments":{"count":`+tt.raw+`,"ids":[1,`+tt.raw+`]}}}`),
+				&request,
+			))
+
+			assert.Equal(t, 99, request.GetInt("count", 99))
+			_, err := request.RequireInt("count")
+			require.EqualError(t, err, `argument "count" cannot be converted to int`)
+			assert.Equal(t, []int{1}, request.GetIntSlice("ids", nil))
+			_, err = request.RequireIntSlice("ids")
+			require.EqualError(t, err, `item 1 in argument "ids" cannot be converted to int`)
+
+			args := request.GetArguments()
+			args["count"] = float64(42)
+			args["ids"].([]any)[1] = float64(42)
+			assert.Equal(t, 42, request.GetInt("count", 99))
+			count, err := request.RequireInt("count")
+			require.NoError(t, err)
+			assert.Equal(t, 42, count)
+			assert.Equal(t, []int{1, 42}, request.GetIntSlice("ids", nil))
+			ids, err := request.RequireIntSlice("ids")
+			require.NoError(t, err)
+			assert.Equal(t, []int{1, 42}, ids)
+		})
+	}
+}
+
+func TestCallToolRequest_IntTruncatesFractionsInsideRange(t *testing.T) {
+	raw := strconv.Itoa(math.MinInt) + ".9"
+	var request CallToolRequest
+	require.NoError(t, json.Unmarshal(
+		[]byte(`{"params":{"name":"lookup","arguments":{"count":`+raw+`,"ids":[`+raw+`]}}}`),
+		&request,
+	))
+
+	assert.Equal(t, math.MinInt, request.GetInt("count", 99))
+	count, err := request.RequireInt("count")
+	require.NoError(t, err)
+	assert.Equal(t, math.MinInt, count)
+	assert.Equal(t, []int{math.MinInt}, request.GetIntSlice("ids", nil))
+	ids, err := request.RequireIntSlice("ids")
+	require.NoError(t, err)
+	assert.Equal(t, []int{math.MinInt}, ids)
 }

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"net/url"
@@ -30,11 +31,14 @@ type sseSession struct {
 	sessionID           string
 	requestID           atomic.Int64
 	notificationChannel chan mcp.JSONRPCNotification
+	notifyFlush         *notificationFlusher // nil until the stream forwards notifications
 	initialized         atomic.Bool
 	loggingLevel        atomic.Value
-	tools               sync.Map // stores session-specific tools
-	resources           sync.Map // stores session-specific resources
-	resourceTemplates   sync.Map // stores session-specific resource templates
+	toolsMu             sync.RWMutex // Protects tools.
+	tools               map[string]ServerTool
+	resourceMu          sync.RWMutex // Protects resources and resourceTemplates.
+	resources           map[string]ServerResource
+	resourceTemplates   map[string]ServerResourceTemplate
 }
 
 // closeDone safely closes the session's done channel exactly once,
@@ -93,66 +97,55 @@ func (s *sseSession) GetLogLevel() mcp.LoggingLevel {
 }
 
 func (s *sseSession) GetSessionResources() map[string]ServerResource {
-	resources := make(map[string]ServerResource)
-	s.resources.Range(func(key, value any) bool {
-		if resource, ok := value.(ServerResource); ok {
-			resources[key.(string)] = resource
-		}
-		return true
-	})
-	return resources
+	s.resourceMu.RLock()
+	defer s.resourceMu.RUnlock()
+	return cloneSessionEntries(s.resources)
 }
 
-func (s *sseSession) SetSessionResources(resources map[string]ServerResource) {
-	// Clear existing resources
-	s.resources.Clear()
+func (s *sseSession) SetSessionResources(entries map[string]ServerResource) {
+	s.resourceMu.Lock()
+	defer s.resourceMu.Unlock()
+	s.resources = cloneSessionEntries(entries)
+}
 
-	// Set new resources
-	for name, resource := range resources {
-		s.resources.Store(name, resource)
-	}
+func (s *sseSession) updateSessionResources(add map[string]ServerResource, remove []string) bool {
+	s.resourceMu.Lock()
+	defer s.resourceMu.Unlock()
+	updated, changed := applySessionEntries(s.resources, add, remove)
+	s.resources = updated
+	return changed
 }
 
 func (s *sseSession) GetSessionResourceTemplates() map[string]ServerResourceTemplate {
-	templates := make(map[string]ServerResourceTemplate)
-	s.resourceTemplates.Range(func(key, value any) bool {
-		if template, ok := value.(ServerResourceTemplate); ok {
-			templates[key.(string)] = template
-		}
-		return true
-	})
-	return templates
+	s.resourceMu.RLock()
+	defer s.resourceMu.RUnlock()
+	return cloneSessionEntries(s.resourceTemplates)
 }
 
-func (s *sseSession) SetSessionResourceTemplates(templates map[string]ServerResourceTemplate) {
-	// Clear existing templates
-	s.resourceTemplates.Clear()
+func (s *sseSession) SetSessionResourceTemplates(entries map[string]ServerResourceTemplate) {
+	s.resourceMu.Lock()
+	defer s.resourceMu.Unlock()
+	s.resourceTemplates = cloneSessionEntries(entries)
+}
 
-	// Set new templates
-	for uriTemplate, template := range templates {
-		s.resourceTemplates.Store(uriTemplate, template)
-	}
+func (s *sseSession) updateSessionResourceTemplates(add map[string]ServerResourceTemplate, remove []string) bool {
+	s.resourceMu.Lock()
+	defer s.resourceMu.Unlock()
+	updated, changed := applySessionEntries(s.resourceTemplates, add, remove)
+	s.resourceTemplates = updated
+	return changed
 }
 
 func (s *sseSession) GetSessionTools() map[string]ServerTool {
-	tools := make(map[string]ServerTool)
-	s.tools.Range(func(key, value any) bool {
-		if tool, ok := value.(ServerTool); ok {
-			tools[key.(string)] = tool
-		}
-		return true
-	})
-	return tools
+	s.toolsMu.RLock()
+	defer s.toolsMu.RUnlock()
+	return cloneSessionEntries(s.tools)
 }
 
 func (s *sseSession) SetSessionTools(tools map[string]ServerTool) {
-	// Clear existing tools
-	s.tools.Clear()
-
-	// Set new tools
-	for name, tool := range tools {
-		s.tools.Store(name, tool)
-	}
+	s.toolsMu.Lock()
+	defer s.toolsMu.Unlock()
+	s.tools = cloneSessionEntries(tools)
 }
 
 var (
@@ -208,6 +201,16 @@ type SSEServer struct {
 	// maxRequestBodyBytes bounds a message POST body; zero or less is no
 	// bound. See WithSSEMaxRequestBodyBytes.
 	maxRequestBodyBytes int64
+
+	// closed is set when Shutdown begins on an owned HTTP server. Start and
+	// new HTTP handlers are rejected afterwards. Shutdown is a no-op until an
+	// HTTP server exists, and that case leaves the handler usable.
+	closed atomic.Bool
+
+	// tasksCtx ends when Shutdown closes the server, which cancels the
+	// tasks started through it.
+	tasksCtx    context.Context
+	cancelTasks context.CancelFunc
 
 	mu sync.RWMutex
 }
@@ -459,6 +462,7 @@ func NewSSEServer(server *MCPServer, opts ...SSEOption) *SSEServer {
 			return uuid.New().String(), nil
 		},
 	}
+	s.tasksCtx, s.cancelTasks = context.WithCancel(context.Background())
 
 	// Apply all options
 	for _, opt := range opts {
@@ -470,7 +474,13 @@ func NewSSEServer(server *MCPServer, opts ...SSEOption) *SSEServer {
 
 // Start begins serving SSE connections on the specified address.
 // It sets up HTTP handlers for SSE and message endpoints.
+// After Shutdown has closed the owned HTTP server, Start returns
+// http.ErrServerClosed and does not listen again.
 func (s *SSEServer) Start(addr string) error {
+	if s.closed.Load() {
+		return http.ErrServerClosed
+	}
+
 	s.mu.Lock()
 	if s.srv == nil {
 		s.srv = &http.Server{
@@ -492,17 +502,24 @@ func (s *SSEServer) Start(addr string) error {
 }
 
 // Shutdown gracefully stops the SSE server, closing all active sessions
-// and shutting down the HTTP server.
+// and shutting down the HTTP server. Once an owned HTTP server has been
+// shut down, Start and new SSE or message requests fail, and tasks started
+// through the server are cancelled. Shutdown before an HTTP server exists is
+// a no-op so a later Start can still listen.
 func (s *SSEServer) Shutdown(ctx context.Context) error {
 	s.mu.RLock()
 	srv := s.srv
 	s.mu.RUnlock()
 
-	if srv != nil {
-		s.CloseSessions()
-		return srv.Shutdown(ctx)
+	if srv == nil {
+		return nil
 	}
-	return nil
+	// Reject new work before closing sessions so a connection accepted
+	// during shutdown observes the closed server and exits.
+	s.closed.Store(true)
+	s.cancelTasks()
+	s.CloseSessions()
+	return srv.Shutdown(ctx)
 }
 
 // CloseSessions terminates all active SSE sessions without stopping the HTTP
@@ -524,6 +541,10 @@ func (s *SSEServer) CloseSessions() {
 // handleSSE handles incoming SSE connection requests.
 // It sets up appropriate headers and creates a new session for the client.
 func (s *SSEServer) handleSSE(w http.ResponseWriter, r *http.Request) {
+	if s.closed.Load() {
+		http.Error(w, "server closed", http.StatusServiceUnavailable)
+		return
+	}
 	if r.Method != http.MethodGet {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
@@ -561,13 +582,32 @@ func (s *SSEServer) handleSSE(w http.ResponseWriter, r *http.Request) {
 		eventQueue:          make(chan string, 100), // Buffer for events
 		sessionID:           sessionID,
 		notificationChannel: make(chan mcp.JSONRPCNotification, 100),
+		notifyFlush: &notificationFlusher{
+			requests: make(chan chan struct{}),
+			stopped:  make(chan struct{}),
+		},
 	}
 	// Whichever way the stream ends, release the goroutines waiting to
 	// queue a response for it.
 	defer session.closeDone()
+	// If setup ends before the notification handler starts, release the
+	// goroutines waiting for it to flush.
+	notificationsStarted := false
+	defer func() {
+		if !notificationsStarted {
+			close(session.notifyFlush.stopped)
+		}
+	}()
 
-	s.sessions.Store(sessionID, session)
-	defer s.sessions.Delete(sessionID)
+	if _, loaded := s.sessions.LoadOrStore(sessionID, session); loaded {
+		http.Error(
+			w,
+			fmt.Sprintf("Session registration failed: %v", ErrSessionExists),
+			http.StatusInternalServerError,
+		)
+		return
+	}
+	defer s.sessions.CompareAndDelete(sessionID, session)
 
 	if err := s.server.RegisterSession(r.Context(), session); err != nil {
 		http.Error(
@@ -579,20 +619,48 @@ func (s *SSEServer) handleSSE(w http.ResponseWriter, r *http.Request) {
 	}
 	defer s.server.UnregisterSession(r.Context(), sessionID)
 
+	// Shutdown may have won between the initial check and registration.
+	// Drop the session instead of blocking in the event loop, which would
+	// keep http.Server.Shutdown from returning.
+	if s.closed.Load() {
+		http.Error(w, "server closed", http.StatusServiceUnavailable)
+		return
+	}
+
 	// Start notification handler for this session
+	notificationsStarted = true
 	go func() {
+		defer close(session.notifyFlush.stopped)
+		queue := func(notification mcp.JSONRPCNotification) bool {
+			eventData, err := json.Marshal(notification)
+			if err == nil {
+				select {
+				case session.eventQueue <- fmt.Sprintf("event: message\ndata: %s\n\n", eventData):
+					// Event queued successfully
+				case <-session.done:
+					return false
+				}
+			}
+			return true
+		}
 		for {
 			select {
 			case notification := <-session.notificationChannel:
-				eventData, err := json.Marshal(notification)
-				if err == nil {
-					select {
-					case session.eventQueue <- fmt.Sprintf("event: message\ndata: %s\n\n", eventData):
-						// Event queued successfully
-					case <-session.done:
+				if !queue(notification) {
+					return
+				}
+			case done := <-session.notifyFlush.requests:
+				// A response is about to be queued: queue the
+				// notifications its handler sent first. Only those already
+				// queued: this goroutine is the channel's only reader, so
+				// the count can't shrink, and later notifications can't
+				// hold the response back.
+				for n := len(session.notificationChannel); n > 0; n-- {
+					if !queue(<-session.notificationChannel) {
 						return
 					}
 				}
+				close(done)
 			case <-session.done:
 				return
 			case <-r.Context().Done():
@@ -671,12 +739,16 @@ func (s *SSEServer) GetMessageEndpointForClient(r *http.Request, sessionID strin
 		endpointPath = s.baseURL + endpointPath
 	}
 
-	return fmt.Sprintf("%s?sessionId=%s", endpointPath, sessionID)
+	return fmt.Sprintf("%s?sessionId=%s", endpointPath, url.QueryEscape(sessionID))
 }
 
 // handleMessage processes incoming JSON-RPC messages from clients and sends responses
 // back through the SSE connection and 202 code to HTTP response.
 func (s *SSEServer) handleMessage(w http.ResponseWriter, r *http.Request) {
+	if s.closed.Load() {
+		http.Error(w, "server closed", http.StatusServiceUnavailable)
+		return
+	}
 	if r.Method != http.MethodPost {
 		s.writeJSONRPCError(w, nil, mcp.INVALID_REQUEST, "Method not allowed")
 		return
@@ -693,9 +765,16 @@ func (s *SSEServer) handleMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	session := sessionI.(*sseSession)
+	select {
+	case <-session.done:
+		s.writeJSONRPCError(w, nil, mcp.INVALID_REQUEST, "session closed")
+		return
+	default:
+	}
 
 	// Set the client context before handling the message
 	ctx := s.server.WithContext(r.Context(), session)
+	ctx = withTaskLifetime(ctx, s.tasksCtx)
 	if s.contextFunc != nil {
 		ctx = s.contextFunc(ctx, r)
 	}
@@ -709,9 +788,17 @@ func (s *SSEServer) handleMessage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	select {
+	case <-session.done:
+		s.writeJSONRPCError(w, nil, mcp.INVALID_REQUEST, "session closed")
+		return
+	default:
+	}
+
 	// Parse message as raw JSON
 	var rawMessage json.RawMessage
-	if err != nil || json.NewDecoder(bytes.NewReader(body)).Decode(&rawMessage) != nil {
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	if err != nil || decoder.Decode(&rawMessage) != nil || decoder.Decode(new(json.RawMessage)) != io.EOF {
 		s.writeJSONRPCError(w, nil, mcp.PARSE_ERROR, "Parse error")
 		return
 	}
@@ -724,8 +811,16 @@ func (s *SSEServer) handleMessage(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusAccepted)
 
 	// Create a new context for handling the message that will be canceled when the message handling is done
+	// or when the session ends: then the client can neither receive the result nor cancel the request.
 	messageCtx := context.WithValue(detachedCtx, requestHeader, r.Header)
 	messageCtx, cancel := context.WithCancel(messageCtx)
+	go func() {
+		select {
+		case <-session.done:
+			cancel()
+		case <-messageCtx.Done():
+		}
+	}()
 
 	go func(ctx context.Context) {
 		defer cancel()
@@ -736,14 +831,16 @@ func (s *SSEServer) handleMessage(w http.ResponseWriter, r *http.Request) {
 				// carries the request's id, as that is how the client matches
 				// a response to the call waiting for it. A message without an
 				// id is a notification, as in HandleMessage, and gets no reply.
+				// mcp.RequestId keeps a large numeric id exact, where
+				// decoding into any would round it through float64.
 				var request struct {
-					ID any `json:"id"`
+					ID mcp.RequestId `json:"id"`
 				}
-				_ = json.Unmarshal(rawMessage, &request)
-				if request.ID == nil {
+				if json.Unmarshal(rawMessage, &request) != nil || request.ID.IsNil() {
 					return
 				}
-				errResp := createErrorResponse(request.ID, mcp.INTERNAL_ERROR, fmt.Sprintf("internal panic: %v", r))
+				session.notifyFlush.flush()
+				errResp := createErrorResponse(request.ID.Value(), mcp.INTERNAL_ERROR, fmt.Sprintf("internal panic: %v", r))
 				if eventData, err := json.Marshal(errResp); err == nil {
 					message := fmt.Sprintf("event: message\ndata: %s\n\n", eventData)
 					select {
@@ -758,8 +855,9 @@ func (s *SSEServer) handleMessage(w http.ResponseWriter, r *http.Request) {
 		response := s.server.HandleMessage(ctx, rawMessage)
 		// Only send response if there is one (not for notifications)
 		if response != nil {
+			session.notifyFlush.flush()
 			var message string
-			if eventData, err := json.Marshal(response); err != nil {
+			if eventData, err := marshalResponse(response); err != nil {
 				// If there is an error marshalling the response, send a generic error response
 				log.Printf("failed to marshal response: %v", err)
 				message = "event: message\ndata: {\"error\": \"internal error\",\"jsonrpc\": \"2.0\", \"id\": null}\n\n"

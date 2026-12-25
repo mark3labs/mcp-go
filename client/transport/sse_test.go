@@ -216,25 +216,53 @@ func TestAppendSSEData(t *testing.T) {
 			lines: []string{`{"a":1}`},
 			want:  `{"a":1}`,
 		},
+		{
+			name:  "leading empty data line preserves leading newline",
+			lines: []string{"", ` second`},
+			want:  "\nsecond",
+		},
+		{
+			name:  "multiple empty data lines preserve newlines",
+			lines: []string{"", ""},
+			want:  "\n",
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			data := ""
+			var data sseData
 			for _, line := range tt.lines {
-				data = appendSSEData(data, line)
+				data.append(line)
 			}
-			require.Equal(t, tt.want, data)
+			require.Equal(t, tt.want, data.value)
 		})
 	}
 
 	// The reassembled multi-line JSON-RPC payload must still be valid JSON.
-	data := ""
+	var data sseData
 	for _, line := range []string{` {"jsonrpc":"2.0",`, ` "id":1,`, ` "result":{"ok":true}}`} {
-		data = appendSSEData(data, line)
+		data.append(line)
 	}
 	var msg map[string]any
-	require.NoError(t, json.Unmarshal([]byte(data), &msg))
+	require.NoError(t, json.Unmarshal([]byte(data.value), &msg))
+}
+
+func BenchmarkSSEData(b *testing.B) {
+	line := strings.Repeat("x", 64)
+	for _, n := range []int{1, 16, 128, 512} {
+		b.Run(fmt.Sprintf("%d-lines", n), func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				var data sseData
+				for range n {
+					data.append(line)
+				}
+				if len(data.value) != n*(len(line)+1)-1 {
+					b.Fatal("unexpected event length")
+				}
+			}
+		})
+	}
 }
 
 func TestSSE(t *testing.T) {
@@ -1108,6 +1136,8 @@ func TestSSE_SendRequest_Unauthorized_StaticToken(t *testing.T) {
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte("event: endpoint\ndata: " + endpointURL + "\n\n"))
 			endpointReceived = true
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
 			return
 		}
 		// Regular request to endpoint - return 401
@@ -1170,6 +1200,8 @@ func TestSSE_SendNotification_Unauthorized_StaticToken(t *testing.T) {
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte("event: endpoint\ndata: " + endpointURL + "\n\n"))
 			endpointReceived = true
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
 			return
 		}
 		// Regular request to endpoint - return 401

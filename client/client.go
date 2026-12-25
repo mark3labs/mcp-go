@@ -23,7 +23,7 @@ type Client struct {
 	initialized        atomic.Bool
 	notifications      []func(mcp.JSONRPCNotification)
 	notifyMu           sync.RWMutex
-	requestID          atomic.Int64
+	requestIDGenerator RequestIDGenerator
 	clientCapabilities mcp.ClientCapabilities
 	serverCapabilities mcp.ServerCapabilities
 	protocolVersion    string
@@ -32,6 +32,7 @@ type Client struct {
 	elicitationHandler ElicitationHandler
 	invalidToolHandler InvalidToolHandler
 	tracer             tracing.Tracer
+	semConvSpanNames   bool
 	propagator         tracing.Propagator
 	metaPropagator     tracing.MetaPropagator
 
@@ -173,6 +174,42 @@ func WithDiscoverTimeout(timeout time.Duration) ClientOption {
 	}
 }
 
+// RequestIDGenerator produces the JSON-RPC ID for an outgoing request.
+//
+// It must be safe for concurrent calls and return IDs that are unique among
+// outstanding requests to the same server. A multi round-trip retry must also
+// use an ID different from the request it retries, even if another client or
+// process resumes it. Scope the generator across processes or restarts if
+// requests can be resumed across those boundaries.
+type RequestIDGenerator func() string
+
+// WithRequestIDGenerator sets the generator used for outgoing JSON-RPC
+// request IDs. By default, clients share a monotonically increasing integer
+// sequence, which keeps IDs distinct across client instances in one process.
+// To resume a request across processes or restarts, supply a custom generator
+// that meets the RequestIDGenerator contract across that scope.
+// A nil generator is ignored.
+func WithRequestIDGenerator(generator RequestIDGenerator) ClientOption {
+	return func(c *Client) {
+		if generator != nil {
+			c.requestIDGenerator = generator
+		}
+	}
+}
+
+// defaultRequestIDCounter keeps default request IDs distinct across client
+// instances, so a retry made by a new client does not reuse the ID of the
+// request it retries.
+var defaultRequestIDCounter atomic.Int64
+
+// nextRequestID returns the ID for an outgoing request.
+func (c *Client) nextRequestID() any {
+	if c.requestIDGenerator != nil {
+		return c.requestIDGenerator()
+	}
+	return defaultRequestIDCounter.Add(1)
+}
+
 // NewClient creates a new MCP client with the given transport.
 // Usage:
 //
@@ -264,6 +301,14 @@ func (c *Client) sendRequest(
 		return nil, fmt.Errorf("client not initialized")
 	}
 
+	var target string
+	switch p := params.(type) {
+	case mcp.CallToolParams:
+		target = p.Name
+	case mcp.GetPromptParams:
+		target = p.Name
+	}
+
 	// Protocol version 2026-07-28 carries the protocol version, client
 	// identity, and client capabilities in the _meta of every request, and
 	// mirrors the method and name into HTTP headers (SEP-2575, SEP-2243).
@@ -271,9 +316,9 @@ func (c *Client) sendRequest(
 	params = c.applyRequestMeta(ctx, params)
 	header = c.applyStandardHeaders(header, method, params)
 
-	id := c.requestID.Add(1)
+	id := c.nextRequestID()
 
-	ctx, header, span := c.startSendSpan(ctx, method, header)
+	ctx, header, span := c.startSendSpan(ctx, method, header, target)
 
 	request := transport.JSONRPCRequest{
 		JSONRPC: mcp.JSONRPC_VERSION,
@@ -390,6 +435,8 @@ func outboundHeader(header http.Header, requestMethod string) http.Header {
 // succeeds the connection is stateless and every subsequent request carries
 // its own protocol metadata; the returned InitializeResult is rendered from
 // the discovery response so that callers observe the same value in both eras.
+// Explicit request headers apply to each discovery attempt and to the legacy
+// initialize request.
 //
 // When the probe fails without identifying a modern server, the server is
 // taken to be legacy, and the classic initialize handshake is performed instead.
@@ -412,7 +459,7 @@ func (c *Client) Initialize(
 	// earlier revision or configured the transport in a way that rules it out.
 	if !c.legacyOnly && !c.transportRequiresLegacyProtocol() &&
 		(preferred == "" || mcp.IsModernProtocol(preferred)) {
-		discovered, modern, err := c.negotiateModern(ctx, preferred)
+		discovered, modern, err := c.negotiateModern(ctx, preferred, outboundHeader(request.Header, request.Method))
 		if err == nil {
 			c.serverCapabilities = discovered.Capabilities
 			c.applyNegotiatedVersion(c.protocolVersion)
@@ -754,6 +801,97 @@ func (c *Client) ListTools(
 	return result, nil
 }
 
+// ListSkillsByPage lists one page of skills from a server that implements
+// the SEP-2640 skills extension (skills/list).
+//
+// An individual skill entry that fails [mcp.Skill.Validate] is omitted.
+// The page fails when skills is missing, null, or not an array, and when
+// the response is a JSON-RPC error (for example method-not-found from a
+// server that does not declare the extension).
+func (c *Client) ListSkillsByPage(
+	ctx context.Context,
+	request mcp.ListSkillsRequest,
+) (*mcp.ListSkillsResult, error) {
+	result, err := listByPage[mcp.ListSkillsResult](ctx, c, request.PaginatedRequest, request.Header, string(mcp.MethodSkillsList))
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// ListSkills lists every skill by following paginated skills/list responses.
+// A repeated cursor returns [ErrRepeatedListCursor]. A cancelled context
+// stops the walk before the next page is requested.
+func (c *Client) ListSkills(
+	ctx context.Context,
+	request mcp.ListSkillsRequest,
+) (*mcp.ListSkillsResult, error) {
+	seen := map[mcp.Cursor]struct{}{request.Params.Cursor: {}}
+	result, err := c.ListSkillsByPage(ctx, request)
+	if err != nil {
+		return nil, err
+	}
+	for result.NextCursor != "" {
+		if err := noteListCursor(seen, result.NextCursor); err != nil {
+			return nil, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		default:
+			request.Params.Cursor = result.NextCursor
+			newPageRes, err := c.ListSkillsByPage(ctx, request)
+			if err != nil {
+				return nil, err
+			}
+			result.Skills = append(result.Skills, newPageRes.Skills...)
+			result.NextCursor = newPageRes.NextCursor
+		}
+	}
+	return result, nil
+}
+
+// GetSkill returns the skill entry for a SKILL.md resource URI (skills/get),
+// including a skill that skills/list did not enumerate.
+//
+// The returned entry is validated with [mcp.Skill.Validate]. A server that
+// does not serve the URI as a skill responds with a JSON-RPC error, which
+// this method returns. The result URI must match the requested URI.
+func (c *Client) GetSkill(
+	ctx context.Context,
+	request mcp.GetSkillRequest,
+) (*mcp.GetSkillResult, error) {
+	response, err := c.sendRequest(ctx, string(mcp.MethodSkillsGet), request.Params, outboundHeader(request.Header, request.Method))
+	if err != nil {
+		return nil, err
+	}
+	var result mcp.GetSkillResult
+	if err := json.Unmarshal(*response, &result); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal response: %w", err)
+	}
+	if request.Params.URI != "" && result.Skill.URI != request.Params.URI {
+		return nil, fmt.Errorf("skills/get result uri %q does not match requested uri %q", result.Skill.URI, request.Params.URI)
+	}
+	return &result, nil
+}
+
+// ReadSkillResource reads one skill file through resources/read.
+// uri is the SKILL.md URI or a supporting-file URI from a skill entry.
+//
+// The call returns resource bytes only. It does not verify digests, compare
+// frontmatter, or activate the skill.
+func (c *Client) ReadSkillResource(
+	ctx context.Context,
+	uri string,
+) (*mcp.ReadResourceResult, error) {
+	if uri == "" {
+		return nil, fmt.Errorf("skill resource uri is empty")
+	}
+	return c.ReadResource(ctx, mcp.ReadResourceRequest{
+		Params: mcp.ReadResourceParams{URI: uri},
+	})
+}
+
 // CallTool invokes a tool on the server.
 func (c *Client) CallTool(
 	ctx context.Context,
@@ -844,36 +982,62 @@ func (c *Client) handleIncomingRequest(ctx context.Context, request transport.JS
 	case string(mcp.MethodListRoots):
 		return c.handleListRootsRequestTransport(ctx, request)
 	default:
-		return nil, fmt.Errorf("unsupported request method: %s", request.Method)
+		return methodNotSupported(request), nil
 	}
+}
+
+// methodNotSupported answers a request for a method the client does not
+// implement or has no handler for. It is a response rather than an error,
+// which the transports report as an internal error.
+func methodNotSupported(request transport.JSONRPCRequest) *transport.JSONRPCResponse {
+	return transport.NewJSONRPCErrorResponse(
+		request.ID,
+		mcp.METHOD_NOT_FOUND,
+		fmt.Sprintf("unsupported request method: %s", request.Method),
+		nil,
+	)
+}
+
+// invalidParams answers a request whose params the client cannot use. Like
+// methodNotSupported, it is a response rather than an error.
+func invalidParams(request transport.JSONRPCRequest, err error) *transport.JSONRPCResponse {
+	return transport.NewJSONRPCErrorResponse(request.ID, mcp.INVALID_PARAMS, err.Error(), nil)
 }
 
 // handleSamplingRequestTransport handles sampling requests at the transport level.
 func (c *Client) handleSamplingRequestTransport(ctx context.Context, request transport.JSONRPCRequest) (*transport.JSONRPCResponse, error) {
 	if c.samplingHandler == nil {
-		return nil, fmt.Errorf("no sampling handler configured")
+		return methodNotSupported(request), nil
 	}
 
-	// Parse the request parameters
+	wireParams := request.RawSamplingParams
+	if wireParams == nil {
+		wireParams, _ = request.Params.(json.RawMessage)
+	}
 	var params mcp.CreateMessageParams
-	if request.Params != nil {
+	if wireParams != nil {
+		var err error
+		params, err = mcp.ParseCreateMessageParams(wireParams)
+		if err != nil {
+			return invalidParams(request, err), nil
+		}
+	} else if request.Params != nil {
+		// A custom transport's Go values have no original wire bytes. Keep
+		// StructuredContent editable when a handler forwards the result.
 		paramsBytes, err := json.Marshal(request.Params)
 		if err != nil {
 			return nil, fmt.Errorf("failed to marshal params: %w", err)
 		}
 		if err := json.Unmarshal(paramsBytes, &params); err != nil {
-			return nil, fmt.Errorf("failed to unmarshal params: %w", err)
+			return invalidParams(request, fmt.Errorf("failed to unmarshal params: %w", err)), nil
 		}
-	}
-
-	// Fix content parsing - HTTP transport unmarshals TextContent as map[string]any
-	// Use the helper function to properly handle content from different transports
-	for i := range params.Messages {
-		content, err := mcp.ParseSamplingContent(params.Messages[i].Content)
-		if err != nil {
-			return nil, fmt.Errorf("failed to parse content for message %d: %w", i, err)
+		for i := range params.Messages {
+			content, err := mcp.ParseSamplingContent(params.Messages[i].Content)
+			if err != nil {
+				return invalidParams(request, fmt.Errorf("failed to parse content for message %d: %w", i, err)), nil
+			}
+			params.Messages[i].Content = content
 		}
-		params.Messages[i].Content = content
 	}
 
 	// Create the MCP request
@@ -920,7 +1084,7 @@ func withRootsArray(result *mcp.ListRootsResult) *mcp.ListRootsResult {
 // handleListRootsRequestTransport handles list roots requests at the transport level.
 func (c *Client) handleListRootsRequestTransport(ctx context.Context, request transport.JSONRPCRequest) (*transport.JSONRPCResponse, error) {
 	if c.rootsHandler == nil {
-		return nil, fmt.Errorf("no roots handler configured")
+		return methodNotSupported(request), nil
 	}
 
 	// Create the MCP request
@@ -952,10 +1116,25 @@ func (c *Client) handleListRootsRequestTransport(ctx context.Context, request tr
 	return response, nil
 }
 
+// elicitationModeDeclared reports whether capability allows mode. An empty
+// mode is form mode, and a capability with neither mode set means form only.
+func elicitationModeDeclared(capability *mcp.ElicitationCapability, mode string) bool {
+	if capability == nil {
+		return false
+	}
+	switch mode {
+	case "", mcp.ElicitationModeForm:
+		return capability.Form != nil || capability.URL == nil
+	case mcp.ElicitationModeURL:
+		return capability.URL != nil
+	}
+	return false
+}
+
 // handleElicitationRequestTransport handles elicitation requests at the transport level.
 func (c *Client) handleElicitationRequestTransport(ctx context.Context, request transport.JSONRPCRequest) (*transport.JSONRPCResponse, error) {
 	if c.elicitationHandler == nil {
-		return nil, fmt.Errorf("no elicitation handler configured")
+		return methodNotSupported(request), nil
 	}
 
 	// Parse the request parameters
@@ -966,12 +1145,15 @@ func (c *Client) handleElicitationRequestTransport(ctx context.Context, request 
 			return nil, fmt.Errorf("failed to marshal params: %w", err)
 		}
 		if err := json.Unmarshal(paramsBytes, &params); err != nil {
-			return nil, fmt.Errorf("failed to unmarshal params: %w", err)
+			return invalidParams(request, fmt.Errorf("failed to unmarshal params: %w", err)), nil
 		}
 	}
 
 	if err := params.Validate(); err != nil {
-		return nil, fmt.Errorf("invalid elicitation params: %w", err)
+		return invalidParams(request, fmt.Errorf("invalid elicitation params: %w", err)), nil
+	}
+	if !elicitationModeDeclared(c.effectiveCapabilities().Elicitation, params.Mode) {
+		return invalidParams(request, fmt.Errorf("elicitation mode %q was not declared by the client", params.Mode)), nil
 	}
 
 	// Create the MCP request
