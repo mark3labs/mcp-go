@@ -687,6 +687,13 @@ func TestParseStringMap(t *testing.T) {
 		// ParseArgument returns the default, which is then converted by cast.ToStringMap
 		assert.Equal(t, defaultMap, result)
 	})
+
+	t.Run("nil map uses the default", func(t *testing.T) {
+		req := CallToolRequest{}
+		req.Params.Arguments = map[string]any{"nil_map": map[string]any(nil)}
+		defaultMap := map[string]any{"default": true}
+		assert.Equal(t, defaultMap, ParseStringMap(req, "nil_map", defaultMap))
+	})
 }
 
 // Test ExtractMap and ExtractString

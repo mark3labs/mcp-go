@@ -1417,10 +1417,10 @@ func ParseString(request CallToolRequest, key string, defaultValue string) strin
 // Missing or null values return defaultValue, and invalid values an empty map.
 func ParseStringMap(request CallToolRequest, key string, defaultValue map[string]any) map[string]any {
 	v := ParseArgument(request, key, defaultValue)
-	if v == nil {
-		return defaultValue
+	if m := cast.ToStringMap(v); v != nil && m != nil {
+		return m
 	}
-	return cast.ToStringMap(v)
+	return defaultValue
 }
 
 // ToBoolPtr returns a pointer to the given boolean value
