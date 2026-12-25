@@ -256,8 +256,11 @@ type SessionState struct {
 var sessions = make(map[string]*SessionState)
 
 func toolHandler(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-    sessionID := server.ClientSessionFromContext(ctx).SessionID()
-    state := sessions[sessionID]
+    session := server.ClientSessionFromContext(ctx)
+    if session == nil {
+        return nil, fmt.Errorf("no client session")
+    }
+    state := sessions[session.SessionID()]
     
     // Use session-specific state
     return processWithState(state, req)
