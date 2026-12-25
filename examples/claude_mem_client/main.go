@@ -267,6 +267,11 @@ func authorizeOAuth(parentCtx context.Context, authErr error, redirectURI string
 	defer func() {
 		if !accepted {
 			close(abortedCh)
+			shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer shutdownCancel()
+			if shutdownErr := server.Shutdown(shutdownCtx); shutdownErr != nil && !errors.Is(shutdownErr, http.ErrServerClosed) {
+				log.Printf("Error shutting down OAuth callback server: %v", shutdownErr)
+			}
 		}
 	}()
 
