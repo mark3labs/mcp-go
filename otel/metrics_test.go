@@ -271,6 +271,43 @@ func TestServerMetrics_RejectedRequestRecordsErrorOutcome(t *testing.T) {
 	assert.True(t, sawError, "missing an error outcome for resources/read")
 }
 
+func TestServerMetrics_UndeliveredNotificationIsNotARequest(t *testing.T) {
+	reader, meter := newManualMeter(t)
+	reported := make(chan error, 1)
+	hooks := &server.Hooks{}
+	s := server.NewMCPServer("metrics-srv", "1.0",
+		server.WithHooks(hooks),
+		otelmcp.WithServerMetrics(meter),
+	)
+	// Hooks run in the order they were added, so the metrics hook is done once
+	// this one runs.
+	hooks.AddOnError(func(_ context.Context, _ any, _ mcp.MCPMethod, _ any, err error) {
+		reported <- err
+	})
+	dispatchInitialized(t, s)
+
+	// Nothing reads this channel, as when a client is slow to read its stream.
+	session := &testSession{id: "slow", ch: make(chan mcp.JSONRPCNotification)}
+	require.NoError(t, s.RegisterSession(t.Context(), session))
+	s.SendNotificationToAllClients("notifications/message", nil)
+	select {
+	case err := <-reported:
+		require.ErrorIs(t, err, server.ErrNotificationChannelBlocked)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the undelivered notification was not reported to OnError")
+	}
+
+	requestCalls, ok := findInt64Sum(t, collectMetrics(t, reader), "mcp.request.calls")
+	require.True(t, ok, "missing mcp.request.calls")
+	calls := make(map[string]int64)
+	for _, dp := range requestCalls.DataPoints {
+		method, _ := attrString(dp.Attributes, attrMethodName)
+		outcome, _ := attrString(dp.Attributes, attrOutcome)
+		calls[method+" "+outcome] += dp.Value
+	}
+	assert.Equal(t, map[string]int64{"initialize ok": 1}, calls)
+}
+
 func TestServerMetrics_NativeTaskToolCallIsRecorded(t *testing.T) {
 	reader, meter := newManualMeter(t)
 	s := server.NewMCPServer("metrics-srv", "1.0", otelmcp.WithServerMetrics(meter))
