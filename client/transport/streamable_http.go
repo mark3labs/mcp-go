@@ -886,7 +886,10 @@ func (c *StreamableHTTP) SendRequest(
 
 	// After the session has ended, only the requests that start a new
 	// connection go out.
-	resp, err := c.sendHTTP(ctx, http.MethodPost, bytes.NewReader(requestBody), "application/json, text/event-stream", request.Header, c.startsConnection(request))
+	resp, err := c.sendHTTP(ctx, http.MethodPost, bytes.NewReader(requestBody), "application/json, text/event-stream", request.Header, sendHTTPOptions{
+		startsSession:       c.startsConnection(request),
+		allowModernNotFound: true,
+	})
 	if err != nil {
 		cancel()
 		if closedErr := c.errIfClosed(); closedErr != nil {
@@ -961,6 +964,9 @@ func (c *StreamableHTTP) SendRequest(
 				}
 				return &errResponse, nil
 			}
+		}
+		if resp.StatusCode == http.StatusNotFound {
+			return nil, fmt.Errorf("failed to send request: %w", ErrSessionTerminated)
 		}
 		return nil, fmt.Errorf("request failed with status %d: %s", resp.StatusCode, body)
 	}
@@ -1046,18 +1052,23 @@ func isJSONRPCErrorBody(body []byte) bool {
 	return true
 }
 
+type sendHTTPOptions struct {
+	startsSession       bool
+	allowModernNotFound bool
+}
+
 // sendHTTP sends an HTTP request to the server. Once the session has ended,
-// it refuses to, unless startsSession is set.
+// it refuses to, unless opts.startsSession is set.
 func (c *StreamableHTTP) sendHTTP(
 	ctx context.Context,
 	method string,
 	body io.Reader,
 	acceptType string,
 	header http.Header,
-	startsSession bool,
+	opts sendHTTPOptions,
 ) (resp *http.Response, err error) {
 	sessionID, ended := c.currentSession()
-	if ended && !startsSession {
+	if ended && !opts.startsSession {
 		return nil, ErrSessionTerminated
 	}
 
@@ -1076,18 +1087,20 @@ func (c *StreamableHTTP) sendHTTP(
 	// Set headers
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", acceptType)
+	// Read the negotiated protocol version once for the session header,
+	// protocol-version header, and 404 handling in this send.
+	version := c.negotiatedProtocolVersion()
+	modern := mcp.IsModernProtocol(version)
 	// Protocol version 2026-07-28 retired the session header: a modern client
 	// neither sends nor stores one (SEP-2567).
 	sentSession := ""
-	if sessionID != "" && !c.isModern() {
+	if sessionID != "" && !modern {
 		sentSession = sessionID
 		req.Header.Set(HeaderKeySessionID, sessionID)
 	}
 	// Set protocol version header if negotiated
-	if v := c.protocolVersion.Load(); v != nil {
-		if version, ok := v.(string); ok && version != "" {
-			req.Header.Set(HeaderKeyProtocolVersion, version)
-		}
+	if version != "" {
+		req.Header.Set(HeaderKeyProtocolVersion, version)
 	}
 	for k, v := range c.headers {
 		req.Header.Set(k, v)
@@ -1130,6 +1143,13 @@ func (c *StreamableHTTP) sendHTTP(
 
 	// universal handling for session terminated
 	if resp.StatusCode == http.StatusNotFound {
+		// In 2026-07-28, JSON-RPC METHOD_NOT_FOUND responses use HTTP 404.
+		// Hand the response back to SendRequest so it can decode a JSON-RPC
+		// error body or fall back to ErrSessionTerminated without ending a
+		// sessionless modern connection.
+		if opts.allowModernNotFound && modern {
+			return resp, nil
+		}
 		// A 404 on the GET stream may only mean the server doesn't offer it,
 		// so the caller decides. Hand the body back: Close can block until
 		// the request context is canceled, and the caller cancels first.
@@ -1283,7 +1303,7 @@ func (c *StreamableHTTP) resumeSSE(ctx context.Context, cursor *sseCursor, handl
 	ctx, cancel := context.WithCancel(ctx)
 	header := make(http.Header)
 	header.Set("Last-Event-ID", cursor.lastEventID)
-	resp, err := c.sendHTTP(ctx, http.MethodGet, nil, "text/event-stream", header, false)
+	resp, err := c.sendHTTP(ctx, http.MethodGet, nil, "text/event-stream", header, sendHTTPOptions{})
 	if err != nil {
 		cancel()
 		// A GET 404 comes back with the body still open.
@@ -1444,7 +1464,7 @@ func (c *StreamableHTTP) SendNotification(ctx context.Context, notification mcp.
 	// Create HTTP request
 	ctx, cancel := c.contextAwareOfClientClose(ctx)
 
-	resp, err := c.sendHTTP(ctx, http.MethodPost, bytes.NewReader(requestBody), "application/json, text/event-stream", nil, false)
+	resp, err := c.sendHTTP(ctx, http.MethodPost, bytes.NewReader(requestBody), "application/json, text/event-stream", nil, sendHTTPOptions{})
 	if err != nil {
 		cancel()
 		if closedErr := c.errIfClosed(); closedErr != nil {
@@ -1637,7 +1657,7 @@ var (
 func (c *StreamableHTTP) createGETConnectionToServer(ctx context.Context) (opened bool, err error) {
 	ctx, cancel := c.contextAwareOfClientClose(ctx)
 
-	resp, err := c.sendHTTP(ctx, http.MethodGet, nil, "text/event-stream", nil, false)
+	resp, err := c.sendHTTP(ctx, http.MethodGet, nil, "text/event-stream", nil, sendHTTPOptions{})
 	if err != nil {
 		cancel()
 		// A GET 404 comes back with the body still open.
@@ -1791,7 +1811,7 @@ func (c *StreamableHTTP) sendResponseToServer(ctx context.Context, response *JSO
 
 	ctx, cancel := c.contextAwareOfClientClose(ctx)
 
-	resp, err := c.sendHTTP(ctx, http.MethodPost, bytes.NewReader(responseBody), "application/json, text/event-stream", nil, false)
+	resp, err := c.sendHTTP(ctx, http.MethodPost, bytes.NewReader(responseBody), "application/json, text/event-stream", nil, sendHTTPOptions{})
 	if err != nil {
 		cancel()
 		c.logger.Error("failed to send response to server", "err", err)
