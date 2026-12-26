@@ -1010,7 +1010,7 @@ func (c *StreamableHTTP) SendRequest(
 
 	case "text/event-stream":
 		// Server is using SSE for streaming responses
-		sseResponse, err := c.handleSSEResponse(ctx, resp.Body, &request.ID)
+		sseResponse, err := c.handleSSEResponse(ctx, ctx, resp.Body, &request.ID)
 		if err != nil {
 			return nil, err
 		}
@@ -1169,7 +1169,8 @@ func (c *StreamableHTTP) sendHTTP(
 // handleSSEResponse processes an SSE stream for a specific request.
 // It returns the final result for the request once received, or an error.
 // A nil expectedID ignores responses for continuous listening.
-func (c *StreamableHTTP) handleSSEResponse(ctx context.Context, reader io.ReadCloser, expectedID *mcp.RequestId) (*JSONRPCResponse, error) {
+// Handlers of server requests received on the stream run under handlerCtx.
+func (c *StreamableHTTP) handleSSEResponse(ctx, handlerCtx context.Context, reader io.ReadCloser, expectedID *mcp.RequestId) (*JSONRPCResponse, error) {
 	// Create a channel for this specific request
 	responseChan := make(chan *JSONRPCResponse, 1)
 	// readErrChan reports how the SSE stream ended: nil means a clean EOF.
@@ -1220,7 +1221,7 @@ func (c *StreamableHTTP) handleSSEResponse(ctx context.Context, reader io.ReadCl
 					request, err := unmarshalIncomingRequest([]byte(data), rawMessage["params"])
 					if err == nil {
 						// This is a request from the server
-						c.handleIncomingRequest(ctx, request)
+						c.handleIncomingRequest(handlerCtx, request)
 						return
 					}
 				}
@@ -1553,6 +1554,17 @@ func (c *StreamableHTTP) listenForever(ctx context.Context, gen int) {
 	delay := baseDelay
 	// openedOn is the last session the stream opened on.
 	openedOn := ""
+	// A request the server sent on the stream is still pending on the server
+	// when the connection drops, so its handler runs until the session ends.
+	var handlerCtx context.Context
+	cancelHandlers := func() {}
+	resetHandlers := func() {
+		cancelHandlers()
+		handlerCtx, cancelHandlers = context.WithCancel(ctx)
+	}
+	resetHandlers()
+	defer func() { cancelHandlers() }()
+	handlerSession := ""
 	for {
 		// No per-connection timeout - persistent SSE connections are meant to
 		// stay open indefinitely:
@@ -1568,10 +1580,17 @@ func (c *StreamableHTTP) listenForever(ctx context.Context, gen int) {
 			cancelConn()
 			return
 		}
-		opened, err := c.createGETConnectionToServer(connCtx)
+		if session != handlerSession {
+			resetHandlers()
+			handlerSession = session
+		}
+		opened, err := c.createGETConnectionToServer(connCtx, handlerCtx)
 		c.listenDone(gen)
 		moved := connCtx.Err() != nil
 		cancelConn()
+		if moved || errors.Is(err, ErrSessionTerminated) {
+			resetHandlers()
+		}
 		if opened {
 			openedOn = session
 		}
@@ -1653,8 +1672,9 @@ var (
 )
 
 // createGETConnectionToServer opens the GET stream and reads it until it
-// ends. opened reports whether the server accepted the stream.
-func (c *StreamableHTTP) createGETConnectionToServer(ctx context.Context) (opened bool, err error) {
+// ends. opened reports whether the server accepted the stream. Handlers of
+// server requests received on it run under handlerCtx.
+func (c *StreamableHTTP) createGETConnectionToServer(ctx, handlerCtx context.Context) (opened bool, err error) {
 	ctx, cancel := c.contextAwareOfClientClose(ctx)
 
 	resp, err := c.sendHTTP(ctx, http.MethodGet, nil, "text/event-stream", nil, sendHTTPOptions{})
@@ -1694,7 +1714,7 @@ func (c *StreamableHTTP) createGETConnectionToServer(ctx context.Context) (opene
 	// messages. To be more compatible, we should handle this response, however, as the transport layer is message-based,
 	// currently, there is no convenient way to handle this response.
 	// So we ignore the response here. It's not a bug, but may be not compatible with other SDKs.
-	_, err = c.handleSSEResponse(ctx, resp.Body, nil)
+	_, err = c.handleSSEResponse(ctx, handlerCtx, resp.Body, nil)
 	if err != nil {
 		return true, fmt.Errorf("failed to handle SSE response: %w", err)
 	}
