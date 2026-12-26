@@ -347,12 +347,32 @@ func TestOAuthHandler_SetExpectedState_CrossRequestScenario(t *testing.T) {
 	// Simulate the scenario where different OAuthHandler instances are used
 	// for initialization and callback steps (different HTTP request handlers)
 
+	// Serve discovery and the token endpoint locally, so the test needs no
+	// network access: GetAuthorizationURL discovers metadata before it
+	// records the expected state.
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/token" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"invalid_grant"}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(AuthServerMetadata{
+			Issuer:                server.URL,
+			AuthorizationEndpoint: server.URL + "/authorize",
+			TokenEndpoint:         server.URL + "/token",
+		})
+	}))
+	t.Cleanup(server.Close)
+
 	config := OAuthConfig{
 		ClientID:              "test-client",
 		RedirectURI:           "http://localhost:8085/callback",
 		Scopes:                []string{"mcp.read", "mcp.write"},
 		TokenStore:            NewMemoryTokenStore(),
-		AuthServerMetadataURL: "http://example.com/.well-known/oauth-authorization-server",
+		AuthServerMetadataURL: server.URL + "/.well-known/oauth-authorization-server",
 		PKCEEnabled:           true,
 	}
 
@@ -360,22 +380,10 @@ func TestOAuthHandler_SetExpectedState_CrossRequestScenario(t *testing.T) {
 	// This simulates the handler that generates the authorization URL
 	handler1 := NewOAuthHandler(config)
 
-	// Mock the server metadata for the first handler
-	handler1.serverMetadata = &AuthServerMetadata{
-		Issuer:                "http://example.com",
-		AuthorizationEndpoint: "http://example.com/authorize",
-		TokenEndpoint:         "http://example.com/token",
-	}
-
 	// Generate state and get authorization URL (this would typically be done in the init handler)
 	testState := "generated-state-value-123"
-	_, err := handler1.GetAuthorizationURL(t.Context(), testState, "test-code-challenge")
-	if err != nil {
-		// We expect this to fail since we're not actually connecting to a server,
-		// but it should still store the expected state
-		if !strings.Contains(err.Error(), "connection") && !strings.Contains(err.Error(), "dial") {
-			t.Errorf("Expected connection error, got: %v", err)
-		}
+	if _, err := handler1.GetAuthorizationURL(t.Context(), testState, "test-code-challenge"); err != nil {
+		t.Fatalf("GetAuthorizationURL: %v", err)
 	}
 
 	// Verify the state was stored in the first handler
@@ -387,13 +395,6 @@ func TestOAuthHandler_SetExpectedState_CrossRequestScenario(t *testing.T) {
 	// This simulates a completely separate handler instance that would be created
 	// in a different HTTP request handler for processing the OAuth callback
 	handler2 := NewOAuthHandler(config)
-
-	// Mock the server metadata for the second handler
-	handler2.serverMetadata = &AuthServerMetadata{
-		Issuer:                "http://example.com",
-		AuthorizationEndpoint: "http://example.com/authorize",
-		TokenEndpoint:         "http://example.com/token",
-	}
 
 	// Initially, the second handler has no expected state
 	if handler2.GetExpectedState() != "" {
@@ -414,7 +415,7 @@ func TestOAuthHandler_SetExpectedState_CrossRequestScenario(t *testing.T) {
 
 	// Test with correct state - should pass validation but fail at token exchange
 	// (since we're not actually running a real OAuth server)
-	err = handler2.ProcessAuthorizationResponse(t.Context(), "test-code", testState, "test-code-verifier")
+	err := handler2.ProcessAuthorizationResponse(t.Context(), "test-code", testState, "test-code-verifier")
 	if err == nil {
 		t.Errorf("Expected error due to token exchange failure, got nil")
 	}
