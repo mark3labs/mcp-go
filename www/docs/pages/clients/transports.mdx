@@ -564,18 +564,10 @@ func createSSEClient() {
         log.Fatal(err)
     }
 
-    // Subscribe to notifications
-    notifications, err := c.Subscribe(ctx)
-    if err != nil {
-        log.Fatal(err)
-    }
-
-    // Handle notifications in background
-    go func() {
-        for notification := range notifications {
-            log.Printf("Notification: %+v", notification)
-        }
-    }()
+    // Handle notifications
+    c.OnNotification(func(notification mcp.JSONRPCNotification) {
+        log.Printf("Notification: %s", notification.Method)
+    })
 
     // Use client for regular operations
     tools, err := c.ListTools(ctx, mcp.ListToolsRequest{})
@@ -727,16 +719,17 @@ func (rsc *ResilientSSEClient) CallTool(ctx context.Context, req mcp.CallToolReq
     return result, err
 }
 
-func (rsc *ResilientSSEClient) Subscribe(ctx context.Context) (<-chan mcp.Notification, error) {
+func (rsc *ResilientSSEClient) OnNotification(handler func(mcp.JSONRPCNotification)) error {
     rsc.mutex.RLock()
     client := rsc.client
     rsc.mutex.RUnlock()
 
     if client == nil {
-        return nil, fmt.Errorf("client not connected")
+        return fmt.Errorf("client not connected")
     }
 
-    return client.Subscribe(ctx)
+    client.OnNotification(handler)
+    return nil
 }
 
 func (rsc *ResilientSSEClient) Close() error {
@@ -763,77 +756,42 @@ func isConnectionError(err error) bool {
 
 ```go
 type SSEEventHandler struct {
-    client      *client.SSEClient
-    handlers    map[string][]func(mcp.Notification)
-    mutex       sync.RWMutex
-    ctx         context.Context
-    cancel      context.CancelFunc
-    wg          sync.WaitGroup
+    handlers map[string][]func(mcp.JSONRPCNotification)
+    mutex    sync.RWMutex
 }
 
-func NewSSEEventHandler(c *client.SSEClient) *SSEEventHandler {
-    ctx, cancel := context.WithCancel(context.Background())
-
-    return &SSEEventHandler{
-        client:   c,
-        handlers: make(map[string][]func(mcp.Notification)),
-        ctx:      ctx,
-        cancel:   cancel,
+func NewSSEEventHandler(c *client.Client) *SSEEventHandler {
+    seh := &SSEEventHandler{
+        handlers: make(map[string][]func(mcp.JSONRPCNotification)),
     }
+    c.OnNotification(seh.handleNotification)
+    return seh
 }
 
-func (seh *SSEEventHandler) Start() error {
-    notifications, err := seh.client.Subscribe(seh.ctx)
-    if err != nil {
-        return err
-    }
-
-    seh.wg.Add(1)
-    go func() {
-        defer seh.wg.Done()
-
-        for {
-            select {
-            case notification := <-notifications:
-                seh.handleNotification(notification)
-            case <-seh.ctx.Done():
-                return
-            }
-        }
-    }()
-
-    return nil
-}
-
-func (seh *SSEEventHandler) Stop() {
-    seh.cancel()
-    seh.wg.Wait()
-}
-
-func (seh *SSEEventHandler) OnProgress(handler func(mcp.Notification)) {
+func (seh *SSEEventHandler) OnProgress(handler func(mcp.JSONRPCNotification)) {
     seh.addHandler("notifications/progress", handler)
 }
 
-func (seh *SSEEventHandler) OnMessage(handler func(mcp.Notification)) {
+func (seh *SSEEventHandler) OnMessage(handler func(mcp.JSONRPCNotification)) {
     seh.addHandler("notifications/message", handler)
 }
 
-func (seh *SSEEventHandler) OnResourceUpdate(handler func(mcp.Notification)) {
+func (seh *SSEEventHandler) OnResourceUpdate(handler func(mcp.JSONRPCNotification)) {
     seh.addHandler("notifications/resources/updated", handler)
 }
 
-func (seh *SSEEventHandler) OnToolUpdate(handler func(mcp.Notification)) {
-    seh.addHandler("notifications/tools/updated", handler)
+func (seh *SSEEventHandler) OnToolUpdate(handler func(mcp.JSONRPCNotification)) {
+    seh.addHandler("notifications/tools/list_changed", handler)
 }
 
-func (seh *SSEEventHandler) addHandler(method string, handler func(mcp.Notification)) {
+func (seh *SSEEventHandler) addHandler(method string, handler func(mcp.JSONRPCNotification)) {
     seh.mutex.Lock()
     defer seh.mutex.Unlock()
 
     seh.handlers[method] = append(seh.handlers[method], handler)
 }
 
-func (seh *SSEEventHandler) handleNotification(notification mcp.Notification) {
+func (seh *SSEEventHandler) handleNotification(notification mcp.JSONRPCNotification) {
     seh.mutex.RLock()
     handlers := seh.handlers[notification.Method]
     seh.mutex.RUnlock()

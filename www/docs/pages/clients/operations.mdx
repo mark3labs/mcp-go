@@ -714,178 +714,184 @@ func demonstrateDynamicPrompts(ctx context.Context, c client.Client) {
 
 ## Subscriptions
 
-Some transports support subscriptions for receiving real-time notifications.
+Clients receive server notifications through handlers registered with `OnNotification` on `*client.Client`.
 
-### Basic Subscription Handling
+`(*Client).Subscribe` asks the server to send updates for one resource URI and returns only an error. It is deprecated in favour of `Listen`.
+
+On protocol versions before `2026-07-28`, notifications arrive on the transport stream after you register a handler. From `2026-07-28` on, list-changed and resource-updated notifications also need an open `Listen` or `ListenAsync` stream. See [Protocol 2026-07-28](/protocol-2026-07-28#subscriptions).
+
+`mcp.JSONRPCNotification.Params` is an `mcp.NotificationParams` struct. Marshal it back to JSON before unmarshalling into a typed params value.
+
+### Basic Notification Handling
 
 ```go
-func handleSubscriptions(ctx context.Context, c client.Client) {
-    // Check if client supports subscriptions
-    subscriber, ok := c.(client.Subscriber)
-    if !ok {
-        log.Println("Client does not support subscriptions")
-        return
-    }
+func handleNotifications(ctx context.Context, c *client.Client) {
+    c.OnNotification(func(notification mcp.JSONRPCNotification) {
+        handleNotification(notification)
+    })
 
-    // Subscribe to notifications
-    notifications, err := subscriber.Subscribe(ctx)
-    if err != nil {
-        log.Printf("Failed to subscribe: %v", err)
-        return
-    }
-
-    // Handle notifications
-    for {
-        select {
-        case notification := <-notifications:
-            handleNotification(notification)
-        case <-ctx.Done():
-            log.Println("Subscription cancelled")
-            return
-        }
-    }
+    <-ctx.Done()
 }
 
-func handleNotification(notification mcp.Notification) {
+func handleNotification(notification mcp.JSONRPCNotification) {
     switch notification.Method {
-    case "notifications/progress":
+    case string(mcp.MethodNotificationProgress):
         handleProgressNotification(notification)
-    case "notifications/message":
+    case string(mcp.MethodNotificationMessage):
         handleMessageNotification(notification)
-    case "notifications/resources/updated":
+    case mcp.MethodNotificationResourceUpdated:
         handleResourceUpdateNotification(notification)
-    case "notifications/tools/updated":
+    case mcp.MethodNotificationToolsListChanged:
         handleToolUpdateNotification(notification)
     default:
         log.Printf("Unknown notification: %s", notification.Method)
     }
 }
 
-func handleProgressNotification(notification mcp.Notification) {
-    var progress mcp.ProgressNotification
-    if err := json.Unmarshal(notification.Params, &progress); err != nil {
+func decodeNotificationParams(notification mcp.JSONRPCNotification, dest any) error {
+    raw, err := json.Marshal(notification.Params)
+    if err != nil {
+        return err
+    }
+    return json.Unmarshal(raw, dest)
+}
+
+func handleProgressNotification(notification mcp.JSONRPCNotification) {
+    var progress mcp.ProgressNotificationParams
+    if err := decodeNotificationParams(notification, &progress); err != nil {
         log.Printf("Failed to parse progress notification: %v", err)
         return
     }
 
-    fmt.Printf("Progress: %d/%d - %s\n", 
-        progress.Progress, 
-        progress.Total, 
+    fmt.Printf("Progress: %v/%v - %s\n",
+        progress.Progress,
+        progress.Total,
         progress.Message)
 }
 
-func handleMessageNotification(notification mcp.Notification) {
-    var message mcp.MessageNotification
-    if err := json.Unmarshal(notification.Params, &message); err != nil {
+func handleMessageNotification(notification mcp.JSONRPCNotification) {
+    var message mcp.LoggingMessageNotificationParams
+    if err := decodeNotificationParams(notification, &message); err != nil {
         log.Printf("Failed to parse message notification: %v", err)
         return
     }
 
-    fmt.Printf("Server message: %s\n", message.Text)
+    fmt.Printf("Server message: %v\n", message.Data)
 }
 
-func handleResourceUpdateNotification(notification mcp.Notification) {
-    log.Println("Resources updated, refreshing cache...")
-    // Invalidate resource cache or refresh resource list
+func handleResourceUpdateNotification(notification mcp.JSONRPCNotification) {
+    var params mcp.ResourceUpdatedNotificationParams
+    if err := decodeNotificationParams(notification, &params); err != nil {
+        log.Printf("Failed to parse resource update notification: %v", err)
+        return
+    }
+
+    log.Printf("Resource updated: %s", params.URI)
 }
 
-func handleToolUpdateNotification(notification mcp.Notification) {
+func handleToolUpdateNotification(notification mcp.JSONRPCNotification) {
     log.Println("Tools updated, refreshing tool list...")
     // Refresh tool list
 }
 ```
 
-### Advanced Subscription Management
+### Listening for list and resource changes
+
+`ListenAsync` opens a `subscriptions/listen` stream on protocol version `2026-07-28` or later. Notifications still arrive through `OnNotification`. On an earlier connection, `ListenAsync` returns an error because the transport already delivers notifications.
 
 ```go
-type SubscriptionManager struct {
-    client        client.Client
-    subscriber    client.Subscriber
-    notifications chan mcp.Notification
-    handlers      map[string][]NotificationHandler
-    ctx           context.Context
-    cancel        context.CancelFunc
-    wg            sync.WaitGroup
-    mutex         sync.RWMutex
+func listenForChanges(ctx context.Context, c *client.Client) error {
+    c.OnNotification(func(notification mcp.JSONRPCNotification) {
+        log.Printf("notification: %s", notification.Method)
+    })
+
+    stop, err := c.ListenAsync(ctx, mcp.SubscriptionFilter{
+        ToolsListChanged:      true,
+        PromptsListChanged:    true,
+        ResourcesListChanged:  true,
+        ResourceSubscriptions: []string{"file:///config.json"},
+    }, func(err error) {
+        log.Printf("subscription stream ended: %v", err)
+    })
+    if err != nil {
+        return fmt.Errorf("listen: %w", err)
+    }
+    defer stop()
+
+    <-ctx.Done()
+    return ctx.Err()
+}
+```
+
+On a connection that still uses `resources/subscribe`, request updates for one URI with `Subscribe`:
+
+```go
+func subscribeToResource(ctx context.Context, c *client.Client, uri string) error {
+    return c.Subscribe(ctx, mcp.SubscribeRequest{
+        Params: mcp.SubscribeParams{URI: uri},
+    })
+}
+```
+
+### Advanced Notification Management
+
+```go
+type NotificationManager struct {
+    client   *client.Client
+    handlers map[string][]NotificationHandler
+    ctx      context.Context
+    cancel   context.CancelFunc
+    stop     func()
+    mutex    sync.RWMutex
 }
 
-type NotificationHandler func(mcp.Notification) error
+type NotificationHandler func(mcp.JSONRPCNotification) error
 
-func NewSubscriptionManager(c client.Client) (*SubscriptionManager, error) {
-    subscriber, ok := c.(client.Subscriber)
-    if !ok {
-        return nil, fmt.Errorf("client does not support subscriptions")
-    }
-
+func NewNotificationManager(c *client.Client) *NotificationManager {
     ctx, cancel := context.WithCancel(context.Background())
 
-    sm := &SubscriptionManager{
-        client:     c,
-        subscriber: subscriber,
-        handlers:   make(map[string][]NotificationHandler),
-        ctx:        ctx,
-        cancel:     cancel,
+    return &NotificationManager{
+        client:   c,
+        handlers: make(map[string][]NotificationHandler),
+        ctx:      ctx,
+        cancel:   cancel,
     }
-
-    return sm, nil
 }
 
-func (sm *SubscriptionManager) Start() error {
-    notifications, err := sm.subscriber.Subscribe(sm.ctx)
+func (nm *NotificationManager) Start(filter mcp.SubscriptionFilter) error {
+    nm.client.OnNotification(nm.processNotification)
+
+    stop, err := nm.client.ListenAsync(nm.ctx, filter, func(err error) {
+        log.Printf("subscription stream ended: %v", err)
+    })
     if err != nil {
-        return fmt.Errorf("failed to subscribe: %w", err)
+        // Earlier protocol versions deliver notifications without Listen.
+        log.Printf("ListenAsync unavailable: %v", err)
+        return nil
     }
 
-    sm.notifications = notifications
-
-    sm.wg.Add(1)
-    go sm.handleNotifications()
-
+    nm.stop = stop
     return nil
 }
 
-func (sm *SubscriptionManager) Stop() {
-    sm.cancel()
-    sm.wg.Wait()
-}
-
-func (sm *SubscriptionManager) AddHandler(method string, handler NotificationHandler) {
-    sm.mutex.Lock()
-    defer sm.mutex.Unlock()
-
-    sm.handlers[method] = append(sm.handlers[method], handler)
-}
-
-func (sm *SubscriptionManager) RemoveHandler(method string, handler NotificationHandler) {
-    sm.mutex.Lock()
-    defer sm.mutex.Unlock()
-
-    handlers := sm.handlers[method]
-    for i, h := range handlers {
-        if reflect.ValueOf(h).Pointer() == reflect.ValueOf(handler).Pointer() {
-            sm.handlers[method] = append(handlers[:i], handlers[i+1:]...)
-            break
-        }
+func (nm *NotificationManager) Stop() {
+    if nm.stop != nil {
+        nm.stop()
     }
+    nm.cancel()
 }
 
-func (sm *SubscriptionManager) handleNotifications() {
-    defer sm.wg.Done()
+func (nm *NotificationManager) AddHandler(method string, handler NotificationHandler) {
+    nm.mutex.Lock()
+    defer nm.mutex.Unlock()
 
-    for {
-        select {
-        case notification := <-sm.notifications:
-            sm.processNotification(notification)
-        case <-sm.ctx.Done():
-            return
-        }
-    }
+    nm.handlers[method] = append(nm.handlers[method], handler)
 }
 
-func (sm *SubscriptionManager) processNotification(notification mcp.Notification) {
-    sm.mutex.RLock()
-    handlers := sm.handlers[notification.Method]
-    sm.mutex.RUnlock()
+func (nm *NotificationManager) processNotification(notification mcp.JSONRPCNotification) {
+    nm.mutex.RLock()
+    handlers := append([]NotificationHandler(nil), nm.handlers[notification.Method]...)
+    nm.mutex.RUnlock()
 
     for _, handler := range handlers {
         if err := handler(notification); err != nil {
@@ -894,36 +900,28 @@ func (sm *SubscriptionManager) processNotification(notification mcp.Notification
     }
 }
 
-// Usage example
-func demonstrateSubscriptionManager(c client.Client) {
-    sm, err := NewSubscriptionManager(c)
-    if err != nil {
-        log.Printf("Failed to create subscription manager: %v", err)
-        return
-    }
+func demonstrateNotificationManager(c *client.Client) {
+    nm := NewNotificationManager(c)
 
-    // Add handlers
-    sm.AddHandler("notifications/progress", func(n mcp.Notification) error {
+    nm.AddHandler(string(mcp.MethodNotificationProgress), func(n mcp.JSONRPCNotification) error {
         log.Printf("Progress notification: %+v", n)
         return nil
     })
 
-    sm.AddHandler("notifications/message", func(n mcp.Notification) error {
+    nm.AddHandler(string(mcp.MethodNotificationMessage), func(n mcp.JSONRPCNotification) error {
         log.Printf("Message notification: %+v", n)
         return nil
     })
 
-    // Start handling
-    if err := sm.Start(); err != nil {
-        log.Printf("Failed to start subscription manager: %v", err)
+    if err := nm.Start(mcp.SubscriptionFilter{
+        ToolsListChanged: true,
+    }); err != nil {
+        log.Printf("Failed to start notification manager: %v", err)
         return
     }
 
-    // Let it run for a while
     time.Sleep(30 * time.Second)
-
-    // Stop
-    sm.Stop()
+    nm.Stop()
 }
 ```
 
