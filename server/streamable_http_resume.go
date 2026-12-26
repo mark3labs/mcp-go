@@ -98,6 +98,10 @@ func (st *resumableStream) deliver(ctx context.Context, message any, last bool) 
 	}
 
 	st.mu.Lock()
+	if st.closed {
+		st.mu.Unlock()
+		return
+	}
 	eventID, err := st.server.eventStore.StoreEvent(ctx, st.sessionID, st.id, data)
 	if err != nil {
 		// Recording failed; deliver live without an ID rather than dropping.
@@ -191,8 +195,19 @@ func (st *resumableStream) detachIf(conn *resumableConn) {
 // whatever was attached before. Events delivered from this point on queue on
 // the connection's sink until serve starts writing them.
 func (st *resumableStream) attach() *resumableConn {
-	conn := newResumableConn()
 	st.mu.Lock()
+	if st.closed {
+		st.mu.Unlock()
+		gone := make(chan struct{})
+		close(gone)
+		return &resumableConn{
+			gone: gone,
+			closeGone: func() {
+
+			},
+		}
+	}
+	conn := newResumableConn()
 	st.detachLocked()
 	st.conn = conn
 	st.mu.Unlock()
@@ -271,6 +286,15 @@ func (st *resumableStream) serve(w HTTPResponseWriter, r *HTTPRequest, conn *res
 // ensureListeningStream returns the session's standalone listening stream,
 // creating it, along with the pump that feeds it, on first use.
 func (s *StreamableHTTPServer) ensureListeningStream(sessionID string, session *streamableHttpSession) *resumableStream {
+	select {
+	case <-session.done:
+		return &resumableStream{
+			sessionID: sessionID,
+			server:    s,
+			closed:    true,
+		}
+	default:
+	}
 	if v, ok := s.listeningStreams.Load(sessionID); ok {
 		return v.(*resumableStream)
 	}
@@ -364,6 +388,8 @@ func (s *StreamableHTTPServer) startListeningPump(session *streamableHttpSession
 					st.deliver(ctx, *cancel, false)
 				}
 			case <-stop:
+				return
+			case <-session.done:
 				return
 			}
 		}
@@ -506,6 +532,7 @@ func (s *StreamableHTTPServer) cleanupResumableState(ctx context.Context, sessio
 		if st.sessionID == sessionID {
 			st.mu.Lock()
 			st.detachLocked()
+			st.closed = true
 			st.mu.Unlock()
 			s.resumableStreams.Delete(key)
 		}
