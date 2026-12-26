@@ -88,18 +88,26 @@ func (p *taskShutdownProbe) requireCancelledByShutdown(t *testing.T, s *MCPServe
 
 func (p *taskShutdownProbe) requireCancelledStatus(t *testing.T, s *MCPServer) {
 	t.Helper()
+	var sessionID string
 	select {
 	case call := <-p.cancelled:
 		assert.NoError(t, call.ctxErr, "cancel hook must not get a cancelled context")
 		assert.Equal(t, mcp.TaskStatusCancelled, call.metrics.Status)
 		assert.Equal(t, "Task cancelled by server shutdown", call.metrics.StatusMessage)
+		sessionID = call.metrics.SessionID
 	case <-time.After(2 * time.Second):
 		t.Fatal("cancel hook did not run")
 	}
 
 	s.tasksMu.RLock()
 	defer s.tasksMu.RUnlock()
-	require.Len(t, s.tasks, 1)
+	// The transport's session has ended by now, and a session's tasks are
+	// released with it once they are terminal. A sessionless task is kept.
+	if sessionID != "" {
+		assert.Empty(t, s.tasks)
+	} else {
+		require.Len(t, s.tasks, 1)
+	}
 	for _, entry := range s.tasks {
 		assert.Equal(t, mcp.TaskStatusCancelled, entry.task.Status)
 	}
