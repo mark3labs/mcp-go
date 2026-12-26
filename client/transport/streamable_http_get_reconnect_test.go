@@ -298,6 +298,36 @@ func TestStreamableHTTP_ServerRequestCancelledWhileReconnecting(t *testing.T) {
 	}
 }
 
+// A session can start after the listener chose the one to connect on. The GET
+// must not go out on the new session then, as its handlers belong to the old one.
+func TestStreamableHTTP_GETStaysOnTheSessionOfItsHandlers(t *testing.T) {
+	sessions := make(chan string, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			sessions <- r.Header.Get(HeaderKeySessionID)
+			w.Header().Set("Content-Type", "text/event-stream")
+		}
+	}))
+	defer server.Close()
+
+	client, err := NewStreamableHTTP(server.URL, WithSession("session"))
+	require.NoError(t, err)
+	defer client.Close()
+	handlerCtx, cancel := client.handlerContext(t.Context(), "session", 0)
+	defer cancel()
+
+	opened, err := client.createGETConnectionToServer(t.Context(), handlerCtx)
+	require.NoError(t, err)
+	assert.True(t, opened)
+	assert.Equal(t, "session", <-sessions)
+
+	client.publishSessionID("next-session")
+	opened, err = client.createGETConnectionToServer(t.Context(), handlerCtx)
+	require.ErrorIs(t, err, ErrSessionTerminated)
+	assert.False(t, opened)
+	assert.Empty(t, sessions)
+}
+
 // logLines is an io.Writer that passes on each log line.
 type logLines chan string
 

@@ -612,6 +612,14 @@ func (c *StreamableHTTP) listenDone(gen int) {
 // receivedOnKey is the context key for the session a server request came from.
 type receivedOnKey struct{}
 
+// receivedOn returns the session handlerContext made ctx for, or nil.
+func receivedOn(ctx context.Context) *string {
+	if session, ok := ctx.Value(receivedOnKey{}).(string); ok {
+		return &session
+	}
+	return nil
+}
+
 // handlerContext returns the context for the handlers of the requests received
 // on session's GET stream. It ends with the session, or when cancel is called.
 func (c *StreamableHTTP) handlerContext(ctx context.Context, session string, gen int) (context.Context, context.CancelFunc) {
@@ -1702,7 +1710,9 @@ var (
 func (c *StreamableHTTP) createGETConnectionToServer(ctx, handlerCtx context.Context) (opened bool, err error) {
 	ctx, cancel := c.contextAwareOfClientClose(ctx)
 
-	resp, err := c.sendHTTP(ctx, http.MethodGet, nil, "text/event-stream", nil, sendHTTPOptions{})
+	// If a new session has started since, handlerCtx is not for its requests:
+	// the caller has to connect again.
+	resp, err := c.sendHTTP(ctx, http.MethodGet, nil, "text/event-stream", nil, sendHTTPOptions{onSession: receivedOn(handlerCtx)})
 	if err != nil {
 		cancel()
 		// A GET 404 comes back with the body still open.
@@ -1855,13 +1865,10 @@ func (c *StreamableHTTP) sendResponseToServer(ctx context.Context, response *JSO
 	}
 
 	// The next session did not send the request, so it must not get the answer.
-	opts := sendHTTPOptions{}
-	if session, ok := ctx.Value(receivedOnKey{}).(string); ok {
-		opts.onSession = &session
-	}
+	onSession := receivedOn(ctx)
 	ctx, cancel := c.contextAwareOfClientClose(ctx)
 
-	resp, err := c.sendHTTP(ctx, http.MethodPost, bytes.NewReader(responseBody), "application/json, text/event-stream", nil, opts)
+	resp, err := c.sendHTTP(ctx, http.MethodPost, bytes.NewReader(responseBody), "application/json, text/event-stream", nil, sendHTTPOptions{onSession: onSession})
 	if err != nil {
 		cancel()
 		c.logger.Error("failed to send response to server", "err", err)
