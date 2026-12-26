@@ -55,7 +55,7 @@ func run(mode, query, redirectURI string) error {
 	case "oauth":
 		oauthConfig := client.OAuthConfig{
 			RedirectURI: redirectURI,
-			Scopes:      []string{"read:memory", "write:memory"},
+			Scopes:      []string{"read:memory"},
 			TokenStore:  client.NewMemoryTokenStore(),
 			PKCEEnabled: true,
 		}
