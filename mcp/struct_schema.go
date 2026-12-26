@@ -350,7 +350,12 @@ func applyStructFieldTags(t reflect.Type, schema *jsonschema.Schema) {
 			prop.Description = description
 		}
 		if len(enums) > 0 {
-			prop.Enum = enums
+			// On a slice or array the tag lists the values of its elements.
+			values := prop
+			for values.Items != nil {
+				values = values.Items
+			}
+			values.Enum = enums
 		}
 		applyStructFieldTagsToType(field.field.Type, prop, applyStructFieldTags)
 	}

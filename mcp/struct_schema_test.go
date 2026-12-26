@@ -238,3 +238,37 @@ func TestSchemaFor_QuotedInt(t *testing.T) {
 	assert.Equal(t, "string", count["type"])
 	assert.Equal(t, "Number of results", count["description"])
 }
+
+func TestSchemaFor_SliceEnumTag(t *testing.T) {
+	type request struct {
+		Tags    []string   `json:"tags" jsonschema:"Tags to apply,enum=red,enum=green"`
+		Pointer *[]string  `json:"pointer" jsonschema:"enum=red,enum=green"`
+		Pair    [2]string  `json:"pair" jsonschema:"enum=red,enum=green"`
+		Matrix  [][]string `json:"matrix" jsonschema:"enum=red,enum=green"`
+		Free    []string   `json:"free"`
+		Mode    string     `json:"mode" jsonschema:"enum=red,enum=green"`
+	}
+
+	raw, err := SchemaForRaw[request]()
+	require.NoError(t, err)
+
+	var schema struct {
+		Properties map[string]map[string]any `json:"properties"`
+	}
+	require.NoError(t, json.Unmarshal(raw, &schema))
+
+	want := []any{"red", "green"}
+	for _, name := range []string{"tags", "pointer", "pair", "matrix"} {
+		t.Run(name, func(t *testing.T) {
+			prop := schema.Properties[name]
+			for prop["items"] != nil {
+				assert.NotContains(t, prop, "enum", "no array equals one of the strings")
+				prop = prop["items"].(map[string]any)
+			}
+			assert.Equal(t, want, prop["enum"])
+		})
+	}
+	assert.Equal(t, "Tags to apply", schema.Properties["tags"]["description"])
+	assert.NotContains(t, schema.Properties["free"]["items"], "enum")
+	assert.Equal(t, want, schema.Properties["mode"]["enum"])
+}
