@@ -390,6 +390,15 @@ func TestSubscriptionsListen_ResourceUpdatesWaitForAcknowledgement(t *testing.T)
 	assert.Equal(t, 7, update.Params.Meta[mcp.MetaKeySubscriptionID])
 }
 
+type closureSession func() *listenSession
+
+func (s closureSession) SessionID() string { return s().SessionID() }
+func (s closureSession) Initialize()       {}
+func (s closureSession) Initialized() bool { return true }
+func (s closureSession) NotificationChannel() chan<- mcp.JSONRPCNotification {
+	return s().NotificationChannel()
+}
+
 func TestSubscriptionsListen_ValueSessionWaitsForAcknowledgement(t *testing.T) {
 	type valueSession struct {
 		reading float64
@@ -402,6 +411,7 @@ func TestSubscriptionsListen_ValueSessionWaitsForAcknowledgement(t *testing.T) {
 		data     any
 		beforeID bool
 		replace  bool
+		closure  bool
 	}{
 		{name: "broadcast during NotificationChannel", data: []byte{}},
 		{name: "broadcast during SessionID", data: []byte{}, beforeID: true},
@@ -410,15 +420,26 @@ func TestSubscriptionsListen_ValueSessionWaitsForAcknowledgement(t *testing.T) {
 		{name: "replacement with the same NaN field", data: []byte{}, reading: math.NaN(), replace: true},
 		{name: "comparable session with nested NaN", data: [1]float64{math.NaN()}},
 		{name: "NaN in imaginary component", data: complex(1, math.NaN())},
+		{name: "closure replacement during SessionID", closure: true, replace: true, beforeID: true},
+		{name: "closure replacement during NotificationChannel", closure: true, replace: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				srv := NewMCPServer("listen-test", "1.0.0", WithResourceCapabilities(true, true))
-				session := valueSession{reading: tt.reading, data: tt.data, listenSession: newListenSession()}
-				replacement := valueSession{reading: tt.reading, data: tt.data, listenSession: newListenSession()}
-				require.NoError(t, srv.RegisterSession(t.Context(), session))
-				id := session.SessionID()
+				session, replacement := newListenSession(), newListenSession()
+				var clients []ClientSession
+				for _, client := range []*listenSession{session, replacement} {
+					if tt.closure {
+						// Same function literal, different captured notification queues.
+						clients = append(clients, closureSession(func() *listenSession { return client }))
+					} else {
+						clients = append(clients, valueSession{reading: tt.reading, data: tt.data, listenSession: client})
+					}
+				}
+				first, second := clients[0], clients[1]
+				require.NoError(t, srv.RegisterSession(t.Context(), first))
+				id := first.SessionID()
 				const uri = "file:///watched"
 				params := map[string]any{"uri": uri}
 				broadcast := func() {
@@ -426,22 +447,26 @@ func TestSubscriptionsListen_ValueSessionWaitsForAcknowledgement(t *testing.T) {
 				}
 				replace := func() {
 					srv.UnregisterSession(t.Context(), id)
-					assert.NoError(t, srv.RegisterSession(t.Context(), replacement))
+					assert.NoError(t, srv.RegisterSession(t.Context(), second))
 				}
 				send := func() {
-					if tt.replace {
-						replace()
-					}
 					broadcast()
 					assert.NoError(t, srv.SendNotificationToSpecificClient(id, mcp.MethodNotificationResourceUpdated, params))
 				}
+				duringRegistration := func() {
+					send()
+					if tt.replace {
+						replace()
+						send()
+					}
+				}
 				if tt.beforeID {
-					session.beforeID = send
+					session.beforeID = duringRegistration
 				} else {
-					session.beforeAck = send
+					session.beforeAck = duringRegistration
 				}
 
-				ctx, cancel := context.WithCancel(srv.WithContext(t.Context(), session))
+				ctx, cancel := context.WithCancel(srv.WithContext(t.Context(), first))
 				defer cancel()
 				req := mcp.SubscriptionsListenRequest{}
 				req.Params.Notifications.ResourceSubscriptions = []string{uri}
@@ -470,6 +495,8 @@ func TestSubscriptionsListen_ValueSessionWaitsForAcknowledgement(t *testing.T) {
 				synctest.Wait()
 				assert.Empty(t, srv.subscriptions)
 				assert.Empty(t, srv.resolvingSubscriptions)
+				srv.UnregisterSession(t.Context(), id)
+				assert.Empty(t, srv.sessionGenerations)
 			})
 		})
 	}

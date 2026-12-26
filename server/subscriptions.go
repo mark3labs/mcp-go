@@ -180,9 +180,27 @@ func (s *MCPServer) handleSubscriptionsListen(
 
 // Session IDs can be reused before the previous listen request returns.
 type subscriptionKey struct {
-	session ClientSession
-	id      string
-	ch      chan<- mcp.JSONRPCNotification
+	session    ClientSession
+	id         string
+	ch         chan<- mcp.JSONRPCNotification
+	generation uint64
+}
+
+// pendingSubscription covers only sessions already registered when the
+// listen started. Once SessionID returns we can narrow it to one registration.
+type pendingSubscription struct {
+	session    ClientSession
+	generation uint64
+	id         string
+}
+
+func (p pendingSubscription) matches(key subscriptionKey, session ClientSession) bool {
+	if p.session == nil {
+		return key.id == p.id && key.generation == p.generation
+	}
+	// SessionID itself can re-enter delivery. Exclude registrations created
+	// after this listen started before comparing the session values.
+	return key.generation <= p.generation && sameSessionValue(reflect.ValueOf(session), reflect.ValueOf(p.session))
 }
 
 // canKeyBySession excludes values that cannot be compared or retrieved from
@@ -208,14 +226,24 @@ func (s *MCPServer) trackSubscription(session ClientSession, sub *listenRegistra
 	if !canKeyBySession(session) {
 		// Both callbacks can broadcast or replace the registered session.
 		s.subscriptionsMu.Lock()
-		s.resolvingSubscriptions[sub] = session
+		start := s.lastSessionGeneration
+		s.resolvingSubscriptions[sub] = pendingSubscription{session: session, generation: start}
 		s.subscriptionsMu.Unlock()
 		defer func() {
 			s.subscriptionsMu.Lock()
 			delete(s.resolvingSubscriptions, sub)
 			s.subscriptionsMu.Unlock()
 		}()
-		key = subscriptionKey{id: session.SessionID(), ch: session.NotificationChannel()}
+		id := session.SessionID()
+		s.subscriptionsMu.Lock()
+		generation := s.sessionGenerations[id]
+		if generation > start {
+			// The ID was reused inside SessionID. This request belongs to the old session.
+			generation = 0
+		}
+		s.resolvingSubscriptions[sub] = pendingSubscription{id: id, generation: generation}
+		s.subscriptionsMu.Unlock()
+		key = subscriptionKey{id: id, ch: session.NotificationChannel(), generation: generation}
 	}
 
 	s.subscriptionsMu.Lock()
@@ -238,19 +266,19 @@ func (s *MCPServer) trackSubscription(session ClientSession, sub *listenRegistra
 // subscriptionsFor prefers an acknowledged listener over an in-flight lookup
 // for the same session. The caller must hold subscriptionsMu.
 func (s *MCPServer) subscriptionsFor(key subscriptionKey, session ClientSession) []*listenRegistration {
-	subs := s.subscriptions[key]
-	if len(subs) == 0 && key.session == nil {
-		for sub, pending := range s.resolvingSubscriptions {
-			if sameSessionValue(reflect.ValueOf(session), reflect.ValueOf(pending)) {
-				return []*listenRegistration{sub}
-			}
+	if subs := s.subscriptions[key]; len(subs) > 0 || key.session != nil {
+		return subs
+	}
+	for sub, pending := range s.resolvingSubscriptions {
+		if pending.matches(key, session) {
+			return []*listenRegistration{sub}
 		}
 	}
-	return subs
+	return nil
 }
 
-// sameSessionValue compares copies of a session while its ID
-// and channel are unknown. Compare references without reading mutable contents.
+// sameSessionValue checks for a possible match while SessionID is unknown.
+// Compare references without reading mutable contents.
 func sameSessionValue(a, b reflect.Value) bool {
 	if a.Type() != b.Type() {
 		return false
@@ -275,8 +303,11 @@ func sameSessionValue(a, b reflect.Value) bool {
 		}
 	case reflect.Slice:
 		return a.Pointer() == b.Pointer() && a.Len() == b.Len() && a.Cap() == b.Cap()
-	case reflect.Map, reflect.Func:
+	case reflect.Map:
 		return a.Pointer() == b.Pointer()
+	case reflect.Func:
+		// A code pointer cannot distinguish closures with different captures.
+		return a.IsNil() == b.IsNil()
 	case reflect.Float32, reflect.Float64:
 		return cmp.Compare(a.Float(), b.Float()) == 0
 	case reflect.Complex64, reflect.Complex128:
@@ -309,7 +340,10 @@ func (s *MCPServer) sendCustomSubscriptionNotification(session ClientSession, no
 	id := session.SessionID()
 	key := subscriptionKey{session: session}
 	if !canKeyBySession(session) {
-		key = subscriptionKey{id: id, ch: session.NotificationChannel()}
+		s.subscriptionsMu.RLock()
+		generation := s.sessionGenerations[id]
+		s.subscriptionsMu.RUnlock()
+		key = subscriptionKey{id: id, ch: session.NotificationChannel(), generation: generation}
 	}
 	var fallback chan<- mcp.JSONRPCNotification
 	s.subscriptionsMu.RLock()
