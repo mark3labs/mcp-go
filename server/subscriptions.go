@@ -1,6 +1,7 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -178,11 +179,17 @@ func (s *MCPServer) handleSubscriptionsListen(
 }
 
 // Session IDs can be reused before the previous listen request returns.
-// Value implementations containing slices or maps cannot be used as map keys.
 type subscriptionKey struct {
 	session ClientSession
 	id      string
 	ch      chan<- mcp.JSONRPCNotification
+}
+
+// canKeyBySession excludes values that cannot be compared or retrieved from
+// a map using their own key, such as structs containing NaN.
+func canKeyBySession(session ClientSession) bool {
+	v := reflect.ValueOf(session)
+	return v.Comparable() && v.Equal(v)
 }
 
 // A custom session exposes only one filter, but each listen request has its
@@ -198,7 +205,7 @@ type listenRegistration struct {
 // fall back to unfiltered legacy delivery while registration is in progress.
 func (s *MCPServer) trackSubscription(session ClientSession, sub *listenRegistration) func() {
 	key := subscriptionKey{session: session}
-	if !reflect.ValueOf(session).Comparable() {
+	if !canKeyBySession(session) {
 		// Both callbacks can broadcast or replace the registered session.
 		s.subscriptionsMu.Lock()
 		s.resolvingSubscriptions[sub] = session
@@ -242,19 +249,16 @@ func (s *MCPServer) subscriptionsFor(key subscriptionKey, session ClientSession)
 	return subs
 }
 
-// sameSessionValue compares copies of a non-comparable session while its ID
+// sameSessionValue compares copies of a session while its ID
 // and channel are unknown. Compare references without reading mutable contents.
 func sameSessionValue(a, b reflect.Value) bool {
 	if a.Type() != b.Type() {
 		return false
 	}
-	if a.Comparable() && b.Comparable() {
-		return a.Equal(b)
-	}
 	switch a.Kind() {
 	case reflect.Interface:
 		if a.IsNil() || b.IsNil() {
-			return false
+			return a.IsNil() && b.IsNil()
 		}
 		return sameSessionValue(a.Elem(), b.Elem())
 	case reflect.Struct:
@@ -271,8 +275,15 @@ func sameSessionValue(a, b reflect.Value) bool {
 		}
 	case reflect.Slice:
 		return a.Pointer() == b.Pointer() && a.Len() == b.Len() && a.Cap() == b.Cap()
-	default: // Maps and functions.
+	case reflect.Map, reflect.Func:
 		return a.Pointer() == b.Pointer()
+	case reflect.Float32, reflect.Float64:
+		return cmp.Compare(a.Float(), b.Float()) == 0
+	case reflect.Complex64, reflect.Complex128:
+		x, y := a.Complex(), b.Complex()
+		return cmp.Compare(real(x), real(y)) == 0 && cmp.Compare(imag(x), imag(y)) == 0
+	default:
+		return a.Equal(b)
 	}
 	return true
 }
@@ -297,7 +308,7 @@ func (s *MCPServer) activateSubscription(ctx context.Context, session ClientSess
 func (s *MCPServer) sendCustomSubscriptionNotification(session ClientSession, notification mcp.JSONRPCNotification) error {
 	id := session.SessionID()
 	key := subscriptionKey{session: session}
-	if !reflect.ValueOf(session).Comparable() {
+	if !canKeyBySession(session) {
 		key = subscriptionKey{id: id, ch: session.NotificationChannel()}
 	}
 	var fallback chan<- mcp.JSONRPCNotification

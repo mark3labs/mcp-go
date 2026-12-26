@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"fmt"
+	"math"
 	"slices"
 	"sync"
 	"testing"
@@ -389,26 +390,33 @@ func TestSubscriptionsListen_ResourceUpdatesWaitForAcknowledgement(t *testing.T)
 	assert.Equal(t, 7, update.Params.Meta[mcp.MetaKeySubscriptionID])
 }
 
-func TestSubscriptionsListen_NonComparableSessionWaitsForAcknowledgement(t *testing.T) {
+func TestSubscriptionsListen_ValueSessionWaitsForAcknowledgement(t *testing.T) {
 	type valueSession struct {
+		reading float64
+		data    any
 		*listenSession
-		_ []byte
 	}
 	tests := []struct {
 		name     string
+		reading  float64
+		data     any
 		beforeID bool
 		replace  bool
 	}{
-		{name: "broadcast during NotificationChannel"},
-		{name: "broadcast during SessionID", beforeID: true},
-		{name: "replacement during NotificationChannel", replace: true},
+		{name: "broadcast during NotificationChannel", data: []byte{}},
+		{name: "broadcast during SessionID", data: []byte{}, beforeID: true},
+		{name: "replacement during NotificationChannel", data: []byte{}, replace: true},
+		{name: "non-comparable session with NaN", data: []byte{}, reading: math.NaN()},
+		{name: "replacement with the same NaN field", data: []byte{}, reading: math.NaN(), replace: true},
+		{name: "comparable session with nested NaN", data: [1]float64{math.NaN()}},
+		{name: "NaN in imaginary component", data: complex(1, math.NaN())},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				srv := NewMCPServer("listen-test", "1.0.0", WithResourceCapabilities(true, true))
-				session := valueSession{listenSession: newListenSession()}
-				replacement := valueSession{listenSession: newListenSession()}
+				session := valueSession{reading: tt.reading, data: tt.data, listenSession: newListenSession()}
+				replacement := valueSession{reading: tt.reading, data: tt.data, listenSession: newListenSession()}
 				require.NoError(t, srv.RegisterSession(t.Context(), session))
 				id := session.SessionID()
 				const uri = "file:///watched"
@@ -458,6 +466,10 @@ func TestSubscriptionsListen_NonComparableSessionWaitsForAcknowledgement(t *test
 					assert.Equal(t, mcp.MethodNotificationResourceUpdated, update.Method)
 					assert.NotContains(t, update.Params.Meta, mcp.MetaKeySubscriptionID)
 				}
+				cancel()
+				synctest.Wait()
+				assert.Empty(t, srv.subscriptions)
+				assert.Empty(t, srv.resolvingSubscriptions)
 			})
 		})
 	}
