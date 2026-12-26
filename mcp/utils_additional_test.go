@@ -687,6 +687,13 @@ func TestParseStringMap(t *testing.T) {
 		// ParseArgument returns the default, which is then converted by cast.ToStringMap
 		assert.Equal(t, defaultMap, result)
 	})
+
+	t.Run("nil map uses the default", func(t *testing.T) {
+		req := CallToolRequest{}
+		req.Params.Arguments = map[string]any{"nil_map": map[string]any(nil)}
+		defaultMap := map[string]any{"default": true}
+		assert.Equal(t, defaultMap, ParseStringMap(req, "nil_map", defaultMap))
+	})
 }
 
 // Test ExtractMap and ExtractString
@@ -831,6 +838,42 @@ func TestParseString(t *testing.T) {
 		result := ParseString(req, "missing", "default")
 		assert.Equal(t, "default", result)
 	})
+}
+
+// TestParseHelpersKeepDefault checks that a null or unconvertible argument keeps the default.
+func TestParseHelpersKeepDefault(t *testing.T) {
+	var request CallToolRequest
+	require.NoError(t, json.Unmarshal([]byte(`{
+		"method": "tools/call",
+		"params": {"name": "test", "arguments": {"null": null, "object": {"a": 1}, "word": "maybe"}}
+	}`), &request))
+
+	tests := []struct {
+		name  string
+		key   string
+		parse func(key string) any
+		want  any
+	}{
+		{"boolean null", "null", func(key string) any { return ParseBoolean(request, key, true) }, true},
+		{"boolean object", "object", func(key string) any { return ParseBoolean(request, key, true) }, true},
+		{"boolean word", "word", func(key string) any { return ParseBoolean(request, key, true) }, true},
+		{"float32 null", "null", func(key string) any { return ParseFloat32(request, key, 1.5) }, float32(1.5)},
+		{"float32 word", "word", func(key string) any { return ParseFloat32(request, key, 1.5) }, float32(1.5)},
+		{"float64 null", "null", func(key string) any { return ParseFloat64(request, key, 1.5) }, 1.5},
+		{"float64 word", "word", func(key string) any { return ParseFloat64(request, key, 1.5) }, 1.5},
+		{"string null", "null", func(key string) any { return ParseString(request, key, "default") }, "default"},
+		{"string object", "object", func(key string) any { return ParseString(request, key, "default") }, "default"},
+		{
+			"string map null", "null",
+			func(key string) any { return ParseStringMap(request, key, map[string]any{"a": 2}) },
+			map[string]any{"a": 2},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, tt.parse(tt.key))
+		})
+	}
 }
 
 // Test ToBoolPtr
