@@ -1649,7 +1649,7 @@ func (s *StreamableHTTPServer) handleGet(w HTTPResponseWriter, r *HTTPRequest) {
 			return
 		}
 		if !resumable {
-			defer s.removeSessionState(r.ctx(), sessionKey)
+			defer s.disconnectGETStream(r.ctx(), sessionKey)
 		}
 		// A resumable session outlives the connection so that
 		// messages produced while the client is away are recorded for
@@ -2162,14 +2162,6 @@ func (s *StreamableHTTPServer) sessionOwnedBy(r *HTTPRequest, mgr SessionIdManag
 // requests, whether or not they are in activeSessions.
 func (s *StreamableHTTPServer) cleanupSessionState(ctx context.Context, sessionID string) {
 	s.pendingRequests.endLifetime(sessionID)
-	s.removeSessionState(ctx, sessionID)
-}
-
-// removeSessionState removes all per-session transport state for the given
-// session ID without ending the session, for a GET stream that disconnects: a
-// POST of the same session may still be served and can reach the client on
-// its own stream.
-func (s *StreamableHTTPServer) removeSessionState(ctx context.Context, sessionID string) {
 	if s.eventStore != nil {
 		s.cleanupResumableState(ctx, sessionID)
 	}
@@ -2182,6 +2174,34 @@ func (s *StreamableHTTPServer) removeSessionState(ctx context.Context, sessionID
 	s.pendingRequests.cancelSession(sessionID)
 	s.sessionOwners.delete(sessionID)
 	s.pendingRequests.mu.Unlock()
+	s.sessionLastActive.Delete(sessionID)
+	s.unregisterSession(ctx, sessionID)
+}
+
+// disconnectGETStream removes the transport state of a GET stream that
+// disconnected without ending the session: a POST of the same session may
+// still be served and can reach the client on its own stream. While such a
+// POST awaits an answer from the client, the state that the answer and the
+// POST's stream depend on stays, until the session is deleted or swept.
+func (s *StreamableHTTPServer) disconnectGETStream(ctx context.Context, sessionID string) {
+	s.pendingRequests.mu.Lock()
+	awaited := s.pendingRequests.cancelGETRequests(sessionID)
+	if !awaited {
+		s.sessionOwners.delete(sessionID)
+	}
+	s.pendingRequests.mu.Unlock()
+	if !awaited {
+		if s.eventStore != nil {
+			s.cleanupResumableState(ctx, sessionID)
+		}
+		s.sessionLastActive.Delete(sessionID)
+	}
+	s.unregisterSession(ctx, sessionID)
+}
+
+// unregisterSession closes the session's GET stream and removes the session
+// and its per-session data from the server.
+func (s *StreamableHTTPServer) unregisterSession(ctx context.Context, sessionID string) {
 	// End a GET stream still attached to the session: once the session is
 	// unregistered it gets no notifications, and closing it lets a DELETE
 	// release a client that is still reading.
@@ -2197,7 +2217,6 @@ func (s *StreamableHTTPServer) removeSessionState(ctx context.Context, sessionID
 	s.sessionResources.delete(sessionID)
 	s.sessionResourceTemplates.delete(sessionID)
 	s.sessionLogLevels.delete(sessionID)
-	s.sessionLastActive.Delete(sessionID)
 }
 
 // startSessionSweeper launches a background goroutine that periodically removes
@@ -2505,6 +2524,9 @@ type clientJSONRPCError struct {
 type pendingClientRequest struct {
 	method   mcp.MCPMethod
 	response chan samplingResponseItem
+	// onPOST is set while the request takes a POST's own stream, which the
+	// session's GET stream disconnecting does not affect.
+	onPOST bool
 }
 
 // pendingRequestKey identifies a pending server-initiated request. Request
@@ -2604,15 +2626,43 @@ func (t *pendingRequestTable) add(key pendingRequestKey, req pendingClientReques
 	return nil
 }
 
+// moveToGET records that the request takes the GET stream after all.
+func (t *pendingRequestTable) moveToGET(key pendingRequestKey, req pendingClientRequest) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	req.onPOST = false
+	if _, ok := t.requests.Load(key); ok {
+		t.requests.Store(key, req)
+	}
+}
+
 // cancelSession releases the waiters of every pending request of the session
 // with an error and removes the entries. The caller must hold the lock.
 func (t *pendingRequestTable) cancelSession(sessionID string) {
+	t.cancel(sessionID, func(pendingClientRequest) bool { return true })
+}
+
+// cancelGETRequests is cancelSession for the requests that take the GET
+// stream. It reports whether the session has others, which stay pending. The
+// caller must hold the lock.
+func (t *pendingRequestTable) cancelGETRequests(sessionID string) (others bool) {
+	t.cancel(sessionID, func(pending pendingClientRequest) bool {
+		others = others || pending.onPOST
+		return !pending.onPOST
+	})
+	return others
+}
+
+func (t *pendingRequestTable) cancel(sessionID string, match func(pendingClientRequest) bool) {
 	t.requests.Range(func(key, value any) bool {
 		pendingKey, ok := key.(pendingRequestKey)
 		if !ok || pendingKey.sessionID != sessionID {
 			return true
 		}
 		if pending, ok := value.(pendingClientRequest); ok {
+			if !match(pending) {
+				return true
+			}
 			select {
 			case pending.response <- samplingResponseItem{
 				err: fmt.Errorf("session %s was terminated", sessionID),
@@ -2954,8 +3004,19 @@ func requestClient[T interface {
 	request mcp.JSONRPCRequest,
 	queue chan<- T,
 	item T,
-	response <-chan samplingResponseItem,
+	response chan samplingResponseItem,
 ) (samplingResponseItem, error) {
+	scoped, sent := ctx.Value(requestScopedSSEKey{}).(*requestScopedSSE)
+	// Store the pending request. Registration is refused once the session has
+	// been cleaned up, so the caller does not wait for a response that can no
+	// longer be delivered.
+	pendingKey := pendingRequestKey{sessionID: s.sessionID, requestID: requestID}
+	pending := pendingClientRequest{method: mcp.MCPMethod(request.Method), response: response, onPOST: sent}
+	if err := s.pendingRequests.add(pendingKey, pending, s.lifetime, s.ownerBound); err != nil {
+		return samplingResponseItem{}, err
+	}
+	defer s.pendingRequests.requests.Delete(pendingKey)
+
 	closed := func(stage string) (samplingResponseItem, error) {
 		select {
 		case r := <-response:
@@ -2966,9 +3027,11 @@ func requestClient[T interface {
 	}
 	var done <-chan struct{}
 	var scopedItem *scopedRequest // set once the request was written, recorded, or is being written on the POST stream
-	scoped, sent := ctx.Value(requestScopedSSEKey{}).(*requestScopedSSE)
 	if sent {
 		sent, scopedItem = scoped.trySend(ctx, request)
+		if !sent {
+			s.pendingRequests.moveToGET(pendingKey, pending)
+		}
 	}
 	if !sent {
 		scoped = nil // the request, and any cancellation of it, takes the GET stream
@@ -3135,18 +3198,6 @@ func (s *streamableHttpSession) RequestSampling(ctx context.Context, request mcp
 		response:  responseChan,
 	}
 
-	// Store the pending request. Registration is refused once the session has
-	// been cleaned up, so the caller does not wait for a response that can no
-	// longer be delivered.
-	pendingKey := pendingRequestKey{sessionID: s.sessionID, requestID: requestID}
-	if err := s.pendingRequests.add(pendingKey, pendingClientRequest{
-		method:   mcp.MethodSamplingCreateMessage,
-		response: responseChan,
-	}, s.lifetime, s.ownerBound); err != nil {
-		return nil, err
-	}
-	defer s.pendingRequests.requests.Delete(pendingKey)
-
 	// Prefer the originating POST's SSE stream, as RequestElicitation does,
 	// so a client without a standalone GET stream still receives the request.
 	// Fall back to the GET stream otherwise.
@@ -3197,18 +3248,6 @@ func (s *streamableHttpSession) ListRoots(ctx context.Context, request mcp.ListR
 		response:  responseChan,
 	}
 
-	// Store the pending request. Registration is refused once the session has
-	// been cleaned up, so the caller does not wait for a response that can no
-	// longer be delivered.
-	pendingKey := pendingRequestKey{sessionID: s.sessionID, requestID: requestID}
-	if err := s.pendingRequests.add(pendingKey, pendingClientRequest{
-		method:   mcp.MethodListRoots,
-		response: responseChan,
-	}, s.lifetime, s.ownerBound); err != nil {
-		return nil, err
-	}
-	defer s.pendingRequests.requests.Delete(pendingKey)
-
 	// Prefer the originating POST's SSE stream, as RequestElicitation does,
 	// so a client without a standalone GET stream still receives the request.
 	// Fall back to the GET stream otherwise.
@@ -3247,18 +3286,6 @@ func (s *streamableHttpSession) RequestElicitation(ctx context.Context, request 
 		request:   request,
 		response:  responseChan,
 	}
-
-	// Store the pending request. Registration is refused once the session has
-	// been cleaned up, so the caller does not wait for a response that can no
-	// longer be delivered.
-	pendingKey := pendingRequestKey{sessionID: s.sessionID, requestID: requestID}
-	if err := s.pendingRequests.add(pendingKey, pendingClientRequest{
-		method:   mcp.MethodElicitationCreate,
-		response: responseChan,
-	}, s.lifetime, s.ownerBound); err != nil {
-		return nil, err
-	}
-	defer s.pendingRequests.requests.Delete(pendingKey)
 
 	// Prefer the originating POST's SSE stream when this call comes from an
 	// active POST handler with a streaming response, so a client that only

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -150,8 +151,14 @@ func TestStreamableHTTPSession_PostStreamRequestOutlivesGetStream(t *testing.T) 
 			session := srv.newSession("session-1")
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
-			session.closeDone()
-			srv.removeSessionState(ctx, session.SessionID())
+			srv.activeSessions.Store(session.SessionID(), session)
+
+			onGET := make(chan error, 1)
+			go func() { onGET <- tt.send(ctx, session) }()
+			require.Eventually(t, func() bool {
+				length, _ := tt.queue(session)
+				return length == 1
+			}, 5*time.Second, time.Millisecond)
 
 			requests := make(chan *scopedRequest)
 			scoped := &requestScopedSSE{session: session, requests: requests, done: make(chan struct{})}
@@ -163,10 +170,91 @@ func TestStreamableHTTPSession_PostStreamRequestOutlivesGetStream(t *testing.T) 
 			case err := <-sent:
 				t.Fatalf("request was not written to the POST stream: %v", err)
 			}
+			srv.disconnectGETStream(ctx, session.SessionID())
+			require.Error(t, <-onGET)
 			requireStillWaiting(t, sent)
 			srv.cleanupSessionState(ctx, session.SessionID())
 			require.ErrorContains(t, <-sent, "was terminated")
 		})
+	}
+}
+
+func TestStreamableHTTPServer_GETDisconnectKeepsRequestSentOnPOST(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		owner string
+		opts  []StreamableHTTPOption
+	}{
+		{name: "plain"},
+		{name: "owned", owner: "alice", opts: []StreamableHTTPOption{WithSessionOwner(headerSessionOwner)}},
+		{name: "event store", opts: []StreamableHTTPOption{WithEventStore(NewInMemoryEventStore())}},
+	} {
+		for _, end := range []string{"answer", "delete"} {
+			t.Run(tt.name+"/"+end, func(t *testing.T) {
+				result := make(chan error, 1)
+				mcpServer := NewMCPServer("test-server", "1.0.0", WithElicitation())
+				mcpServer.AddTool(mcp.NewTool("ask"), func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+					_, err := mcpServer.RequestElicitation(ctx, mcp.ElicitationRequest{
+						Params: mcp.ElicitationParams{Message: "Proceed?", RequestedSchema: map[string]any{"type": "object"}},
+					})
+					result <- err
+					return mcp.NewToolResultText("done"), nil
+				})
+				srv := NewStreamableHTTPServer(mcpServer, tt.opts...)
+				testServer := httptest.NewServer(srv)
+				defer testServer.Close()
+				defer testServer.CloseClientConnections()
+
+				_, disconnect := openOwnerGET(t, testServer.URL, "", tt.owner, "")
+				var sessionID string
+				srv.activeSessions.Range(func(key, _ any) bool {
+					sessionID, _ = key.(string)
+					return false
+				})
+				require.NotEmpty(t, sessionID)
+				call := postOwnerJSON(t, testServer.URL, sessionID, tt.owner, map[string]any{
+					"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": map[string]any{"name": "ask"},
+				})
+				stream := bufio.NewReader(call.Body)
+				var elicitation struct {
+					ID     int64  `json:"id"`
+					Method string `json:"method"`
+				}
+				readSSEData(t, stream, &elicitation)
+				require.Equal(t, string(mcp.MethodElicitationCreate), elicitation.Method)
+
+				disconnect()
+				require.Eventually(t, func() bool {
+					_, active := srv.activeSessions.Load(sessionID)
+					return !active
+				}, 5*time.Second, time.Millisecond)
+				requireStillWaiting(t, result)
+
+				if end == "delete" {
+					req, err := http.NewRequestWithContext(t.Context(), http.MethodDelete, testServer.URL, nil)
+					require.NoError(t, err)
+					req.Header.Set(HeaderKeySessionID, sessionID)
+					req.Header.Set(sessionOwnerHeader, tt.owner)
+					resp, err := http.DefaultClient.Do(req)
+					require.NoError(t, err)
+					resp.Body.Close()
+					require.Equal(t, http.StatusOK, resp.StatusCode)
+					require.ErrorContains(t, <-result, "was terminated")
+					require.Zero(t, ownerRecordCount(srv.sessionOwners))
+					return
+				}
+				answer := postOwnerJSON(t, testServer.URL, sessionID, tt.owner, map[string]any{
+					"jsonrpc": "2.0", "id": elicitation.ID, "result": map[string]any{"action": "accept", "content": map[string]any{}},
+				})
+				require.Equal(t, http.StatusAccepted, answer.StatusCode)
+				require.NoError(t, <-result)
+				var final struct {
+					ID int64 `json:"id"`
+				}
+				readSSEData(t, stream, &final)
+				require.Equal(t, int64(7), final.ID)
+			})
+		}
 	}
 }
 
