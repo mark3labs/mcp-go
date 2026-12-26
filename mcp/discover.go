@@ -1,6 +1,9 @@
 package mcp
 
-import "net/http"
+import (
+	"encoding/json"
+	"net/http"
+)
 
 // DiscoverRequest is sent by a client to learn a server's supported protocol
 // versions, capabilities, and identity without performing the legacy
@@ -103,4 +106,24 @@ type SubscriptionsAcknowledgedParams struct {
 	Notifications SubscriptionFilter `json:"notifications"`
 	// Meta carries [MetaKeySubscriptionID].
 	Meta map[string]any `json:"_meta,omitempty"`
+}
+
+// UnmarshalJSON preserves the subscription ID just as NotificationParams does.
+func (p *SubscriptionsAcknowledgedParams) UnmarshalJSON(data []byte) error {
+	type alias SubscriptionsAcknowledgedParams
+	aux := struct {
+		*alias
+		Meta json.RawMessage `json:"_meta"`
+	}{alias: (*alias)(p)}
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	if aux.Meta != nil {
+		meta, err := decodeMetadata(aux.Meta, p.Meta)
+		if err != nil {
+			return err
+		}
+		p.Meta = meta
+	}
+	return nil
 }
