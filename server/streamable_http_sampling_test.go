@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -178,44 +179,79 @@ func TestStreamableHTTPServer_SamplingInterface(t *testing.T) {
 	}
 }
 
-// TestStreamableHTTPServer_SamplingQueueFull tests queue overflow scenarios
+// TestStreamableHTTPServer_SamplingQueueFull: a full queue no longer fails fast.
 func TestStreamableHTTPServer_SamplingQueueFull(t *testing.T) {
-	sessionID := "test-session"
-	session := newStreamableHttpSession(sessionID, nil, nil, nil, nil, new(atomic.Int64))
-
-	// Fill the sampling request queue
-	for i := 0; i < cap(session.samplingRequestChan); i++ {
-		session.samplingRequestChan <- &samplingRequestItem{
-			requestID: int64(i),
-			request:   mcp.CreateMessageRequest{},
-			response:  make(chan samplingResponseItem, 1),
+	newFilledSession := func() *streamableHttpSession {
+		session := newStreamableHttpSession("test-session", nil, nil, nil, nil, new(atomic.Int64))
+		// Fill the sampling request queue
+		for i := 0; i < cap(session.samplingRequestChan); i++ {
+			session.samplingRequestChan <- &samplingRequestItem{
+				requestID: int64(i),
+				request:   mcp.CreateMessageRequest{},
+				response:  make(chan samplingResponseItem, 1),
+			}
 		}
+		return session
 	}
-
-	// Try to add another request (should fail)
-	ctx := t.Context()
-	request := mcp.CreateMessageRequest{
-		CreateMessageParams: mcp.CreateMessageParams{
-			Messages: []mcp.SamplingMessage{
-				{
-					Role: mcp.RoleUser,
-					Content: mcp.TextContent{
-						Type: "text",
-						Text: "Test message",
+	newRequest := func() mcp.CreateMessageRequest {
+		return mcp.CreateMessageRequest{
+			CreateMessageParams: mcp.CreateMessageParams{
+				Messages: []mcp.SamplingMessage{
+					{
+						Role: mcp.RoleUser,
+						Content: mcp.TextContent{
+							Type: "text",
+							Text: "Test message",
+						},
 					},
 				},
 			},
-		},
+		}
 	}
 
-	_, err := session.RequestSampling(ctx, request)
-	if err == nil {
-		t.Error("Expected queue full error, but got nil")
-	}
+	t.Run("returns context error at deadline when queue stays full", func(t *testing.T) {
+		session := newFilledSession()
+		ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+		defer cancel()
 
-	if !strings.Contains(err.Error(), "queue is full") {
-		t.Errorf("Expected queue full error, got: %v", err)
-	}
+		_, err := session.RequestSampling(ctx, newRequest())
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("Expected context deadline error, got: %v", err)
+		}
+		if err != nil && strings.Contains(err.Error(), "queue is full") {
+			t.Errorf("Expected no fail-fast queue error, got: %v", err)
+		}
+	})
+
+	t.Run("succeeds once room frees up", func(t *testing.T) {
+		session := newFilledSession()
+		done := make(chan struct{})
+		defer close(done)
+		// Drain and answer like the GET stream would.
+		go func() {
+			for {
+				select {
+				case item := <-session.samplingRequestChan:
+					item.response <- samplingResponseItem{
+						requestID: item.requestID,
+						result:    json.RawMessage(`{"role":"assistant","content":[{"type":"text","text":"ok"}]}`),
+					}
+				case <-done:
+					return
+				}
+			}
+		}()
+
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		result, err := session.RequestSampling(ctx, newRequest())
+		if err != nil {
+			t.Fatalf("Expected request to succeed once room freed up, got: %v", err)
+		}
+		if result.Content == nil {
+			t.Error("Expected sampling result content")
+		}
+	})
 }
 
 func TestStreamableHTTPServer_SamplingArrayContent(t *testing.T) {
