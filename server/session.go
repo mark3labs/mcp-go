@@ -256,10 +256,10 @@ func (s *MCPServer) sendSubscriptionNotification(session ClientSession, notifica
 }
 
 func (s *MCPServer) sendNotificationToSpecificClient(session ClientSession, notification mcp.JSONRPCNotification) error {
-	// Only list changes belong to the subscription stream. Acknowledgements
-	// and request-scoped notifications keep their existing delivery path.
+	// Acknowledgements and request-scoped notifications bypass the subscription filter.
 	switch notification.Method {
-	case mcp.MethodNotificationToolsListChanged, mcp.MethodNotificationPromptsListChanged, mcp.MethodNotificationResourcesListChanged:
+	case mcp.MethodNotificationToolsListChanged, mcp.MethodNotificationPromptsListChanged,
+		mcp.MethodNotificationResourcesListChanged, mcp.MethodNotificationResourceUpdated:
 		return s.sendSubscriptionNotification(session, notification)
 	}
 	return s.enqueueNotification(session.SessionID(), notificationChannel(session), notification)
