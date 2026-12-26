@@ -2,6 +2,7 @@
 package server
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/base64"
@@ -2981,7 +2982,9 @@ func (s *MCPServer) handleTaskResult(
 	case *mcp.CallToolResult:
 		result.Content = taskResult.Content
 		result.StructuredContent = taskResult.StructuredContent
-		if len(taskResult.RawStructuredContent) > 0 {
+		// Match CallToolResult.MarshalJSON when a handler fills in a decoded null.
+		raw := bytes.TrimSpace(taskResult.RawStructuredContent)
+		if len(raw) > 0 && (taskResult.StructuredContent == nil || !bytes.Equal(raw, []byte("null"))) {
 			result.StructuredContent = append(json.RawMessage(nil), taskResult.RawStructuredContent...)
 		}
 		result.IsError = taskResult.IsError
