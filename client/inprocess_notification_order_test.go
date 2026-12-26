@@ -6,6 +6,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -14,6 +15,9 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 )
+
+// promptly is shorter than the time one handler call can hold back a response.
+const promptly = 800 * time.Millisecond
 
 func startInProcessOrderClient(t *testing.T, s *server.MCPServer) *Client {
 	t.Helper()
@@ -232,7 +236,7 @@ func TestInProcessClient_BlockedNotificationHandlerDoesNotOutliveContext(t *test
 	}()
 	select {
 	case <-done:
-	case <-time.After(5 * time.Second):
+	case <-time.After(promptly):
 		t.Fatal("CallTool waited for a blocked notification handler after its context was done")
 	}
 
@@ -396,8 +400,8 @@ func TestInProcessClient_NotificationHandlerCanCallToolThatNotifies(t *testing.T
 	}()
 	select {
 	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("a tool call made by the notification handler never returned")
+	case <-time.After(promptly):
+		t.Fatal("a tool call made by the notification handler did not return")
 	}
 	for _, want := range []string{"notifications/outer", "notifications/inner"} {
 		select {
@@ -452,9 +456,77 @@ func TestInProcessClient_HandlerCanWaitForRequestAlreadyNotified(t *testing.T) {
 	s.SendNotificationToAllClients("notifications/second", nil)
 	select {
 	case <-called:
-	case <-time.After(5 * time.Second):
+	case <-time.After(promptly):
 		t.Fatal("CallTool waited for a handler call that is not for its notification")
 	}
+}
+
+func TestInProcessClient_HandlerCanWaitForRequestInProgress(t *testing.T) {
+	for _, waitsOn := range []string{"notifications/own", "notifications/other"} {
+		t.Run(waitsOn, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s := server.NewMCPServer("test", "1")
+				s.AddTool(mcp.NewTool("work"), func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+					s.SendNotificationToAllClients("notifications/other", nil)
+					for _, method := range []string{"notifications/own", "notifications/last"} {
+						if err := s.SendNotificationToClient(ctx, method, nil); err != nil {
+							return nil, err
+						}
+					}
+					return mcp.NewToolResultText("done"), nil
+				})
+				c := startInProcessOrderClient(t, s)
+
+				called := make(chan error, 1)
+				var callErr error
+				got := make(chan string, 3)
+				c.OnNotification(func(n mcp.JSONRPCNotification) {
+					if n.Method == waitsOn {
+						select {
+						case callErr = <-called:
+						case <-time.After(time.Minute):
+							callErr = errors.New("CallTool waited for the handler that waits for it")
+						}
+					}
+					got <- n.Method
+				})
+				go func() {
+					req := mcp.CallToolRequest{}
+					req.Params.Name = "work"
+					_, err := c.CallTool(t.Context(), req)
+					called <- err
+				}()
+				for _, want := range []string{"notifications/other", "notifications/own", "notifications/last"} {
+					require.Equal(t, want, <-got)
+				}
+				require.NoError(t, callErr)
+			})
+		})
+	}
+}
+
+func TestInProcessClient_SlowNotificationHandlersKeepOrder(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const sends = 5
+		s := server.NewMCPServer("test", "1")
+		s.AddTool(mcp.NewTool("work"), func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			for range sends {
+				if err := s.SendNotificationToClient(ctx, "notifications/test", nil); err != nil {
+					return nil, err
+				}
+			}
+			return mcp.NewToolResultText("done"), nil
+		})
+		c := startInProcessOrderClient(t, s)
+		var handled atomic.Int32
+		c.OnNotification(func(mcp.JSONRPCNotification) {
+			time.Sleep(900 * time.Millisecond)
+			handled.Add(1)
+		})
+
+		callTool(t, c, "work")
+		require.Equal(t, int32(sends), handled.Load())
+	})
 }
 
 func TestInProcessClient_RequestDuringRegistrationKeepsOrder(t *testing.T) {
@@ -515,7 +587,7 @@ func TestInProcessClient_CloseReleasesRequestWaitingForHandler(t *testing.T) {
 	require.NoError(t, c.Close())
 	select {
 	case <-called:
-	case <-time.After(5 * time.Second):
+	case <-time.After(promptly):
 		t.Fatal("CallTool kept waiting for the handler after Close")
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
@@ -157,18 +158,38 @@ func (c *InProcessTransport) deliverNotification(notification mcp.JSONRPCNotific
 	}
 }
 
+// maxHandlerWait is how long one notification handler call can hold back a
+// response that is ready.
+const maxHandlerWait = time.Second
+
 // awaitDelivery returns once delivered is closed, when ctx is done, or when
-// the transport is closed. callsAtStart is the value of handlerCalls when the
-// request started. If the handler call that was running then is still running,
-// it may be waiting for this very request, so awaitDelivery does not wait.
+// the transport is closed. A handler call may itself be waiting for this very
+// request, which looks the same as a slow one, so awaitDelivery also returns
+// when a single call keeps running for maxHandlerWait. It does not wait at all
+// for a call that was already running when the request started, at which time
+// handlerCalls was callsAtStart.
 func (c *InProcessTransport) awaitDelivery(ctx context.Context, delivered <-chan struct{}, callsAtStart uint64) {
-	if callsAtStart%2 == 1 && c.handlerCalls.Load() == callsAtStart {
+	calls := c.handlerCalls.Load()
+	if calls%2 == 1 && calls == callsAtStart {
 		return
 	}
-	select {
-	case <-delivered:
-	case <-ctx.Done():
-	case <-c.done:
+	ticker := time.NewTicker(maxHandlerWait)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-delivered:
+			return
+		case <-ctx.Done():
+			return
+		case <-c.done:
+			return
+		case <-ticker.C:
+			now := c.handlerCalls.Load()
+			if now%2 == 1 && now == calls {
+				return
+			}
+			calls = now
+		}
 	}
 }
 
@@ -194,9 +215,11 @@ func (c *InProcessTransport) sessionForSend() (*server.InProcessSession, error) 
 
 // SendRequest handles the request on the server and returns its response. The
 // notifications that were queued with the request's context are delivered to
-// the notification handler first, unless ctx ends before that, or the request
-// starts and ends while one call of the handler is running, as a request does
-// that the handler itself makes.
+// the notification handler first, unless ctx ends or the transport is closed
+// before that. The handler may wait for a request: the response does not wait
+// for a handler call that was already running when the request started, and
+// waits at most a second or two for one that started later. Notifications
+// still pending then are delivered after the response.
 func (c *InProcessTransport) SendRequest(ctx context.Context, request JSONRPCRequest) (*JSONRPCResponse, error) {
 	session, err := c.sessionForSend()
 	if err != nil {
