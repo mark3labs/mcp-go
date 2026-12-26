@@ -252,10 +252,7 @@ func (s *MCPServer) broadcastToSession(session ClientSession, notification mcp.J
 	if sessionWithStreamableHTTPConfig, ok := session.(SessionWithStreamableHTTPConfig); ok {
 		sessionWithStreamableHTTPConfig.UpgradeToSSEWhenReceiveNotification()
 	}
-	select {
-	case session.NotificationChannel() <- notification:
-		// Successfully sent notification
-	default:
+	if !queueNotification(context.Background(), session, notification) {
 		// Channel is blocked, if there's an error hook, use it
 		if s.hooks != nil && len(s.hooks.OnError) > 0 {
 			err := ErrNotificationChannelBlocked
@@ -302,10 +299,7 @@ func (s *MCPServer) sendNotificationToSpecificClient(session ClientSession, noti
 	if sessionWithStreamableHTTPConfig, ok := session.(SessionWithStreamableHTTPConfig); ok {
 		sessionWithStreamableHTTPConfig.UpgradeToSSEWhenReceiveNotification()
 	}
-	select {
-	case session.NotificationChannel() <- notification:
-		return nil
-	default:
+	if !queueNotification(context.Background(), session, notification) {
 		// Channel is blocked, if there's an error hook, use it
 		if s.hooks != nil && len(s.hooks.OnError) > 0 {
 			err := ErrNotificationChannelBlocked
@@ -327,6 +321,7 @@ func (s *MCPServer) sendNotificationToSpecificClient(session ClientSession, noti
 		}
 		return ErrNotificationChannelBlocked
 	}
+	return nil
 }
 
 func (s *MCPServer) SendLogMessageToSpecificClient(sessionID string, notification mcp.LoggingMessageNotification) error {
@@ -411,10 +406,7 @@ func (s *MCPServer) sendNotificationCore(
 	if scoped, ok := ctx.Value(requestScopedSSEKey{}).(*requestScopedSSE); ok && scoped.session == session && scoped.trySendNotification(ctx, notification) {
 		return nil
 	}
-	select {
-	case session.NotificationChannel() <- notification:
-		return nil
-	default:
+	if !queueNotification(ctx, session, notification) {
 		// Channel is blocked, if there's an error hook, use it
 		if s.hooks != nil && len(s.hooks.OnError) > 0 {
 			method := notification.Method
@@ -436,6 +428,7 @@ func (s *MCPServer) sendNotificationCore(
 		}
 		return ErrNotificationChannelBlocked
 	}
+	return nil
 }
 
 // SendNotificationToClient sends a notification to the current client
