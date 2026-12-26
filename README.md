@@ -659,6 +659,7 @@ Key examples include:
 - [`examples/structured_input_and_output/`](examples/structured_input_and_output/) - Shows how to use struct-based input/output schemas with type-safe tool handlers
 - [`examples/typed_tools/`](examples/typed_tools/) - Demonstrates type-safe tool handlers with strongly-typed arguments
 - [`examples/custom_context/`](examples/custom_context/) - Shows how to use custom contexts in tool handlers
+- [`examples/claude_mem_client/`](examples/claude_mem_client/) - Connects to [Claude-Mem](https://github.com/thedotmack/claude-mem) persistent memory via local stdio (`claude-mem@17.18.1`) or Streamable-HTTP with OAuth 2.1 PKCE + DCR
 - Additional examples covering resources, prompts, and more in the examples directory
 
 ## Extras
