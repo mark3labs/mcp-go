@@ -20,9 +20,22 @@ import (
 type Client struct {
 	transport transport.Interface
 
-	initialized        atomic.Bool
-	notifications      []func(mcp.JSONRPCNotification)
-	notifyMu           sync.RWMutex
+	initialized   atomic.Bool
+	notifications []func(mcp.JSONRPCNotification)
+	notifyMu      sync.RWMutex
+
+	// incomingRequests tracks the server-initiated requests being handled,
+	// keyed by their request ID, so a notifications/cancelled from the
+	// server can end the handler's context early.
+	incomingMu       sync.Mutex
+	incomingRequests map[string]context.CancelFunc
+	// earlyCancels remembers a notifications/cancelled that arrived before
+	// its request was registered: the transports start request handlers in
+	// goroutines, so the notification can beat the registration. Also under
+	// incomingMu; earlyCancelOrder lists its keys oldest first, so a full
+	// buffer evicts the oldest entry instead of dropping the newest.
+	earlyCancels       map[string]bool
+	earlyCancelOrder   []string
 	requestIDGenerator RequestIDGenerator
 	clientCapabilities mcp.ClientCapabilities
 	serverCapabilities mcp.ServerCapabilities
@@ -32,6 +45,7 @@ type Client struct {
 	elicitationHandler ElicitationHandler
 	invalidToolHandler InvalidToolHandler
 	tracer             tracing.Tracer
+	semConvSpanNames   bool
 	propagator         tracing.Propagator
 	metaPropagator     tracing.MetaPropagator
 
@@ -245,6 +259,7 @@ func (c *Client) Start(ctx context.Context) error {
 	}
 
 	c.transport.SetNotificationHandler(func(notification mcp.JSONRPCNotification) {
+		c.cancelIncomingRequest(notification)
 		c.notifyMu.RLock()
 		handlers := slices.Clone(c.notifications)
 		c.notifyMu.RUnlock()
@@ -300,9 +315,12 @@ func (c *Client) sendRequest(
 		return nil, fmt.Errorf("client not initialized")
 	}
 
-	var toolName string
-	if toolParams, ok := params.(mcp.CallToolParams); ok {
-		toolName = toolParams.Name
+	var target string
+	switch p := params.(type) {
+	case mcp.CallToolParams:
+		target = p.Name
+	case mcp.GetPromptParams:
+		target = p.Name
 	}
 
 	// Protocol version 2026-07-28 carries the protocol version, client
@@ -314,7 +332,7 @@ func (c *Client) sendRequest(
 
 	id := c.nextRequestID()
 
-	ctx, header, span := c.startSendSpan(ctx, method, header, toolName)
+	ctx, header, span := c.startSendSpan(ctx, method, header, target)
 
 	request := transport.JSONRPCRequest{
 		JSONRPC: mcp.JSONRPC_VERSION,
@@ -968,6 +986,31 @@ func (c *Client) RootListChanges(
 // handleIncomingRequest processes incoming requests from the server.
 // This is the main entry point for server-to-client requests like sampling and elicitation.
 func (c *Client) handleIncomingRequest(ctx context.Context, request transport.JSONRPCRequest) (*transport.JSONRPCResponse, error) {
+	// The server may withdraw this request with notifications/cancelled.
+	// Ending this context when it does lets a long-running handler, an
+	// elicitation dialog for example, return early instead of outliving a
+	// request whose response nobody waits for.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	key := request.ID.String()
+	c.incomingMu.Lock()
+	if c.incomingRequests == nil {
+		c.incomingRequests = make(map[string]context.CancelFunc)
+	}
+	c.incomingRequests[key] = cancel
+	// A cancellation that beat the registration is applied immediately, so
+	// the server's withdrawal holds however the two messages interleaved.
+	cancelledEarly := c.takeEarlyCancelLocked(key)
+	c.incomingMu.Unlock()
+	if cancelledEarly {
+		cancel()
+	}
+	defer func() {
+		c.incomingMu.Lock()
+		delete(c.incomingRequests, key)
+		c.incomingMu.Unlock()
+	}()
+
 	switch request.Method {
 	case string(mcp.MethodSamplingCreateMessage):
 		return c.handleSamplingRequestTransport(ctx, request)
@@ -979,6 +1022,75 @@ func (c *Client) handleIncomingRequest(ctx context.Context, request transport.JS
 		return c.handleListRootsRequestTransport(ctx, request)
 	default:
 		return methodNotSupported(request), nil
+	}
+}
+
+// maxEarlyCancels bounds how many unmatched cancellations the client keeps.
+const maxEarlyCancels = 1024
+
+// rememberEarlyCancelLocked records a cancellation whose request is not
+// registered. A cancellation for a request that already finished never gets
+// consumed, so at the bound the oldest entry is evicted: the newest
+// cancellations are the ones that can still beat a registration, and a server
+// streaming cancellations for unknown IDs cannot grow the buffer without
+// limit. Callers must hold incomingMu.
+func (c *Client) rememberEarlyCancelLocked(key string) {
+	if c.earlyCancels[key] {
+		return
+	}
+	if c.earlyCancels == nil {
+		c.earlyCancels = make(map[string]bool)
+	}
+	if len(c.earlyCancelOrder) >= maxEarlyCancels {
+		delete(c.earlyCancels, c.earlyCancelOrder[0])
+		c.earlyCancelOrder = c.earlyCancelOrder[1:]
+	}
+	c.earlyCancels[key] = true
+	c.earlyCancelOrder = append(c.earlyCancelOrder, key)
+}
+
+// takeEarlyCancelLocked consumes the remembered cancellation for key,
+// reporting whether there was one. Callers must hold incomingMu.
+func (c *Client) takeEarlyCancelLocked(key string) bool {
+	if !c.earlyCancels[key] {
+		return false
+	}
+	delete(c.earlyCancels, key)
+	if i := slices.Index(c.earlyCancelOrder, key); i >= 0 {
+		c.earlyCancelOrder = slices.Delete(c.earlyCancelOrder, i, i+1)
+	}
+	return true
+}
+
+// cancelIncomingRequest ends the context of the in-flight server request
+// that a notifications/cancelled withdraws, so the handler running it can
+// return early.
+func (c *Client) cancelIncomingRequest(notification mcp.JSONRPCNotification) {
+	if notification.Method != string(mcp.MethodNotificationCancelled) {
+		return
+	}
+	var params mcp.CancelledNotificationParams
+	raw, err := json.Marshal(notification.Params)
+	if err != nil {
+		return
+	}
+	if err := json.Unmarshal(raw, &params); err != nil {
+		return
+	}
+	key := params.RequestId.String()
+	c.incomingMu.Lock()
+	cancel, ok := c.incomingRequests[key]
+	if ok {
+		delete(c.incomingRequests, key)
+	} else {
+		// The transports start request handlers in goroutines, so this
+		// notification can arrive before the request is registered.
+		// Remember it: the registration applies it immediately.
+		c.rememberEarlyCancelLocked(key)
+	}
+	c.incomingMu.Unlock()
+	if ok {
+		cancel()
 	}
 }
 
@@ -1010,39 +1122,30 @@ func (c *Client) handleSamplingRequestTransport(ctx context.Context, request tra
 	if wireParams == nil {
 		wireParams, _ = request.Params.(json.RawMessage)
 	}
-	paramsBytes := wireParams
-	if paramsBytes == nil && request.Params != nil {
+	var params mcp.CreateMessageParams
+	if wireParams != nil {
 		var err error
-		paramsBytes, err = json.Marshal(request.Params)
+		params, err = mcp.ParseCreateMessageParams(wireParams)
+		if err != nil {
+			return invalidParams(request, err), nil
+		}
+	} else if request.Params != nil {
+		// A custom transport's Go values have no original wire bytes. Keep
+		// StructuredContent editable when a handler forwards the result.
+		paramsBytes, err := json.Marshal(request.Params)
 		if err != nil {
 			return nil, fmt.Errorf("failed to marshal params: %w", err)
 		}
-	}
-	var params mcp.CreateMessageParams
-	if paramsBytes != nil {
 		if err := json.Unmarshal(paramsBytes, &params); err != nil {
 			return invalidParams(request, fmt.Errorf("failed to unmarshal params: %w", err)), nil
 		}
-	}
-	var wire struct {
-		Messages []struct {
-			Content json.RawMessage `json:"content"`
-		} `json:"messages"`
-	}
-	if wireParams != nil {
-		if err := json.Unmarshal(wireParams, &wire); err != nil {
-			return invalidParams(request, err), nil
+		for i := range params.Messages {
+			content, err := mcp.ParseSamplingContent(params.Messages[i].Content)
+			if err != nil {
+				return invalidParams(request, fmt.Errorf("failed to parse content for message %d: %w", i, err)), nil
+			}
+			params.Messages[i].Content = content
 		}
-	}
-	for i := range params.Messages {
-		content, err := mcp.ParseSamplingContent(params.Messages[i].Content)
-		if err == nil && wireParams != nil {
-			content, err = preserveSamplingResultJSON(content, wire.Messages[i].Content)
-		}
-		if err != nil {
-			return invalidParams(request, fmt.Errorf("failed to parse content for message %d: %w", i, err)), nil
-		}
-		params.Messages[i].Content = content
 	}
 
 	// Create the MCP request

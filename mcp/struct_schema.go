@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode"
@@ -506,6 +507,80 @@ func selectedJSONFields(t reflect.Type) ([]jsonSchemaField, error) {
 		}
 	}
 	return selected, cycleErr
+}
+
+// Skip JSON field selection on cache hits for types without embedded pointers.
+func hasEmbeddedPointer(t reflect.Type, seen map[reflect.Type]bool) bool {
+	if seen[t] {
+		return false
+	}
+	seen[t] = true
+	switch t.Kind() {
+	case reflect.Pointer, reflect.Array, reflect.Slice, reflect.Map:
+		return hasEmbeddedPointer(t.Elem(), seen)
+	case reflect.Struct:
+		for i := range t.NumField() {
+			f := t.Field(i)
+			if !f.IsExported() && !f.Anonymous {
+				continue
+			}
+			if f.Anonymous && f.Type.Kind() == reflect.Pointer || hasEmbeddedPointer(f.Type, seen) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// optionalOutputFields returns the promoted fields that encoding/json can omit
+// and applies the same rule to nested output properties.
+func optionalOutputFields(t reflect.Type, properties map[string]any, additional any, addressable bool) map[string]bool {
+	for t.Kind() == reflect.Pointer {
+		t, addressable = t.Elem(), true
+	}
+	if hasCustomJSONEncoding(t, addressable) {
+		return nil
+	}
+	if t.Kind() == reflect.Map && t.Key().Kind() == reflect.String {
+		adjustOutputProperty(t.Elem(), additional, false)
+	}
+	if t.Kind() != reflect.Struct || len(properties) == 0 {
+		return nil
+	}
+	fields, _ := selectedJSONFields(t)
+	optional := make(map[string]bool)
+	for _, field := range fields {
+		name := field.info.name
+		if field.throughPointer {
+			optional[name] = true
+		}
+		adjustOutputProperty(field.field.Type, properties[name], addressable || field.throughPointer)
+	}
+	return optional
+}
+
+func adjustOutputProperty(t reflect.Type, property any, addressable bool) {
+	schema, ok := property.(map[string]any)
+	if !ok {
+		return
+	}
+	switch t.Kind() {
+	case reflect.Pointer:
+		adjustOutputProperty(t.Elem(), schema, true)
+	case reflect.Slice, reflect.Array:
+		if !hasCustomJSONEncoding(t, addressable) {
+			adjustOutputProperty(t.Elem(), schema["items"], addressable || t.Kind() == reflect.Slice)
+		}
+	case reflect.Struct, reflect.Map:
+		props, _ := schema["properties"].(map[string]any)
+		optional := optionalOutputFields(t, props, schema["additionalProperties"], addressable)
+		if required, ok := schema["required"].([]any); ok && len(optional) > 0 {
+			schema["required"] = slices.DeleteFunc(required, func(value any) bool {
+				name, ok := value.(string)
+				return ok && optional[name]
+			})
+		}
+	}
 }
 
 func applyQuotedFieldTags(t reflect.Type, schema *jsonschema.Schema, addressable bool) {

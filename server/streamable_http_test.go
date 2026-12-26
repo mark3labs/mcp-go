@@ -659,6 +659,56 @@ func TestStreamableHTTP_GET_StatelessStreamsAreIndependent(t *testing.T) {
 	}
 }
 
+// With an event store, a GET without a session ID must not leave state behind:
+// the client never learns the generated ID, so it can neither resume nor delete
+// the session.
+func TestStreamableHTTP_GET_AnonymousSessionRemovedOnDisconnect(t *testing.T) {
+	hooks := &Hooks{}
+	registered := make(chan string, 1)
+	unregistered := make(chan string, 1)
+	hooks.AddOnRegisterSession(func(_ context.Context, session ClientSession) {
+		registered <- session.SessionID()
+	})
+	hooks.AddOnUnregisterSession(func(_ context.Context, session ClientSession) {
+		unregistered <- session.SessionID()
+	})
+	mcpServer := NewMCPServer("test", "1.0", WithHooks(hooks))
+	handler := NewStreamableHTTPServer(mcpServer, WithEventStore(NewInMemoryEventStore()))
+	handlerDone := make(chan struct{})
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(handlerDone)
+		handler.ServeHTTP(w, r)
+	}))
+	defer ts.Close()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL, nil)
+	require.NoError(t, err)
+	req.Header.Set("Accept", "text/event-stream")
+	resp, err := ts.Client().Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.Empty(t, resp.Header.Get(HeaderKeySessionID))
+	sessionID := <-registered
+	require.NotEmpty(t, sessionID)
+
+	cancel()
+	select {
+	case <-handlerDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("GET handler did not exit after the client disconnected")
+	}
+
+	require.Len(t, unregistered, 1, "session is still registered after disconnect")
+	assert.Equal(t, sessionID, <-unregistered)
+	_, active := handler.activeSessions.Load(sessionID)
+	assert.False(t, active, "session is still active after disconnect")
+	_, listening := handler.listeningStreams.Load(sessionID)
+	assert.False(t, listening, "listening stream is still tracked after disconnect")
+}
+
 func TestStreamableHTTP_HttpHandler(t *testing.T) {
 	t.Run("Works with custom mux", func(t *testing.T) {
 		mcpServer := NewMCPServer("test", "1.0.0")
@@ -3296,13 +3346,16 @@ func TestStreamableHTTP_ServerRequestIDsDoNotCollide(t *testing.T) {
 // stream did with the request, and that it gives up when the caller's
 // context ends or the POST stream finishes.
 func TestStreamableHTTP_TrySendWaitsForBufferSpace(t *testing.T) {
-	requests := make(chan scopedRequest, 1)
+	requests := make(chan *scopedRequest, 1)
 	done := make(chan struct{})
 	scoped := &requestScopedSSE{requests: requests, done: done}
 
 	send := func(ctx context.Context) <-chan bool {
 		result := make(chan bool, 1)
-		go func() { result <- scoped.trySend(ctx, mcp.JSONRPCRequest{}) }()
+		go func() {
+			sent, _ := scoped.trySend(ctx, mcp.JSONRPCRequest{})
+			result <- sent
+		}()
 		return result
 	}
 	pending := func(result <-chan bool, why string) {
@@ -3326,7 +3379,7 @@ func TestStreamableHTTP_TrySendWaitsForBufferSpace(t *testing.T) {
 
 	// A full buffer makes the send wait for space, then for the stream to
 	// settle the request.
-	requests <- scopedRequest{delivered: make(chan bool, 1)}
+	requests <- &scopedRequest{delivered: make(chan bool, 1)}
 	result := send(t.Context())
 	pending(result, "buffer full")
 	<-requests
@@ -3354,12 +3407,14 @@ func TestStreamableHTTP_TrySendWaitsForBufferSpace(t *testing.T) {
 	requests <- item
 	cancelled, cancel := context.WithCancel(t.Context())
 	cancel()
-	require.False(t, scoped.trySend(cancelled, mcp.JSONRPCRequest{}))
+	sent, _ := scoped.trySend(cancelled, mcp.JSONRPCRequest{})
+	require.False(t, sent)
 	<-requests
 
 	// A finished POST stream reports false immediately.
 	close(done)
-	require.False(t, scoped.trySend(t.Context(), mcp.JSONRPCRequest{}))
+	sent, _ = scoped.trySend(t.Context(), mcp.JSONRPCRequest{})
+	require.False(t, sent)
 }
 
 func TestStreamableHTTP_SamplingResponseErrors(t *testing.T) {

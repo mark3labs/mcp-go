@@ -92,6 +92,23 @@ func TestWithTracer_EmitsClientSpan(t *testing.T) {
 	assert.Contains(t, tr.spans, "mcp.tools/call")
 }
 
+func TestWithSemConvSpanNames(t *testing.T) {
+	tr := &recordingTracer{}
+	srv := server.NewMCPServer("trace-srv", "1.0", server.WithToolCapabilities(false))
+	c := NewClient(transport.NewInProcessTransport(srv), WithTracer(tr), WithSemConvSpanNames(), WithSession())
+	require.NoError(t, c.Start(t.Context()))
+	t.Cleanup(func() { _ = c.Close() })
+
+	_, err := c.ListTools(t.Context(), mcp.ListToolsRequest{})
+	require.NoError(t, err)
+	_, err = c.CallTool(t.Context(), mcp.CallToolRequest{Params: mcp.CallToolParams{Name: "echo"}})
+	require.Error(t, err)
+	_, err = c.GetPrompt(t.Context(), mcp.GetPromptRequest{Params: mcp.GetPromptParams{Name: "greet"}})
+	require.Error(t, err)
+
+	assert.Equal(t, []string{"tools/list", "tools/call echo", "prompts/get greet"}, tr.spans)
+}
+
 func TestWithPropagator_InjectsHeaders(t *testing.T) {
 	srv := server.NewMCPServer("trace-srv", "1.0")
 	wrapped := &headerCapturingTransport{Interface: transport.NewInProcessTransport(srv)}

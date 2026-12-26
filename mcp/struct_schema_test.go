@@ -8,6 +8,43 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestOutputSchema_EmbeddedPointer(t *testing.T) {
+	type Details struct {
+		Summary string `json:"summary" jsonschema:"enum=ok,enum=done"`
+		ID      string `json:"id"`
+	}
+	type Report struct {
+		*Details
+		ID string `json:"id"`
+	}
+	type Batch struct {
+		Reports []Report `json:"reports"`
+	}
+
+	cache := NewSchemaCache()
+	wantInput, err := SchemaForRaw[Report]()
+	require.NoError(t, err)
+	var input ToolInputSchema
+	require.NoError(t, json.Unmarshal(wantInput, &input))
+	assert.ElementsMatch(t, []string{"summary", "id"}, input.Required)
+
+	output := NewTool("report", WithOutputSchema[Report]()).OutputSchema
+	assert.Equal(t, []string{"id"}, output.Required)
+	assert.Equal(t, []any{"ok", "done"}, output.Properties["summary"].(map[string]any)["enum"])
+
+	cached := WithCachedOutputSchema[Report](cache)
+	assert.Equal(t, output, NewTool("cold", cached).OutputSchema)
+	assert.Equal(t, output, NewTool("warm", cached).OutputSchema)
+	assert.JSONEq(t, string(wantInput), string(NewTool("report", WithCachedInputSchema[Report](cache)).RawInputSchema))
+
+	batch := NewTool("batch", WithOutputSchema[Batch]()).OutputSchema
+	reports := batch.Properties["reports"].(map[string]any)
+	assert.Equal(t, []any{"id"}, reports["items"].(map[string]any)["required"])
+
+	index := NewTool("index", WithOutputSchema[map[string]Report]()).OutputSchema
+	assert.Equal(t, []any{"id"}, index.AdditionalProperties.(map[string]any)["required"])
+}
+
 func TestSchemaFor_JSONSchemaEnumTagSpacing(t *testing.T) {
 	type withLeadingSpace struct {
 		Name string `json:"name" jsonschema_description:"User name to query" jsonschema:" enum=Alice,enum=Bob"`

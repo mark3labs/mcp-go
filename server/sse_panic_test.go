@@ -120,6 +120,43 @@ func TestSSEServer_NotificationHandlerPanicGetsNoReply(t *testing.T) {
 	assert.Empty(t, string(response.Error))
 }
 
+// A numeric id above 2^53 must come back exactly in the recovered panic's
+// error, as it does in a normal response, or the client cannot match it.
+func TestSSEServer_PanicErrorKeepsLargeNumericID(t *testing.T) {
+	server := NewMCPServer("test", "1.0.0", WithToolCapabilities(true))
+	server.AddTool(mcp.NewTool("panic-tool"), func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		panic("deliberate panic in SSE handler")
+	})
+	ts := httptest.NewServer(NewSSEServer(server))
+	defer ts.Close()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	sseRequest, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/sse", nil)
+	require.NoError(t, err)
+	resp, err := http.DefaultClient.Do(sseRequest)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	reader := bufio.NewReader(resp.Body)
+	endpoint := readSSEEndpoint(t, reader)
+
+	const id = "9007199254740993"
+	postResp, err := http.Post(ts.URL+endpoint, "application/json",
+		strings.NewReader(`{"jsonrpc":"2.0","id":`+id+`,"method":"tools/call","params":{"name":"panic-tool","arguments":{}}}`))
+	require.NoError(t, err)
+	postResp.Body.Close()
+
+	var errResp struct {
+		ID    json.RawMessage `json:"id"`
+		Error struct {
+			Code int `json:"code"`
+		} `json:"error"`
+	}
+	readSSEData(t, reader, &errResp)
+	assert.Equal(t, mcp.INTERNAL_ERROR, errResp.Error.Code)
+	assert.Equal(t, id, string(errResp.ID), "error response should carry the exact request id")
+}
+
 // readSSEEndpoint reads the endpoint event an SSE connection starts with.
 func readSSEEndpoint(t *testing.T, reader *bufio.Reader) string {
 	t.Helper()

@@ -800,6 +800,65 @@ func ParseSamplingContent(content any) (any, error) {
 	}
 }
 
+// ParseCreateMessageParams decodes a sampling request from the wire, keeping
+// the original structured tool results alongside the decoded values.
+func ParseCreateMessageParams(data json.RawMessage) (CreateMessageParams, error) {
+	var params CreateMessageParams
+	if err := json.Unmarshal(data, &params); err != nil {
+		return CreateMessageParams{}, fmt.Errorf("failed to unmarshal params: %w", err)
+	}
+	var wire struct {
+		Messages []struct {
+			Content json.RawMessage `json:"content"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return CreateMessageParams{}, err
+	}
+	for i := range params.Messages {
+		content, err := parseWireSamplingContent(params.Messages[i].Content, wire.Messages[i].Content)
+		if err != nil {
+			return CreateMessageParams{}, fmt.Errorf("messages[%d]: %w", i, err)
+		}
+		params.Messages[i].Content = content
+	}
+	return params, nil
+}
+
+func parseWireSamplingContent(value any, raw json.RawMessage) (any, error) {
+	content, err := ParseSamplingContent(value)
+	if err != nil {
+		return nil, err
+	}
+	switch blocks := content.(type) {
+	case ToolResultContent:
+		if blocks.StructuredContent != nil {
+			var fields map[string]json.RawMessage
+			if err := json.Unmarshal(raw, &fields); err != nil {
+				return nil, err
+			}
+			blocks.RawStructuredContent = fields["structuredContent"]
+		}
+		return blocks, nil
+	case []Content:
+		var fields []map[string]json.RawMessage
+		for i, block := range blocks {
+			result, ok := block.(ToolResultContent)
+			if !ok || result.StructuredContent == nil {
+				continue
+			}
+			if fields == nil {
+				if err := json.Unmarshal(raw, &fields); err != nil {
+					return nil, err
+				}
+			}
+			result.RawStructuredContent = fields[i]["structuredContent"]
+			blocks[i] = result
+		}
+	}
+	return content, nil
+}
+
 // resultEnvelope holds the fields a result carries outside its payload: the
 // SEP-2322 round-trip fields and the SEP-2549 cache hints.
 type resultEnvelope struct {
@@ -1052,13 +1111,32 @@ func ParseArgument(request CallToolRequest, key string, defaultVal any) any {
 	}
 }
 
+// parseOrDefault converts an argument with convert. A missing, null or
+// unconvertible argument returns defaultValue. The null check is separate
+// because the cast functions convert nil to the zero value without an error.
+func parseOrDefault[T any](
+	request CallToolRequest,
+	key string,
+	defaultValue T,
+	convert func(any) (T, error),
+) T {
+	value := request.GetArguments()[key]
+	if value == nil {
+		return defaultValue
+	}
+	converted, err := convert(value)
+	if err != nil {
+		return defaultValue
+	}
+	return converted
+}
+
 // ParseBoolean extracts and converts a boolean parameter from a CallToolRequest.
-// If the key is not found in the Arguments map, the defaultValue is returned.
-// The function uses cast.ToBool for conversion which handles various string representations
-// such as "true", "yes", "1", etc.
+// Numbers are true when they are not zero, and strings are read with
+// strconv.ParseBool, such as "true", "T" or "1".
+// Missing, null or invalid values return defaultValue.
 func ParseBoolean(request CallToolRequest, key string, defaultValue bool) bool {
-	v := ParseArgument(request, key, defaultValue)
-	return cast.ToBool(v)
+	return parseOrDefault(request, key, defaultValue, cast.ToBoolE)
 }
 
 // checkedSignedInteger validates before narrowing or crossing signedness. Float
@@ -1318,27 +1396,31 @@ func ParseUInt8(request CallToolRequest, key string, defaultValue uint8) uint8 {
 }
 
 // ParseFloat32 extracts and converts a float32 parameter from a CallToolRequest.
+// Missing, null or invalid values return defaultValue.
 func ParseFloat32(request CallToolRequest, key string, defaultValue float32) float32 {
-	v := ParseArgument(request, key, defaultValue)
-	return cast.ToFloat32(v)
+	return parseOrDefault(request, key, defaultValue, cast.ToFloat32E)
 }
 
 // ParseFloat64 extracts and converts a float64 parameter from a CallToolRequest.
+// Missing, null or invalid values return defaultValue.
 func ParseFloat64(request CallToolRequest, key string, defaultValue float64) float64 {
-	v := ParseArgument(request, key, defaultValue)
-	return cast.ToFloat64(v)
+	return parseOrDefault(request, key, defaultValue, cast.ToFloat64E)
 }
 
 // ParseString extracts and converts a string parameter from a CallToolRequest.
+// Missing, null or invalid values, such as objects, return defaultValue.
 func ParseString(request CallToolRequest, key string, defaultValue string) string {
-	v := ParseArgument(request, key, defaultValue)
-	return cast.ToString(v)
+	return parseOrDefault(request, key, defaultValue, cast.ToStringE)
 }
 
 // ParseStringMap extracts and converts a string map parameter from a CallToolRequest.
+// Missing or null values return defaultValue, and invalid values an empty map.
 func ParseStringMap(request CallToolRequest, key string, defaultValue map[string]any) map[string]any {
 	v := ParseArgument(request, key, defaultValue)
-	return cast.ToStringMap(v)
+	if m := cast.ToStringMap(v); v != nil && m != nil {
+		return m
+	}
+	return defaultValue
 }
 
 // ToBoolPtr returns a pointer to the given boolean value

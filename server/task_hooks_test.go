@@ -353,7 +353,7 @@ func TestTaskHooks_IntegrationWithTaskTool(t *testing.T) {
 		},
 	}
 
-	result, reqErr := server.handleTaskAugmentedToolCall(ctx, "test-id", request)
+	result, reqErr := server.handleToolCall(ctx, "test-id", request)
 	require.Nil(t, reqErr)
 	require.NotNil(t, result)
 

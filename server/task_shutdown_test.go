@@ -118,7 +118,7 @@ func TestTaskShutdownRecoversFromCancelHookPanic(t *testing.T) {
 		lifetime, shutdown := context.WithCancel(t.Context())
 		defer shutdown()
 		ctx := withTaskLifetime(t.Context(), lifetime)
-		_, err := s.handleTaskAugmentedToolCall(ctx, 1, mcp.CallToolRequest{
+		_, err := s.handleToolCall(ctx, 1, mcp.CallToolRequest{
 			Params: mcp.CallToolParams{Name: "work", Task: &mcp.TaskParams{}},
 		})
 		require.Nil(t, err)

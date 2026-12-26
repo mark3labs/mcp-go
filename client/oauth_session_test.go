@@ -20,10 +20,10 @@ func TestNewOAuthStreamableHttpClient_WithSession(t *testing.T) {
 	ctx := t.Context()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		assert.Equal(t, "existing-session", r.Header.Get(transport.HeaderKeySessionID))
-		responseID := int64(1)
+		responseID := json.RawMessage(`1`)
 		if r.Method == http.MethodPost {
 			var request struct {
-				ID int64 `json:"id"`
+				ID json.RawMessage `json:"id"`
 			}
 			require.NoError(t, json.NewDecoder(r.Body).Decode(&request))
 			responseID = request.ID
