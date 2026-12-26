@@ -1219,3 +1219,34 @@ func (value quotedCustomJSONSlice) MarshalJSON() ([]byte, error) {
 	}
 	return json.Marshal(output)
 }
+
+func TestInputSchemaValidation_SliceEnumTag(t *testing.T) {
+	type request struct {
+		Tags []string `json:"tags" jsonschema:"enum=red,enum=green"`
+	}
+	srv := NewMCPServer("test", "1.0.0", WithInputSchemaValidation())
+	srv.AddTool(mcp.NewTool("tag", mcp.WithInputSchema[request]()),
+		func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			return mcp.NewToolResultText("ok"), nil
+		})
+
+	tests := []struct {
+		name    string
+		tags    string
+		isError bool
+	}{
+		{name: "listed values", tags: `["red","green"]`},
+		{name: "empty", tags: `[]`},
+		{name: "unlisted value", tags: `["red","blue"]`, isError: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			response := srv.HandleMessage(t.Context(), json.RawMessage(
+				`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"tag","arguments":{"tags":`+tt.tags+`}}}`))
+			require.IsType(t, mcp.JSONRPCResponse{}, response)
+			call, ok := response.(mcp.JSONRPCResponse).Result.(*mcp.CallToolResult)
+			require.True(t, ok)
+			assert.Equal(t, tt.isError, call.IsError, "%+v", call.Content)
+		})
+	}
+}
