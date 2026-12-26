@@ -1,0 +1,272 @@
+package server
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"runtime"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/mark3labs/mcp-go/mcp"
+)
+
+func TestStreamableHTTPSession_LateServerRequestFailsAfterCleanup(t *testing.T) {
+	for _, tt := range serverRequestQueueCases() {
+		for _, full := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/full queue %t", tt.name, full), func(t *testing.T) {
+				srv := NewStreamableHTTPServer(NewMCPServer("test-server", "1.0.0"))
+				session := srv.newSession("session-1")
+				ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+				defer cancel()
+
+				if full {
+					_, capacity := tt.queue(session)
+					queued := make(chan error, capacity)
+					fillServerRequestQueue(t, ctx, tt, session, queued)
+					defer func() {
+						for range capacity {
+							assert.ErrorContains(t, <-queued, "was terminated")
+						}
+					}()
+				}
+				srv.cleanupSessionState(ctx, session.SessionID())
+
+				late := make(chan error, 1)
+				go func() { late <- tt.send(ctx, session) }()
+				select {
+				case err := <-late:
+					require.ErrorContains(t, err, "was terminated")
+				case <-time.After(time.Second):
+					t.Fatal("request started after session cleanup is still waiting")
+				}
+			})
+		}
+	}
+}
+
+func TestStreamableHTTPSession_ReusedIDIsLiveAfterCleanup(t *testing.T) {
+	for _, tt := range serverRequestQueueCases() {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := NewStreamableHTTPServer(NewMCPServer("test-server", "1.0.0"))
+			ended := srv.newSession("session-1")
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			srv.cleanupSessionState(ctx, "session-1")
+
+			live := srv.newSession("session-1")
+			go tt.answer(ctx, live)
+			require.NoError(t, tt.send(ctx, live))
+			require.ErrorContains(t, tt.send(ctx, ended), "was terminated")
+		})
+	}
+}
+
+func TestStreamableHTTPServer_LateServerRequestFailsAfterDelete(t *testing.T) {
+	entered := make(chan struct{})
+	deleted := make(chan struct{})
+	result := make(chan error, 1)
+	mcpServer := NewMCPServer("test-server", "1.0.0")
+	mcpServer.AddTool(mcp.NewTool("late"), func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		close(entered)
+		select {
+		case <-deleted:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		_, err := mcpServer.RequestElicitation(ctx, mcp.ElicitationRequest{
+			Params: mcp.ElicitationParams{Message: "Proceed?", RequestedSchema: map[string]any{"type": "object"}},
+		})
+		result <- err
+		return mcp.NewToolResultText("done"), nil
+	})
+	testServer := httptest.NewServer(NewStreamableHTTPServer(mcpServer, WithStateful(true)))
+	defer testServer.Close()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	post := func(sessionID string, body map[string]any) (*http.Response, error) {
+		data, err := json.Marshal(body)
+		if err != nil {
+			return nil, err
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, testServer.URL, bytes.NewReader(data))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		req.Header.Set(HeaderKeySessionID, sessionID)
+		return http.DefaultClient.Do(req)
+	}
+
+	sessionID := initializeSession(t, testServer.URL)
+	called := make(chan error, 1)
+	go func() {
+		resp, err := post(sessionID, map[string]any{
+			"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": map[string]any{"name": "late"},
+		})
+		if err == nil {
+			_, err = io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+		}
+		called <- err
+	}()
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("the tool was not called")
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, testServer.URL, nil)
+	require.NoError(t, err)
+	req.Header.Set(HeaderKeySessionID, sessionID)
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	resp.Body.Close()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	close(deleted)
+
+	select {
+	case err := <-result:
+		require.ErrorContains(t, err, "was terminated")
+	case <-time.After(3 * time.Second):
+		t.Fatal("request started after DELETE is still waiting")
+	}
+	require.NoError(t, <-called)
+}
+
+func TestStreamableHTTPSession_PostStreamRequestOutlivesGetStream(t *testing.T) {
+	for _, tt := range serverRequestQueueCases() {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := NewStreamableHTTPServer(NewMCPServer("test-server", "1.0.0"))
+			session := srv.newSession("session-1")
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			srv.activeSessions.Store(session.SessionID(), session)
+
+			onGET := make(chan error, 1)
+			go func() { onGET <- tt.send(ctx, session) }()
+			require.Eventually(t, func() bool {
+				length, _ := tt.queue(session)
+				return length == 1
+			}, 5*time.Second, time.Millisecond)
+
+			requests := make(chan *scopedRequest)
+			scoped := &requestScopedSSE{session: session, requests: requests, done: make(chan struct{})}
+			sent := make(chan error, 1)
+			go func() { sent <- tt.send(context.WithValue(ctx, requestScopedSSEKey{}, scoped), session) }()
+			select {
+			case item := <-requests:
+				item.delivered <- true
+			case err := <-sent:
+				t.Fatalf("request was not written to the POST stream: %v", err)
+			}
+			srv.disconnectGETStream(ctx, session.SessionID())
+			require.Error(t, <-onGET)
+			requireStillWaiting(t, sent)
+			srv.cleanupSessionState(ctx, session.SessionID())
+			require.ErrorContains(t, <-sent, "was terminated")
+		})
+	}
+}
+
+func TestStreamableHTTPServer_GETDisconnectKeepsRequestSentOnPOST(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		owner string
+		opts  []StreamableHTTPOption
+	}{
+		{name: "plain"},
+		{name: "owned", owner: "alice", opts: []StreamableHTTPOption{WithSessionOwner(headerSessionOwner)}},
+		{name: "event store", opts: []StreamableHTTPOption{WithEventStore(NewInMemoryEventStore())}},
+	} {
+		for _, end := range []string{"answer", "delete"} {
+			t.Run(tt.name+"/"+end, func(t *testing.T) {
+				result := make(chan error, 1)
+				mcpServer := NewMCPServer("test-server", "1.0.0", WithElicitation())
+				mcpServer.AddTool(mcp.NewTool("ask"), func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+					_, err := mcpServer.RequestElicitation(ctx, mcp.ElicitationRequest{
+						Params: mcp.ElicitationParams{Message: "Proceed?", RequestedSchema: map[string]any{"type": "object"}},
+					})
+					result <- err
+					return mcp.NewToolResultText("done"), nil
+				})
+				srv := NewStreamableHTTPServer(mcpServer, tt.opts...)
+				testServer := httptest.NewServer(srv)
+				defer testServer.Close()
+				defer testServer.CloseClientConnections()
+
+				_, disconnect := openOwnerGET(t, testServer.URL, "", tt.owner, "")
+				var sessionID string
+				srv.activeSessions.Range(func(key, _ any) bool {
+					sessionID, _ = key.(string)
+					return false
+				})
+				require.NotEmpty(t, sessionID)
+				call := postOwnerJSON(t, testServer.URL, sessionID, tt.owner, map[string]any{
+					"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": map[string]any{"name": "ask"},
+				})
+				stream := bufio.NewReader(call.Body)
+				var elicitation struct {
+					ID     int64  `json:"id"`
+					Method string `json:"method"`
+				}
+				readSSEData(t, stream, &elicitation)
+				require.Equal(t, string(mcp.MethodElicitationCreate), elicitation.Method)
+
+				disconnect()
+				require.Eventually(t, func() bool {
+					_, active := srv.activeSessions.Load(sessionID)
+					return !active
+				}, 5*time.Second, time.Millisecond)
+				requireStillWaiting(t, result)
+
+				if end == "delete" {
+					req, err := http.NewRequestWithContext(t.Context(), http.MethodDelete, testServer.URL, nil)
+					require.NoError(t, err)
+					req.Header.Set(HeaderKeySessionID, sessionID)
+					req.Header.Set(sessionOwnerHeader, tt.owner)
+					resp, err := http.DefaultClient.Do(req)
+					require.NoError(t, err)
+					resp.Body.Close()
+					require.Equal(t, http.StatusOK, resp.StatusCode)
+					require.ErrorContains(t, <-result, "was terminated")
+					require.Zero(t, ownerRecordCount(srv.sessionOwners))
+					return
+				}
+				answer := postOwnerJSON(t, testServer.URL, sessionID, tt.owner, map[string]any{
+					"jsonrpc": "2.0", "id": elicitation.ID, "result": map[string]any{"action": "accept", "content": map[string]any{}},
+				})
+				require.Equal(t, http.StatusAccepted, answer.StatusCode)
+				require.NoError(t, <-result)
+				var final struct {
+					ID int64 `json:"id"`
+				}
+				readSSEData(t, stream, &final)
+				require.Equal(t, int64(7), final.ID)
+			})
+		}
+	}
+}
+
+func TestPendingRequestTable_DropsUnusedLifetimes(t *testing.T) {
+	table := newPendingRequestTable(nil)
+	for i := range 100 {
+		table.lifetime(fmt.Sprintf("session-%d", i))
+	}
+	require.Eventually(t, func() bool {
+		runtime.GC()
+		table.mu.Lock()
+		defer table.mu.Unlock()
+		return len(table.lifetimes) == 0
+	}, 5*time.Second, 10*time.Millisecond)
+}
