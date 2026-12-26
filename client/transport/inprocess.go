@@ -176,7 +176,7 @@ func (c *InProcessTransport) sessionForSend() (*server.InProcessSession, error) 
 
 // SendRequest handles the request on the server and returns its response.
 // Close cancels the context of a request still being handled, and the request
-// then returns ErrTransportClosed, unless it completed with a result.
+// then returns ErrTransportClosed, whatever its handler answers.
 func (c *InProcessTransport) SendRequest(ctx context.Context, request JSONRPCRequest) (*JSONRPCResponse, error) {
 	session, err := c.sessionForSend()
 	if err != nil {
@@ -205,15 +205,12 @@ func (c *InProcessTransport) SendRequest(ctx context.Context, request JSONRPCReq
 	}()
 
 	respMessage := c.server.HandleMessage(ctx, requestBytes)
-	// A result is kept, because the request completed. A subscription returns one
-	// whenever it ends, so there it does not tell.
-	_, completed := respMessage.(mcp.JSONRPCResponse)
-	if !completed || request.Method == string(mcp.MethodSubscriptionsListen) {
-		select {
-		case <-c.done:
-			return nil, ErrTransportClosed
-		default:
-		}
+	// What a handler answers once Close has cancelled it can be a result or an
+	// error, so the response does not tell whether the request was interrupted.
+	select {
+	case <-c.done:
+		return nil, ErrTransportClosed
+	default:
 	}
 	respByte, err := json.Marshal(respMessage)
 	if err != nil {
