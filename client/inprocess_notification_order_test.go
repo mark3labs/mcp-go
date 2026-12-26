@@ -505,6 +505,33 @@ func TestInProcessClient_HandlerCanWaitForRequestInProgress(t *testing.T) {
 	}
 }
 
+func TestInProcessClient_RequestCompletesWhenItsNotificationIsReadElsewhere(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := server.NewMCPServer("test", "1")
+		s.AddTool(mcp.NewTool("work"), func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			s.SendNotificationToAllClients("notifications/first", nil)
+			synctest.Wait()
+			if err := s.SendNotificationToClient(ctx, "notifications/own", nil); err != nil {
+				return nil, err
+			}
+			session := server.ClientSessionFromContext(ctx).(*server.InProcessSession)
+			n := <-session.ClientNotifications()
+			return mcp.NewToolResultText(n.Method), nil
+		})
+		c := startInProcessOrderClient(t, s)
+		c.OnNotification(func(mcp.JSONRPCNotification) { time.Sleep(100 * time.Millisecond) })
+
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		req := mcp.CallToolRequest{}
+		req.Params.Name = "work"
+		res, err := c.CallTool(ctx, req)
+		require.NoError(t, err)
+		require.NoError(t, ctx.Err())
+		require.Equal(t, "notifications/own", res.Content[0].(mcp.TextContent).Text)
+	})
+}
+
 func TestInProcessClient_SlowNotificationHandlersKeepOrder(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const sends = 5

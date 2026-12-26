@@ -165,9 +165,10 @@ const maxHandlerWait = time.Second
 // awaitDelivery returns once delivered is closed, when ctx is done, or when
 // the transport is closed. A handler call may itself be waiting for this very
 // request, which looks the same as a slow one, so awaitDelivery also returns
-// when a single call keeps running for maxHandlerWait. It does not wait at all
-// for a call that was already running when the request started, at which time
-// handlerCalls was callsAtStart.
+// when a single call keeps running for maxHandlerWait, or when no call starts
+// for as long, because something else read the notification from the session.
+// It does not wait at all for a call that was already running when the request
+// started, at which time handlerCalls was callsAtStart.
 func (c *InProcessTransport) awaitDelivery(ctx context.Context, delivered <-chan struct{}, callsAtStart uint64) {
 	calls := c.handlerCalls.Load()
 	if calls%2 == 1 && calls == callsAtStart {
@@ -185,7 +186,7 @@ func (c *InProcessTransport) awaitDelivery(ctx context.Context, delivered <-chan
 			return
 		case <-ticker.C:
 			now := c.handlerCalls.Load()
-			if now%2 == 1 && now == calls {
+			if now == calls {
 				return
 			}
 			calls = now

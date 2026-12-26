@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -118,16 +119,58 @@ func TestInProcessSession_StoppedForwardingReleasesRequests(t *testing.T) {
 	requireDelivered(t, done)
 
 	ctx, handled = session.TrackNotifications(srv.WithContext(t.Context(), session))
-	for range 2 * cap(session.forwarded) {
-		require.NoError(t, srv.SendNotificationToClient(ctx, "notifications/late", nil))
-	}
+	require.NoError(t, srv.SendNotificationToClient(ctx, "notifications/late", nil))
 	requireDelivered(t, handled())
 }
 
-func TestInProcessSession_ForwardNotificationsReadsChannel(t *testing.T) {
-	_, session, delivered := newForwardingSession(t)
-	n := mcp.JSONRPCNotification{}
-	n.Method = "notifications/direct"
-	session.NotificationChannel() <- n
-	require.Equal(t, "notifications/direct", <-delivered)
+func directNotification(method string) mcp.JSONRPCNotification {
+	return mcp.JSONRPCNotification{JSONRPC: mcp.JSONRPC_VERSION, Notification: mcp.Notification{Method: method}}
+}
+
+func TestInProcessSession_ChannelAndServerNotificationsKeepOrder(t *testing.T) {
+	srv, session, delivered := newForwardingSession(t)
+	untracked := srv.WithContext(t.Context(), session)
+	ctx, handled := session.TrackNotifications(untracked)
+
+	var want []string
+	for i := range 20 {
+		direct := fmt.Sprintf("notifications/direct-%d", i)
+		session.NotificationChannel() <- directNotification(direct)
+		request := fmt.Sprintf("notifications/request-%d", i)
+		require.NoError(t, srv.SendNotificationToClient(ctx, request, nil))
+		server := fmt.Sprintf("notifications/server-%d", i)
+		require.NoError(t, srv.SendNotificationToClient(untracked, server, nil))
+		want = append(want, direct, request, server)
+	}
+	done := handled()
+	requireNotDelivered(t, done)
+
+	var got []string
+	for range want {
+		got = append(got, <-delivered)
+	}
+	require.Equal(t, want, got)
+	requireDelivered(t, done)
+}
+
+func TestInProcessSession_ClientNotificationsSeesServerNotifications(t *testing.T) {
+	srv, session, delivered := newForwardingSession(t)
+	ctx, handled := session.TrackNotifications(srv.WithContext(t.Context(), session))
+	send := func(method string) {
+		require.NoError(t, srv.SendNotificationToClient(ctx, method, map[string]any{"from": method}))
+	}
+	send("notifications/first")
+	require.Eventually(t, func() bool { return len(session.ClientNotifications()) == 0 }, 5*time.Second, time.Millisecond)
+
+	// The forwarder is busy with the first one, so this reader gets the next.
+	send("notifications/second")
+	send("notifications/third")
+	n := <-session.ClientNotifications()
+	require.Equal(t, "notifications/second", n.Method)
+	require.Equal(t, map[string]any{"from": "notifications/second"}, n.Params.AdditionalFields)
+
+	done := handled()
+	require.Equal(t, "notifications/first", <-delivered)
+	require.Equal(t, "notifications/third", <-delivered)
+	requireDelivered(t, done)
 }
