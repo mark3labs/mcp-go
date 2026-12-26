@@ -404,7 +404,7 @@ func (c *SSE) readSSE(reader io.ReadCloser, endpointChan chan struct{}, endpoint
 func (c *SSE) readSSEGen(reader io.ReadCloser, gen uint64, endpointChan chan struct{}, endpointOnce *sync.Once) {
 	defer reader.Close()
 
-	br := bufio.NewReader(newBOMStripReader(reader))
+	br := sseLineReader{br: bufio.NewReader(newBOMStripReader(reader))}
 	var event string
 	var data sseData
 
@@ -442,7 +442,7 @@ func (c *SSE) readSSEGen(reader io.ReadCloser, gen uint64, endpointChan chan str
 	for {
 		// when close or start's ctx cancel, the reader will be closed
 		// and the for loop will break.
-		line, err := readSSELine(br, c.maxMessageBytes)
+		line, err := br.readLine(c.maxMessageBytes)
 		if err != nil {
 			end(err)
 			return
