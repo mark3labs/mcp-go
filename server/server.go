@@ -2329,7 +2329,7 @@ func (s *MCPServer) handleToolCall(
 	// First check session-specific tools
 	var tool ServerTool
 	var ok bool
-	var taskToolOnly bool
+	var taskTool *ServerTaskTool
 
 	session := ClientSessionFromContext(ctx)
 	if session != nil {
@@ -2350,15 +2350,10 @@ func (s *MCPServer) handleToolCall(
 		tool, ok = s.tools[request.Params.Name]
 		// If not in regular tools, check task tools
 		if !ok {
-			if taskTool, taskOk := s.taskTools[request.Params.Name]; taskOk {
-				// Convert ServerTaskTool to ServerTool for validation
-				// The tool metadata is the same, we just need it for checking task support
-				tool = ServerTool{
-					Tool:    taskTool.Tool,
-					Handler: nil, // Handler will be used from taskTool in handleTaskAugmentedToolCall
-				}
+			if resolved, found := s.taskTools[request.Params.Name]; found {
+				taskTool = &resolved
+				tool.Tool = resolved.Tool
 				ok = true
-				taskToolOnly = true
 			}
 		}
 		s.toolsMu.RUnlock()
@@ -2403,11 +2398,19 @@ func (s *MCPServer) handleToolCall(
 			tool.Tool.Execution.TaskSupport == mcp.TaskSupportRequired)
 
 	if shouldExecuteAsTask {
+		// Validate before creating a task so invalid arguments never start
+		// the handler. The synchronous path does the same after this branch,
+		// and the rate limiter already admits the call before task creation.
+		if s.inputValidator != nil {
+			if _, err := s.inputValidator.validate(tool.Tool, request.GetRawArguments()); err != nil {
+				return validationToolResult(err), nil
+			}
+		}
 		// Route to task-augmented execution handler
-		return s.handleTaskAugmentedToolCall(ctx, id, request)
+		return s.handleTaskAugmentedToolCall(ctx, id, request, tool, taskTool)
 	}
 
-	if taskToolOnly {
+	if taskTool != nil {
 		return nil, &requestError{
 			id:   id,
 			code: mcp.METHOD_NOT_FOUND,
@@ -2502,59 +2505,18 @@ func (s *MCPServer) handleTaskAugmentedToolCall(
 	ctx context.Context,
 	id any,
 	request mcp.CallToolRequest,
+	regularTool ServerTool,
+	taskTool *ServerTaskTool,
 ) (*mcp.CreateTaskResult, *requestError) {
-	// Look up the tool - check both taskTools and regular tools
-	s.toolsMu.RLock()
-	taskTool, isTaskTool := s.taskTools[request.Params.Name]
-	regularTool, isRegularTool := s.tools[request.Params.Name]
-	s.toolsMu.RUnlock()
-
-	// A session's own tool takes precedence over the server's, as it does in
-	// handleToolCall, which routed this call here after finding it there.
-	if session := ClientSessionFromContext(ctx); session != nil {
-		if sessionWithTools, ok := session.(SessionWithTools); ok {
-			if sessionTool, ok := sessionWithTools.GetSessionTools()[request.Params.Name]; ok {
-				regularTool, isRegularTool = sessionTool, true
-				isTaskTool = false
-			}
-		}
-	}
-
-	// Determine which tool to use and validate task support
-	var toolToUse ServerTaskTool
-	var hasTaskHandler bool
-
-	if isTaskTool {
-		// Tool is registered as a task tool
-		toolToUse = taskTool
-		hasTaskHandler = true
-	} else if isRegularTool {
-		// Tool is a regular tool with task support
-		// Validate that it actually supports task augmentation
-		if regularTool.Tool.Execution == nil ||
-			(regularTool.Tool.Execution.TaskSupport != mcp.TaskSupportOptional &&
-				regularTool.Tool.Execution.TaskSupport != mcp.TaskSupportRequired) {
-			return nil, &requestError{
-				id:   id,
-				code: mcp.METHOD_NOT_FOUND,
-				err:  fmt.Errorf("tool '%s' does not support task augmentation", request.Params.Name),
-			}
-		}
-
-		hasTaskHandler = false
-	} else {
-		// Tool not found in either map
+	if taskTool == nil && (regularTool.Tool.Execution == nil ||
+		(regularTool.Tool.Execution.TaskSupport != mcp.TaskSupportOptional &&
+			regularTool.Tool.Execution.TaskSupport != mcp.TaskSupportRequired)) {
 		return nil, &requestError{
 			id:   id,
-			code: mcp.INVALID_PARAMS,
-			err:  fmt.Errorf("tool '%s' not found", request.Params.Name),
+			code: mcp.METHOD_NOT_FOUND,
+			err:  fmt.Errorf("tool '%s' does not support task augmentation", request.Params.Name),
 		}
 	}
-
-	// Note: input schema validation (WithInputSchemaValidation) is currently
-	// only applied on the synchronous tool call path. The task-augmented path
-	// would need to surface validation failures through tasks/result rather
-	// than the create-task response; that's deferred to a follow-up.
 
 	// Generate task ID (UUID v4)
 	taskID := uuid.New().String()
@@ -2584,9 +2546,8 @@ func (s *MCPServer) handleTaskAugmentedToolCall(
 	s.tasksMu.RUnlock()
 
 	// Execute tool asynchronously
-	// For regular tools being used as tasks, we need different execution logic
-	if hasTaskHandler {
-		go s.executeTaskTool(ctx, entry, toolToUse, request)
+	if taskTool != nil {
+		go s.executeTaskTool(ctx, entry, *taskTool, request)
 	} else {
 		// Execute regular tool wrapped as a task
 		go s.executeRegularToolAsTask(ctx, entry, regularTool, request)
