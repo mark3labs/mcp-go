@@ -2113,7 +2113,7 @@ func TestStreamableHTTP_PreservesSSEReadErrors(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
 			requestID := mcp.NewRequestId(int64(1))
-			_, err = trans.handleSSEResponse(ctx, io.NopCloser(reader), &requestID)
+			_, err = trans.handleSSEResponse(ctx, ctx, io.NopCloser(reader), &requestID)
 			require.ErrorIs(t, err, readErr)
 			if resumed {
 				assert.Equal(t, 1, gets)
