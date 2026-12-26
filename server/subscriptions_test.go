@@ -502,6 +502,71 @@ func TestSubscriptionsListen_ValueSessionWaitsForAcknowledgement(t *testing.T) {
 	}
 }
 
+func TestSubscriptionsListen_DeliveryDuringSessionReplacement(t *testing.T) {
+	tests := []struct {
+		name      string
+		broadcast bool
+		cancelOld bool
+	}{
+		{name: "directed"},
+		{name: "broadcast", broadcast: true},
+		{name: "directed after listener cleanup", cancelOld: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				srv := NewMCPServer("listen-test", "1.0.0", WithResourceCapabilities(true, true))
+				old, replacement := newListenSession(), newListenSession()
+				first := closureSession(func() *listenSession { return old })
+				second := closureSession(func() *listenSession { return replacement })
+				require.NoError(t, srv.RegisterSession(t.Context(), first))
+				id := first.SessionID()
+				const uri = "file:///watched"
+				ctx, cancel := context.WithCancel(srv.WithContext(t.Context(), first))
+				defer cancel()
+				req := mcp.SubscriptionsListenRequest{}
+				req.Params.Notifications.ResourceSubscriptions = []string{uri}
+				go func() {
+					_, err := srv.handleSubscriptionsListen(ctx, 7, req)
+					assert.Nil(t, err)
+				}()
+				synctest.Wait()
+				require.Len(t, old.notify, 1)
+				require.Equal(t, mcp.MethodNotificationSubscriptionsAcknowledged, (<-old.notify).Method)
+
+				// Replace the session after delivery has selected its destination.
+				old.beforeID = func() {
+					srv.UnregisterSession(t.Context(), id)
+					require.NoError(t, srv.RegisterSession(t.Context(), second))
+					if tt.cancelOld {
+						cancel()
+						synctest.Wait()
+					}
+				}
+				send := func() {
+					params := map[string]any{"uri": uri}
+					if tt.broadcast {
+						srv.SendNotificationToAllClients(mcp.MethodNotificationResourceUpdated, params)
+					} else {
+						require.NoError(t, srv.SendNotificationToSpecificClient(id, mcp.MethodNotificationResourceUpdated, params))
+					}
+				}
+				send()
+				assert.Empty(t, replacement.notify)
+				if tt.cancelOld {
+					assert.Empty(t, old.notify)
+				} else {
+					require.Len(t, old.notify, 1)
+					assert.Equal(t, 7, (<-old.notify).Params.Meta[mcp.MetaKeySubscriptionID])
+				}
+				send()
+				require.Len(t, replacement.notify, 1)
+				assert.NotContains(t, (<-replacement.notify).Params.Meta, mcp.MetaKeySubscriptionID)
+			})
+		})
+	}
+}
+
 func TestSubscriptionsListen_ReusedSessionID(t *testing.T) {
 	srv := NewMCPServer("listen-test", "1.0.0", WithResourceCapabilities(true, true))
 	const uri = "file:///watched"

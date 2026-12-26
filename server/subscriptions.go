@@ -147,7 +147,9 @@ func (s *MCPServer) handleSubscriptionsListen(
 			},
 		},
 	}
-	acknowledge := func() error { return s.sendNotificationToSpecificClient(session, ack) }
+	acknowledge := func() error {
+		return s.sendNotificationToSpecificClient(notificationTarget{session: session}, ack)
+	}
 	var ackErr error
 	if ownsFilter {
 		var clear func()
@@ -336,14 +338,12 @@ func (s *MCPServer) activateSubscription(ctx context.Context, session ClientSess
 
 // sendCustomSubscriptionNotification serializes delivery with the acknowledgement.
 // Custom session callbacks must run outside the lock because they can broadcast.
-func (s *MCPServer) sendCustomSubscriptionNotification(session ClientSession, notification mcp.JSONRPCNotification) error {
+func (s *MCPServer) sendCustomSubscriptionNotification(target notificationTarget, notification mcp.JSONRPCNotification) error {
+	session := target.session
 	id := session.SessionID()
 	key := subscriptionKey{session: session}
 	if !canKeyBySession(session) {
-		s.subscriptionsMu.RLock()
-		generation := s.sessionGenerations[id]
-		s.subscriptionsMu.RUnlock()
-		key = subscriptionKey{id: id, ch: session.NotificationChannel(), generation: generation}
+		key = subscriptionKey{id: id, ch: session.NotificationChannel(), generation: target.generation}
 	}
 	var fallback chan<- mcp.JSONRPCNotification
 	s.subscriptionsMu.RLock()
@@ -362,6 +362,9 @@ func (s *MCPServer) sendCustomSubscriptionNotification(session ClientSession, no
 	// A listen request may have activated while the callbacks ran. Only
 	// enqueue an untagged notification if the session is still untracked.
 	if len(subs) == 0 {
+		if target.generation != 0 && s.sessionGenerations[id] != target.generation {
+			return nil
+		}
 		return s.enqueueNotification(id, fallback, notification)
 	}
 	var err error

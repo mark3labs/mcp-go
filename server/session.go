@@ -233,10 +233,31 @@ func (s *MCPServer) SendLogMessageToClient(ctx context.Context, notification mcp
 	return s.sendNotificationCore(ctx, session, s.buildLogNotification(notification))
 }
 
+type notificationTarget struct {
+	session    ClientSession
+	generation uint64
+}
+
+func (s *MCPServer) loadNotificationTarget(id string) (notificationTarget, error) {
+	// Capture both values before any session callback can reuse the ID.
+	s.subscriptionsMu.RLock()
+	value, found := s.sessions.Load(id)
+	generation := s.sessionGenerations[id]
+	s.subscriptionsMu.RUnlock()
+	if !found {
+		return notificationTarget{}, ErrSessionNotFound
+	}
+	session, ok := value.(ClientSession)
+	if !ok || !session.Initialized() {
+		return notificationTarget{}, ErrSessionNotInitialized
+	}
+	return notificationTarget{session: session, generation: generation}, nil
+}
+
 func (s *MCPServer) sendNotificationToAllClients(notification mcp.JSONRPCNotification) {
-	s.sessions.Range(func(k, v any) bool {
-		if session, ok := v.(ClientSession); ok && session.Initialized() {
-			s.broadcastToSession(session, notification)
+	s.sessions.Range(func(k, _ any) bool {
+		if target, err := s.loadNotificationTarget(k.(string)); err == nil {
+			_ = s.sendSubscriptionNotification(target, notification)
 		}
 		return true
 	})
@@ -247,13 +268,14 @@ func (s *MCPServer) sendNotificationToAllClients(notification mcp.JSONRPCNotific
 }
 
 func (s *MCPServer) broadcastToSession(session ClientSession, notification mcp.JSONRPCNotification) {
-	_ = s.sendSubscriptionNotification(session, notification)
+	_ = s.sendSubscriptionNotification(notificationTarget{session: session}, notification)
 }
 
-func (s *MCPServer) sendSubscriptionNotification(session ClientSession, notification mcp.JSONRPCNotification) error {
+func (s *MCPServer) sendSubscriptionNotification(target notificationTarget, notification mcp.JSONRPCNotification) error {
+	session := target.session
 	owned, ok := session.(sessionWithOwnedSubscriptionFilter)
 	if !ok {
-		return s.sendCustomSubscriptionNotification(session, notification)
+		return s.sendCustomSubscriptionNotification(target, notification)
 	}
 	notification, allowed := owned.subscriptionNotification(notification)
 	if !allowed {
@@ -262,13 +284,14 @@ func (s *MCPServer) sendSubscriptionNotification(session ClientSession, notifica
 	return s.enqueueNotification(session.SessionID(), notificationChannel(session), notification)
 }
 
-func (s *MCPServer) sendNotificationToSpecificClient(session ClientSession, notification mcp.JSONRPCNotification) error {
+func (s *MCPServer) sendNotificationToSpecificClient(target notificationTarget, notification mcp.JSONRPCNotification) error {
 	// Acknowledgements and request-scoped notifications bypass the subscription filter.
 	switch notification.Method {
 	case mcp.MethodNotificationToolsListChanged, mcp.MethodNotificationPromptsListChanged,
 		mcp.MethodNotificationResourcesListChanged, mcp.MethodNotificationResourceUpdated:
-		return s.sendSubscriptionNotification(session, notification)
+		return s.sendSubscriptionNotification(target, notification)
 	}
+	session := target.session
 	return s.enqueueNotification(session.SessionID(), notificationChannel(session), notification)
 }
 
@@ -308,22 +331,18 @@ func (s *MCPServer) enqueueNotification(sessionID string, ch chan<- mcp.JSONRPCN
 }
 
 func (s *MCPServer) SendLogMessageToSpecificClient(sessionID string, notification mcp.LoggingMessageNotification) error {
-	sessionValue, ok := s.sessions.Load(sessionID)
-	if !ok {
-		return ErrSessionNotFound
+	target, err := s.loadNotificationTarget(sessionID)
+	if err != nil {
+		return err
 	}
-	session, ok := sessionValue.(ClientSession)
-	if !ok || !session.Initialized() {
-		return ErrSessionNotInitialized
-	}
-	sessionLogging, ok := session.(SessionWithLogging)
+	sessionLogging, ok := target.session.(SessionWithLogging)
 	if !ok {
 		return ErrSessionDoesNotSupportLogging
 	}
 	if !notification.Params.Level.ShouldSendTo(sessionLogging.GetLogLevel()) {
 		return nil
 	}
-	return s.sendNotificationToSpecificClient(session, s.buildLogNotification(notification))
+	return s.sendNotificationToSpecificClient(target, s.buildLogNotification(notification))
 }
 
 // UnregisterSession removes from storage session that is shut down.
@@ -472,18 +491,14 @@ func (s *MCPServer) SendNotificationToSpecificClient(
 	method string,
 	params map[string]any,
 ) error {
-	sessionValue, ok := s.sessions.Load(sessionID)
-	if !ok {
-		return ErrSessionNotFound
+	target, err := s.loadNotificationTarget(sessionID)
+	if err != nil {
+		return err
 	}
-	session, ok := sessionValue.(ClientSession)
-	if !ok || !session.Initialized() {
-		return ErrSessionNotInitialized
-	}
-	return s.sendSessionNotification(session, method, params)
+	return s.sendSessionNotification(target, method, params)
 }
 
-func (s *MCPServer) sendSessionNotification(session ClientSession, method string, params map[string]any) error {
+func (s *MCPServer) sendSessionNotification(target notificationTarget, method string, params map[string]any) error {
 	notification := mcp.JSONRPCNotification{
 		JSONRPC: mcp.JSONRPC_VERSION,
 		Notification: mcp.Notification{
@@ -493,7 +508,7 @@ func (s *MCPServer) sendSessionNotification(session ClientSession, method string
 			},
 		},
 	}
-	return s.sendNotificationToSpecificClient(session, notification)
+	return s.sendNotificationToSpecificClient(target, notification)
 }
 
 // AddSessionTool adds a tool for a specific session
