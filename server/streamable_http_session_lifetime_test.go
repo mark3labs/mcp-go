@@ -153,7 +153,7 @@ func TestStreamableHTTPSession_PostStreamRequestOutlivesGetStream(t *testing.T) 
 			session.closeDone()
 			srv.removeSessionState(ctx, session.SessionID())
 
-			requests := make(chan scopedRequest)
+			requests := make(chan *scopedRequest)
 			scoped := &requestScopedSSE{session: session, requests: requests, done: make(chan struct{})}
 			sent := make(chan error, 1)
 			go func() { sent <- tt.send(context.WithValue(ctx, requestScopedSSEKey{}, scoped), session) }()

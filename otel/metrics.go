@@ -207,7 +207,12 @@ func (m *serverMetrics) onSuccess(ctx context.Context, _ any, method mcp.MCPMeth
 	m.recordRequest(ctx, message, method, outcomeOK)
 }
 
-func (m *serverMetrics) onError(ctx context.Context, _ any, method mcp.MCPMethod, message any, err error) {
+func (m *serverMetrics) onError(ctx context.Context, id any, method mcp.MCPMethod, message any, err error) {
+	// The server also reports a notification it could not deliver through
+	// OnError, with a nil id. That is not a request.
+	if id == nil {
+		return
+	}
 	m.recordRequest(ctx, message, method, outcomeError)
 	if method != mcp.MethodToolsCall {
 		return

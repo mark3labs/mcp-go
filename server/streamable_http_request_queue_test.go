@@ -127,6 +127,33 @@ func TestStreamableHTTPSession_ServerRequestWaitsForQueueRoom(t *testing.T) {
 	}
 }
 
+func TestStreamableHTTPSession_RequestAbandonedBeforeQueueRoomIsNotCancelled(t *testing.T) {
+	for _, tt := range serverRequestQueueCases() {
+		t.Run(tt.name, func(t *testing.T) {
+			session := NewStreamableHTTPServer(NewMCPServer("test-server", "1.0.0")).newSession("session-1")
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+
+			_, capacity := tt.queue(session)
+			queued := make(chan error, capacity)
+			fillServerRequestQueue(t, ctx, tt, session, queued)
+
+			extraCtx, abandon := context.WithCancel(ctx)
+			extra := make(chan error, 1)
+			go func() { extra <- tt.send(extraCtx, session) }()
+			requireStillWaiting(t, extra)
+			abandon()
+			require.ErrorIs(t, <-extra, context.Canceled)
+			require.Empty(t, session.notificationChannel, "the client never saw the request")
+
+			go tt.answer(ctx, session)
+			for range capacity {
+				require.NoError(t, <-queued)
+			}
+		})
+	}
+}
+
 func TestStreamableHTTPSession_ServerRequestStopsWaitingWhenSessionCloses(t *testing.T) {
 	terminate := func(ctx context.Context, srv *StreamableHTTPServer, session *streamableHttpSession) {
 		srv.cleanupSessionState(ctx, session.SessionID())

@@ -165,6 +165,7 @@ type stdioSession struct {
 	done                chan struct{}                       // closed when this writer stops serving requests
 	closed              bool                                // input processing ended for the active generation
 	generation          uint64                              // bumped by every SetWriter
+	notifications       chan mcp.JSONRPCNotification        // the active Listen's queue, for cancelling abandoned requests; protected by mu
 	pendingRequests     map[int64]chan *samplingResponse    // for tracking pending sampling requests
 	pendingElicitations map[int64]chan *elicitationResponse // for tracking pending elicitation requests
 	pendingRoots        map[int64]chan *rootsResponse       // for tracking pending list roots requests
@@ -273,6 +274,9 @@ func (s *stdioSession) RequestSampling(ctx context.Context, request mcp.CreateMe
 			return nil, ErrStdioServerClosed
 		default:
 		}
+		if len(responseChan) == 0 {
+			s.cancelRequest(ctx, id)
+		}
 		return nil, ctx.Err()
 	case response := <-responseChan:
 		if response.err != nil {
@@ -337,6 +341,9 @@ func (s *stdioSession) ListRoots(ctx context.Context, request mcp.ListRootsReque
 		case <-done:
 			return nil, ErrStdioServerClosed
 		default:
+		}
+		if len(responseChan) == 0 {
+			s.cancelRequest(ctx, id)
 		}
 		return nil, ctx.Err()
 	case response := <-responseChan:
@@ -405,6 +412,9 @@ func (s *stdioSession) RequestElicitation(ctx context.Context, request mcp.Elici
 			return nil, ErrStdioServerClosed
 		default:
 		}
+		if len(responseChan) == 0 {
+			s.cancelRequest(ctx, id)
+		}
 		return nil, ctx.Err()
 	case response := <-responseChan:
 		if response.err != nil {
@@ -412,6 +422,29 @@ func (s *stdioSession) RequestElicitation(ctx context.Context, request mcp.Elici
 		}
 		return response.result, nil
 	}
+}
+
+// cancelRequest tells the client, with a notifications/cancelled, that the
+// request id was abandoned because ctx ended before a response arrived. Best
+// effort: the notification is dropped rather than waited on when the queue
+// is full.
+func (s *stdioSession) cancelRequest(ctx context.Context, id int64) {
+	s.mu.RLock()
+	queue := s.notifications
+	s.mu.RUnlock()
+	select {
+	case queue <- newCancelledNotification(id, ctx.Err()):
+	default:
+	}
+}
+
+// setNotifications sets the queue cancelRequest sends to. Listen calls it
+// with its own queue before SetWriter, and markStopped clears it, so a late
+// cancellation is never consumed by a later Listen.
+func (s *stdioSession) setNotifications(queue chan mcp.JSONRPCNotification) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.notifications = queue
 }
 
 // SetWriter sets the writer for sending requests to the client and returns
@@ -458,6 +491,7 @@ func (s *stdioSession) markStopped(gen uint64) {
 	}
 	s.closed = true
 	s.writer = nil
+	s.notifications = nil
 }
 
 var (
@@ -677,6 +711,7 @@ func (s *StdioServer) Listen(
 	ctx = withTaskLifetime(ctx, tasksCtx)
 
 	// Set the writer for sending requests to the client
+	stdioSessionInstance.setNotifications(session.notifications)
 	writeGen = stdioSessionInstance.SetWriter(&lockedWriter{mu: &s.writeMu, w: stdout})
 	armed = true
 

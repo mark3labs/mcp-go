@@ -299,3 +299,29 @@ func TestE2E_ModernProtocol_InProcess(t *testing.T) {
 	require.Len(t, greeting.Content, 1)
 	assert.Equal(t, "hello Edsger", greeting.Content[0].(mcp.TextContent).Text)
 }
+
+func TestE2E_ModernProtocol_MethodNotFoundOverHTTP(t *testing.T) {
+	srv := server.NewMCPServer("e2e-tools-only", "1.0.0", server.WithToolCapabilities(true))
+	srv.AddTool(
+		mcp.NewTool("ping", mcp.WithDescription("simple tool")),
+		func(_ context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			return mcp.NewToolResultText("pong"), nil
+		},
+	)
+
+	httpServer := httptest.NewServer(server.NewStreamableHTTPServer(srv))
+	t.Cleanup(httpServer.Close)
+
+	c, result := startHTTPClient(t, httpServer.URL)
+	require.Equal(t, mcp.ProtocolVersion20260728, result.ProtocolVersion)
+
+	_, err := c.ListResources(t.Context(), mcp.ListResourcesRequest{})
+	require.Error(t, err)
+	assert.ErrorIs(t, err, mcp.ErrMethodNotFound)
+	assert.NotErrorIs(t, err, transport.ErrSessionTerminated)
+
+	// Subsequent requests continue working on the same client.
+	tools, err := c.ListTools(t.Context(), mcp.ListToolsRequest{})
+	require.NoError(t, err)
+	require.Len(t, tools.Tools, 1)
+}
