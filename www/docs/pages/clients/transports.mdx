@@ -284,6 +284,31 @@ var (
 
 StreamableHTTP clients communicate with servers using traditional HTTP requests.
 
+### Inspect a public StreamableHTTP server
+
+From the repository root, run the simple client against the public
+[Chain.Love](https://www.chain.love/mcp-gateway) infrastructure directory.
+
+```bash
+go run ./examples/simple_client --http https://app.chain.love/mcp
+```
+
+The client initializes the connection, pings the server, and prints the
+names and descriptions of the tools it advertises. It lists resources only
+if the server advertises that capability, then closes the connection.
+Listing a tool does not invoke it.
+
+To try a separate `search` call, use the [client operations guide](/clients/operations#calling-tools)
+with these arguments for up to 3 Ethereum API listings.
+
+```json
+{"chain": "ethereum", "category": "apis", "limit": 3}
+```
+
+Use `discover_networks` and `discover_categories` to find other valid keys.
+The gateway uses Streamable HTTP at `/mcp`. Check a provider's documentation
+before using a listed endpoint.
+
 ### Automatic Fallback to Legacy SSE
 
 When connecting to a server that only supports the legacy SSE transport, the StreamableHTTP client will receive a 4xx error during initialization. Use the `ErrLegacySSEServer` sentinel error to detect this and fall back automatically:
