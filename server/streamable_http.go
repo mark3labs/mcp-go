@@ -3014,14 +3014,12 @@ func (s *streamableHttpSession) RequestSampling(ctx context.Context, request mcp
 		scoped = nil // the request, and any cancellation of it, takes the GET stream
 	}
 	if scoped == nil {
-		// Send the sampling request via the channel (non-blocking)
+		// Queue on the GET stream, waiting for room until the context ends.
 		select {
 		case s.samplingRequestChan <- samplingRequest:
 			// Request queued successfully
 		case <-ctx.Done():
 			return nil, ctx.Err()
-		default:
-			return nil, fmt.Errorf("sampling request queue is full - server overloaded")
 		}
 	}
 
@@ -3122,14 +3120,12 @@ func (s *streamableHttpSession) ListRoots(ctx context.Context, request mcp.ListR
 		scoped = nil // the request, and any cancellation of it, takes the GET stream
 	}
 	if scoped == nil {
-		// Send the list roots request via the channel (non-blocking)
+		// Queue on the GET stream, waiting for room until the context ends.
 		select {
 		case s.rootsRequestChan <- rootsRequest:
 			// Request queued successfully
 		case <-ctx.Done():
 			return nil, ctx.Err()
-		default:
-			return nil, fmt.Errorf("list roots request queue is full - server overloaded")
 		}
 	}
 
@@ -3222,14 +3218,12 @@ func (s *streamableHttpSession) RequestElicitation(ctx context.Context, request 
 		scoped = nil // the request, and any cancellation of it, takes the GET stream
 	}
 	if scoped == nil {
-		// Send the elicitation request via the channel (non-blocking)
+		// Queue on the GET stream, waiting for room until the context ends.
 		select {
 		case s.elicitationRequestChan <- elicitationRequest:
 			// Request queued successfully
 		case <-ctx.Done():
 			return nil, ctx.Err()
-		default:
-			return nil, fmt.Errorf("elicitation request queue is full - server overloaded")
 		}
 	}
 
