@@ -292,6 +292,7 @@ type MCPServer struct {
 	listenSessions               sync.Map // see registerListenSession
 	subscriptionsMu              sync.RWMutex
 	subscriptions                map[subscriptionKey][]*listenRegistration
+	resolvingSubscriptions       map[*listenRegistration]ClientSession
 	hooks                        *Hooks
 	taskHooks                    *TaskHooks
 	tasks                        map[string]*taskEntry
@@ -819,6 +820,7 @@ func NewMCPServer(
 		version:                    version,
 		notificationHandlers:       make(map[string]NotificationHandlerFunc),
 		subscriptions:              make(map[subscriptionKey][]*listenRegistration),
+		resolvingSubscriptions:     make(map[*listenRegistration]ClientSession),
 		tasks:                      make(map[string]*taskEntry),
 		expiredTasks:               make(map[string]time.Time),
 		promptCompletionProvider:   &DefaultPromptCompletionProvider{},

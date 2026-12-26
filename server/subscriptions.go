@@ -185,13 +185,6 @@ type subscriptionKey struct {
 	ch      chan<- mcp.JSONRPCNotification
 }
 
-func keyForSubscription(session ClientSession) subscriptionKey {
-	if reflect.ValueOf(session).Comparable() {
-		return subscriptionKey{session: session}
-	}
-	return subscriptionKey{id: session.SessionID()}
-}
-
 // A custom session exposes only one filter, but each listen request has its
 // own acknowledgement and ID. A nil channel means it is still registering.
 type listenRegistration struct {
@@ -204,18 +197,20 @@ type listenRegistration struct {
 // trackSubscription keeps pending requests visible so broadcasts cannot
 // fall back to unfiltered legacy delivery while registration is in progress.
 func (s *MCPServer) trackSubscription(session ClientSession, sub *listenRegistration) func() {
-	key := keyForSubscription(session)
-	if key.session == nil {
-		// NotificationChannel can itself broadcast. Guard legacy delivery by
-		// ID until the channel distinguishes this session from a replacement.
-		removePending := s.addSubscription(key, sub)
-		defer removePending()
-		key.ch = session.NotificationChannel()
+	key := subscriptionKey{session: session}
+	if !reflect.ValueOf(session).Comparable() {
+		// Both callbacks can broadcast or replace the registered session.
+		s.subscriptionsMu.Lock()
+		s.resolvingSubscriptions[sub] = session
+		s.subscriptionsMu.Unlock()
+		defer func() {
+			s.subscriptionsMu.Lock()
+			delete(s.resolvingSubscriptions, sub)
+			s.subscriptionsMu.Unlock()
+		}()
+		key = subscriptionKey{id: session.SessionID(), ch: session.NotificationChannel()}
 	}
-	return s.addSubscription(key, sub)
-}
 
-func (s *MCPServer) addSubscription(key subscriptionKey, sub *listenRegistration) func() {
 	s.subscriptionsMu.Lock()
 	s.subscriptions[key] = append(s.subscriptions[key], sub)
 	s.subscriptionsMu.Unlock()
@@ -233,15 +228,53 @@ func (s *MCPServer) addSubscription(key subscriptionKey, sub *listenRegistration
 	}
 }
 
-// subscriptionsFor prefers an exact match so an acknowledged listener can
-// still receive updates while another request resolves its channel.
-// The caller must hold subscriptionsMu.
-func (s *MCPServer) subscriptionsFor(key subscriptionKey) []*listenRegistration {
+// subscriptionsFor prefers an acknowledged listener over an in-flight lookup
+// for the same session. The caller must hold subscriptionsMu.
+func (s *MCPServer) subscriptionsFor(key subscriptionKey, session ClientSession) []*listenRegistration {
 	subs := s.subscriptions[key]
 	if len(subs) == 0 && key.session == nil {
-		return s.subscriptions[subscriptionKey{id: key.id}]
+		for sub, pending := range s.resolvingSubscriptions {
+			if sameSessionValue(reflect.ValueOf(session), reflect.ValueOf(pending)) {
+				return []*listenRegistration{sub}
+			}
+		}
 	}
 	return subs
+}
+
+// sameSessionValue compares copies of a non-comparable session while its ID
+// and channel are unknown. Compare references without reading mutable contents.
+func sameSessionValue(a, b reflect.Value) bool {
+	if a.Type() != b.Type() {
+		return false
+	}
+	if a.Comparable() && b.Comparable() {
+		return a.Equal(b)
+	}
+	switch a.Kind() {
+	case reflect.Interface:
+		if a.IsNil() || b.IsNil() {
+			return false
+		}
+		return sameSessionValue(a.Elem(), b.Elem())
+	case reflect.Struct:
+		for i := range a.NumField() {
+			if !sameSessionValue(a.Field(i), b.Field(i)) {
+				return false
+			}
+		}
+	case reflect.Array:
+		for i := range a.Len() {
+			if !sameSessionValue(a.Index(i), b.Index(i)) {
+				return false
+			}
+		}
+	case reflect.Slice:
+		return a.Pointer() == b.Pointer() && a.Len() == b.Len() && a.Cap() == b.Cap()
+	default: // Maps and functions.
+		return a.Pointer() == b.Pointer()
+	}
+	return true
 }
 
 func (s *MCPServer) activateSubscription(ctx context.Context, session ClientSession, sub *listenRegistration, ack mcp.JSONRPCNotification) error {
@@ -262,14 +295,14 @@ func (s *MCPServer) activateSubscription(ctx context.Context, session ClientSess
 // sendCustomSubscriptionNotification serializes delivery with the acknowledgement.
 // Custom session callbacks must run outside the lock because they can broadcast.
 func (s *MCPServer) sendCustomSubscriptionNotification(session ClientSession, notification mcp.JSONRPCNotification) error {
-	key := keyForSubscription(session)
-	if key.session == nil {
-		key.ch = session.NotificationChannel()
-	}
 	id := session.SessionID()
+	key := subscriptionKey{session: session}
+	if !reflect.ValueOf(session).Comparable() {
+		key = subscriptionKey{id: id, ch: session.NotificationChannel()}
+	}
 	var fallback chan<- mcp.JSONRPCNotification
 	s.subscriptionsMu.RLock()
-	subs := s.subscriptionsFor(key)
+	subs := s.subscriptionsFor(key, session)
 	if len(subs) == 0 {
 		s.subscriptionsMu.RUnlock()
 		if !subscriptionAllowsNotification(session, notification.Notification) {
@@ -277,7 +310,7 @@ func (s *MCPServer) sendCustomSubscriptionNotification(session ClientSession, no
 		}
 		fallback = notificationChannel(session)
 		s.subscriptionsMu.RLock()
-		subs = s.subscriptionsFor(key)
+		subs = s.subscriptionsFor(key, session)
 	}
 	defer s.subscriptionsMu.RUnlock()
 

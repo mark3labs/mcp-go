@@ -32,6 +32,7 @@ type listenSession struct {
 	// failOn makes SubscribeToResourceErr reject a specific URI.
 	failOn           string
 	beforeReject     func()
+	beforeID         func()
 	beforeAck        func()
 	onResourceChange func()
 }
@@ -40,7 +41,14 @@ func newListenSession() *listenSession {
 	return &listenSession{notify: make(chan mcp.JSONRPCNotification, 32)}
 }
 
-func (s *listenSession) SessionID() string { return "listen" }
+func (s *listenSession) SessionID() string {
+	if f := s.beforeID; f != nil {
+		s.beforeID = nil
+		f()
+	}
+	return "listen"
+}
+
 func (s *listenSession) NotificationChannel() chan<- mcp.JSONRPCNotification {
 	if f := s.beforeAck; f != nil {
 		s.beforeAck = nil
@@ -386,38 +394,73 @@ func TestSubscriptionsListen_NonComparableSessionWaitsForAcknowledgement(t *test
 		*listenSession
 		_ []byte
 	}
-	synctest.Test(t, func(t *testing.T) {
-		srv := NewMCPServer("listen-test", "1.0.0", WithResourceCapabilities(true, true))
-		session := valueSession{listenSession: newListenSession()}
-		require.NoError(t, srv.RegisterSession(t.Context(), session))
-		const uri = "file:///watched"
-		broadcast := func() {
-			srv.SendNotificationToAllClients(mcp.MethodNotificationResourceUpdated, map[string]any{"uri": uri})
-		}
-		session.beforeAck = broadcast
-		ctx, cancel := context.WithCancel(srv.WithContext(t.Context(), session))
-		defer cancel()
-		req := mcp.SubscriptionsListenRequest{}
-		req.Params.Notifications.ResourceSubscriptions = []string{uri}
-		go func() {
-			_, err := srv.handleSubscriptionsListen(ctx, 7, req)
-			assert.Nil(t, err)
-		}()
-		synctest.Wait()
-		require.Len(t, session.notify, 1)
-		require.Equal(t, mcp.MethodNotificationSubscriptionsAcknowledged, (<-session.notify).Method)
-		broadcast()
-		require.Len(t, session.notify, 1)
-		assert.Equal(t, 7, (<-session.notify).Params.Meta[mcp.MetaKeySubscriptionID])
+	tests := []struct {
+		name     string
+		beforeID bool
+		replace  bool
+	}{
+		{name: "broadcast during NotificationChannel"},
+		{name: "broadcast during SessionID", beforeID: true},
+		{name: "replacement during NotificationChannel", replace: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				srv := NewMCPServer("listen-test", "1.0.0", WithResourceCapabilities(true, true))
+				session := valueSession{listenSession: newListenSession()}
+				replacement := valueSession{listenSession: newListenSession()}
+				require.NoError(t, srv.RegisterSession(t.Context(), session))
+				id := session.SessionID()
+				const uri = "file:///watched"
+				params := map[string]any{"uri": uri}
+				broadcast := func() {
+					srv.SendNotificationToAllClients(mcp.MethodNotificationResourceUpdated, params)
+				}
+				replace := func() {
+					srv.UnregisterSession(t.Context(), id)
+					assert.NoError(t, srv.RegisterSession(t.Context(), replacement))
+				}
+				send := func() {
+					if tt.replace {
+						replace()
+					}
+					broadcast()
+					assert.NoError(t, srv.SendNotificationToSpecificClient(id, mcp.MethodNotificationResourceUpdated, params))
+				}
+				if tt.beforeID {
+					session.beforeID = send
+				} else {
+					session.beforeAck = send
+				}
 
-		srv.UnregisterSession(t.Context(), session.SessionID())
-		replacement := valueSession{listenSession: newListenSession()}
-		require.NoError(t, srv.RegisterSession(t.Context(), replacement))
-		broadcast()
-		assert.Empty(t, session.notify)
-		require.Len(t, replacement.notify, 1)
-		assert.NotContains(t, (<-replacement.notify).Params.Meta, mcp.MetaKeySubscriptionID)
-	})
+				ctx, cancel := context.WithCancel(srv.WithContext(t.Context(), session))
+				defer cancel()
+				req := mcp.SubscriptionsListenRequest{}
+				req.Params.Notifications.ResourceSubscriptions = []string{uri}
+				go func() {
+					_, err := srv.handleSubscriptionsListen(ctx, 7, req)
+					assert.Nil(t, err)
+				}()
+				synctest.Wait()
+				require.Len(t, session.notify, 1)
+				require.Equal(t, mcp.MethodNotificationSubscriptionsAcknowledged, (<-session.notify).Method)
+				if !tt.replace {
+					broadcast()
+					require.Len(t, session.notify, 1)
+					assert.Equal(t, 7, (<-session.notify).Params.Meta[mcp.MetaKeySubscriptionID])
+					replace()
+					send()
+				}
+				assert.Empty(t, session.notify)
+				require.Len(t, replacement.notify, 2)
+				for range 2 {
+					update := <-replacement.notify
+					assert.Equal(t, mcp.MethodNotificationResourceUpdated, update.Method)
+					assert.NotContains(t, update.Params.Meta, mcp.MetaKeySubscriptionID)
+				}
+			})
+		})
+	}
 }
 
 func TestSubscriptionsListen_ReusedSessionID(t *testing.T) {
