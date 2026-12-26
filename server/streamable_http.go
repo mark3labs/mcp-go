@@ -1844,6 +1844,10 @@ func (s *StreamableHTTPServer) handleDelete(w HTTPResponseWriter, r *HTTPRequest
 		return
 	}
 	if notAllowed {
+		// RFC 9110 section 15.5.6 requires an Allow header on 405 responses.
+		// DELETE is refused here, so advertise the methods this endpoint still
+		// accepts on the 2025-11-25 Streamable HTTP flow.
+		w.Header().Set("Allow", s.legacySessionAllowHeader())
 		writeHTTPError(w, "Session termination not allowed", http.StatusMethodNotAllowed)
 		return
 	}
@@ -1851,6 +1855,16 @@ func (s *StreamableHTTPServer) handleDelete(w HTTPResponseWriter, r *HTTPRequest
 	s.cleanupSessionState(r.ctx(), sessionID)
 
 	w.WriteHeader(http.StatusOK)
+}
+
+// legacySessionAllowHeader lists the methods a 2025-11-25 Streamable HTTP
+// endpoint still accepts when DELETE is refused. GET is omitted when
+// streaming is disabled, because handleGet already answers GET with 405.
+func (s *StreamableHTTPServer) legacySessionAllowHeader() string {
+	if s.disableStreaming {
+		return http.MethodPost
+	}
+	return http.MethodGet + ", " + http.MethodPost
 }
 
 // tagSubscription tags a notification with the ID of the
@@ -3368,8 +3382,10 @@ func (s *StatelessGeneratingSessionIdManager) Validate(sessionID string) (isTerm
 }
 
 func (s *StatelessGeneratingSessionIdManager) Terminate(sessionID string) (isNotAllowed bool, err error) {
-	// No-op termination since we don't track sessions
-	return false, nil
+	// This manager tracks no sessions, so a successful DELETE would leave the
+	// same ID valid. The 2025-11-25 Streamable HTTP spec allows 405 when the
+	// server does not let clients terminate sessions.
+	return true, nil
 }
 
 // InsecureStatefulSessionIdManager generate id with uuid and tracks active sessions.

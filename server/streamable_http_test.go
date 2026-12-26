@@ -2838,6 +2838,75 @@ func TestStreamableHTTP_Delete(t *testing.T) {
 	assert.Equal(t, sessionID, hookSession.SessionID())
 }
 
+func TestStatelessGeneratingSessionIdManager_TerminateNotAllowed(t *testing.T) {
+	manager := &StatelessGeneratingSessionIdManager{}
+	sessionID := manager.Generate()
+
+	isNotAllowed, err := manager.Terminate(sessionID)
+	require.NoError(t, err)
+	assert.True(t, isNotAllowed)
+
+	isTerminated, err := manager.Validate(sessionID)
+	require.NoError(t, err)
+	assert.False(t, isTerminated, "the default manager never retires an ID")
+}
+
+// Default NewStreamableHTTPServer uses StatelessGeneratingSessionIdManager,
+// which cannot retire a session. DELETE must answer 405 with Allow, and the
+// same Mcp-Session-Id must still work afterwards.
+func TestStreamableHTTP_DefaultDeleteNotAllowed(t *testing.T) {
+	server := NewTestStreamableHTTPServer(NewMCPServer("test-server", "1.0.0"))
+	defer server.Close()
+
+	resp, err := server.Client().Post(server.URL, "application/json", strings.NewReader(
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test-client","version":"1.0.0"}}}`))
+	require.NoError(t, err)
+	resp.Body.Close()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	sessionID := resp.Header.Get(HeaderKeySessionID)
+	require.NotEmpty(t, sessionID)
+
+	req, err := http.NewRequest(http.MethodDelete, server.URL, nil)
+	require.NoError(t, err)
+	req.Header.Set(HeaderKeySessionID, sessionID)
+	delResp, err := server.Client().Do(req)
+	require.NoError(t, err)
+	defer delResp.Body.Close()
+	assert.Equal(t, http.StatusMethodNotAllowed, delResp.StatusCode)
+	assert.Equal(t, "GET, POST", delResp.Header.Get("Allow"))
+
+	pingBody := `{"jsonrpc":"2.0","id":2,"method":"ping"}`
+	pingReq, err := http.NewRequest(http.MethodPost, server.URL, strings.NewReader(pingBody))
+	require.NoError(t, err)
+	pingReq.Header.Set("Content-Type", "application/json")
+	pingReq.Header.Set(HeaderKeySessionID, sessionID)
+	pingResp, err := server.Client().Do(pingReq)
+	require.NoError(t, err)
+	defer pingResp.Body.Close()
+	assert.Equal(t, http.StatusOK, pingResp.StatusCode)
+}
+
+func TestStreamableHTTP_DeleteNotAllowedOmitsGETWhenStreamingDisabled(t *testing.T) {
+	server := NewTestStreamableHTTPServer(NewMCPServer("test-server", "1.0.0"), WithDisableStreaming(true))
+	defer server.Close()
+
+	resp, err := server.Client().Post(server.URL, "application/json", strings.NewReader(
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test-client","version":"1.0.0"}}}`))
+	require.NoError(t, err)
+	resp.Body.Close()
+	sessionID := resp.Header.Get(HeaderKeySessionID)
+	require.NotEmpty(t, sessionID)
+
+	req, err := http.NewRequest(http.MethodDelete, server.URL, nil)
+	require.NoError(t, err)
+	req.Header.Set(HeaderKeySessionID, sessionID)
+	delResp, err := server.Client().Do(req)
+	require.NoError(t, err)
+	defer delResp.Body.Close()
+	assert.Equal(t, http.StatusMethodNotAllowed, delResp.StatusCode)
+	assert.Equal(t, http.MethodPost, delResp.Header.Get("Allow"))
+}
+
 func TestStreamableHTTP_HeadReturns200(t *testing.T) {
 	mcpServer := NewMCPServer("test-mcp-server", "1.0")
 	sseServer := NewStreamableHTTPServer(mcpServer)
