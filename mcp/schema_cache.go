@@ -385,7 +385,9 @@ func WithCachedInputSchemaKey[T any](cache *SchemaCache, key string) ToolOption 
 // WithCachedOutputSchema is a cache-aware variant of [WithOutputSchema]. It
 // looks up the schema for T in cache using [TypeKey]; on a miss it falls
 // back to reflection and stores the freshly computed schema back into the
-// cache. Passing a nil cache is equivalent to [WithOutputSchema].
+// cache. Passing a nil cache is equivalent to [WithOutputSchema]. The cached
+// schema is shared with inputs. Fields promoted through embedded pointers are
+// made optional only on the tool's output copy.
 func WithCachedOutputSchema[T any](cache *SchemaCache) ToolOption {
 	return WithCachedOutputSchemaKey[T](cache, TypeKey[T]())
 }
@@ -416,16 +418,6 @@ func WithCachedOutputSchemaKey[T any](cache *SchemaCache, key string) ToolOption
 				cache.WarmRaw(key, fresh)
 			}
 		}
-		var outputSchema ToolOutputSchema
-		if err := json.Unmarshal(raw, &outputSchema); err != nil {
-			return
-		}
-		t.OutputSchema = outputSchema
-		// Always set the type to "object" as of the current MCP spec.
-		// https://modelcontextprotocol.io/specification/2025-06-18/server/tools#output-schema
-		t.OutputSchema.Type = "object"
-		// Decoding the generated schema recorded struct field order. Clear it
-		// so these tools keep emitting properties sorted by name.
-		t.OutputSchema.PropertyOrder = nil
+		setOutputSchema[T](t, raw)
 	}
 }

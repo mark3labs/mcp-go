@@ -1456,6 +1456,8 @@ func WithRawInputSchema(schema json.RawMessage) ToolOption {
 
 // WithOutputSchema creates a ToolOption that sets the output schema for a tool.
 // It accepts any Go type, usually a struct, and automatically generates a JSON schema from it.
+// Fields promoted through embedded pointers are optional because encoding/json
+// omits them when the pointer is nil.
 func WithOutputSchema[T any]() ToolOption {
 	return func(t *Tool) {
 		schema, err := schemaFor[T]()
@@ -1469,19 +1471,27 @@ func WithOutputSchema[T any]() ToolOption {
 			return
 		}
 
-		var outputSchema ToolOutputSchema
-		if err := json.Unmarshal(mcpSchema, &outputSchema); err != nil {
-			return
-		}
-		t.OutputSchema = outputSchema
-
-		// Always set the type to "object" as of the current MCP spec
-		// https://modelcontextprotocol.io/specification/2025-06-18/server/tools#output-schema
-		t.OutputSchema.Type = "object"
-		// Decoding the generated schema recorded struct field order. Clear it
-		// so these tools keep emitting properties sorted by name.
-		t.OutputSchema.PropertyOrder = nil
+		setOutputSchema[T](t, mcpSchema)
 	}
+}
+
+func setOutputSchema[T any](t *Tool, raw json.RawMessage) {
+	var output ToolOutputSchema
+	if err := json.Unmarshal(raw, &output); err != nil {
+		return
+	}
+
+	// Only adjust the decoded output. The same cached bytes can back an input schema.
+	if typ := reflect.TypeFor[T](); hasEmbeddedPointer(typ, make(map[reflect.Type]bool)) {
+		optional := optionalOutputFields(typ, output.Properties, output.AdditionalProperties, false)
+		output.Required = slices.DeleteFunc(output.Required, func(name string) bool { return optional[name] })
+	}
+	// Always set the type to "object" as of the current MCP spec.
+	// https://modelcontextprotocol.io/specification/2025-06-18/server/tools#output-schema
+	output.Type = "object"
+	// Keep emitting properties sorted by name instead of struct field order.
+	output.PropertyOrder = nil
+	t.OutputSchema = output
 }
 
 // WithRawOutputSchema sets a raw JSON schema for the tool's output.
