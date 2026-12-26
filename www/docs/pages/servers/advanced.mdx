@@ -307,8 +307,11 @@ func main() {
 
 func createSessionAwareTool(sm *SessionManager) server.ToolHandler {
     return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-        sessionID := server.GetSessionID(ctx)
-        session, exists := sm.GetSession(sessionID)
+        clientSession := server.ClientSessionFromContext(ctx)
+        if clientSession == nil {
+            return nil, fmt.Errorf("invalid session")
+        }
+        session, exists := sm.GetSession(clientSession.SessionID())
         if !exists {
             return nil, fmt.Errorf("invalid session")
         }
@@ -354,7 +357,10 @@ func NewLoggingMiddleware(logger *log.Logger) *LoggingMiddleware {
 func (m *LoggingMiddleware) ToolMiddleware(next server.ToolHandlerFunc) server.ToolHandlerFunc {
     return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
         start := time.Now()
-        sessionID := server.GetSessionID(ctx)
+        sessionID := "none"
+        if session := server.ClientSessionFromContext(ctx); session != nil {
+            sessionID = session.SessionID()
+        }
         
         m.logger.Printf("Tool call started: tool=%s", req.Params.Name)
         
@@ -376,7 +382,10 @@ func (m *LoggingMiddleware) ToolMiddleware(next server.ToolHandlerFunc) server.T
 func (m *LoggingMiddleware) ResourceMiddleware(next server.ResourceHandler) server.ResourceHandler {
     return func(ctx context.Context, req mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
         start := time.Now()
-        sessionID := server.GetSessionID(ctx)
+        sessionID := "none"
+        if session := server.ClientSessionFromContext(ctx); session != nil {
+            sessionID = session.SessionID()
+        }
         
         m.logger.Printf("Resource read started: session=%s uri=%s", sessionID, req.Params.URI)
         
@@ -431,7 +440,11 @@ func (m *RateLimitMiddleware) getLimiter(sessionID string) *rate.Limiter {
 
 func (m *RateLimitMiddleware) ToolMiddleware(next server.ToolHandler) server.ToolHandler {
     return func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-        sessionID := server.GetSessionID(ctx)
+        session := server.ClientSessionFromContext(ctx)
+        if session == nil || session.SessionID() == "" {
+            return nil, fmt.Errorf("rate limiting requires a session ID")
+        }
+        sessionID := session.SessionID()
         limiter := m.getLimiter(sessionID)
         
         if !limiter.Allow() {
@@ -624,8 +637,11 @@ func NewPermissionFilter(sm *SessionManager) *PermissionFilter {
 }
 
 func (f *PermissionFilter) FilterTools(ctx context.Context, tools []mcp.Tool) []mcp.Tool {
-    sessionID := server.GetSessionID(ctx)
-    session, exists := f.sessionManager.GetSession(sessionID)
+    clientSession := server.ClientSessionFromContext(ctx)
+    if clientSession == nil {
+        return []mcp.Tool{}
+    }
+    session, exists := f.sessionManager.GetSession(clientSession.SessionID())
     if !exists {
         return []mcp.Tool{} // No tools for invalid sessions
     }
