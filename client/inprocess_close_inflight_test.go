@@ -68,3 +68,21 @@ func TestInProcessClient_CloseEndsRequestsInFlight(t *testing.T) {
 		})
 	}
 }
+
+// A request that completes with a result keeps it, even if the client is closed
+// before the request returns.
+func TestInProcessClient_CloseKeepsCompletedResult(t *testing.T) {
+	var c *Client
+	s := server.NewMCPServer("test", "1", server.WithToolCapabilities(true))
+	s.AddTool(mcp.NewTool("close"), func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return mcp.NewToolResultText("done"), c.Close()
+	})
+	c = NewClient(transport.NewInProcessTransport(s))
+	require.NoError(t, c.Start(t.Context()))
+	_, err := c.Initialize(t.Context(), mcp.InitializeRequest{})
+	require.NoError(t, err)
+
+	result, err := c.CallTool(t.Context(), mcp.CallToolRequest{Params: mcp.CallToolParams{Name: "close"}})
+	require.NoError(t, err)
+	require.Equal(t, "done", result.Content[0].(mcp.TextContent).Text)
+}
