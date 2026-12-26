@@ -6,6 +6,7 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
@@ -29,7 +30,10 @@ type listenSession struct {
 	subscribed []string
 
 	// failOn makes SubscribeToResourceErr reject a specific URI.
-	failOn string
+	failOn           string
+	beforeReject     func()
+	beforeAck        func()
+	onResourceChange func()
 }
 
 func newListenSession() *listenSession {
@@ -38,6 +42,10 @@ func newListenSession() *listenSession {
 
 func (s *listenSession) SessionID() string { return "listen" }
 func (s *listenSession) NotificationChannel() chan<- mcp.JSONRPCNotification {
+	if f := s.beforeAck; f != nil {
+		s.beforeAck = nil
+		f()
+	}
 	return s.notify
 }
 func (s *listenSession) Initialize()       {}
@@ -57,6 +65,9 @@ func (s *listenSession) SubscriptionFilter() (mcp.SubscriptionFilter, bool) {
 }
 
 func (s *listenSession) SubscribeToResource(uri string) {
+	if s.onResourceChange != nil {
+		s.onResourceChange()
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.subscribed = append(s.subscribed, uri)
@@ -64,6 +75,9 @@ func (s *listenSession) SubscribeToResource(uri string) {
 
 func (s *listenSession) SubscribeToResourceErr(uri string) error {
 	if uri == s.failOn {
+		if s.beforeReject != nil {
+			s.beforeReject()
+		}
 		return fmt.Errorf("cannot subscribe to %q", uri)
 	}
 	s.SubscribeToResource(uri)
@@ -71,6 +85,9 @@ func (s *listenSession) SubscribeToResourceErr(uri string) error {
 }
 
 func (s *listenSession) UnsubscribeFromResource(uri string) {
+	if s.onResourceChange != nil {
+		s.onResourceChange()
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i, existing := range s.subscribed {
@@ -222,8 +239,6 @@ func TestSubscriptionsListen_ResourceSubscriptionsUseTheSessionStore(t *testing.
 		ResourceSubscriptions: []string{"file:///a", "file:///b"},
 	})
 
-	// The URIs flow into the existing per-session subscription store, so
-	// notifications/resources/updated fan-out is unchanged.
 	assert.True(t, session.IsSubscribedToResource("file:///a"))
 	assert.True(t, session.IsSubscribedToResource("file:///b"))
 
@@ -279,8 +294,8 @@ func TestSubscriptionsListen_LegacySessionsAreUnfiltered(t *testing.T) {
 	// A session that never opened a subscription stream is a legacy session:
 	// notifications are not opt-in there, so nothing is filtered.
 	session := newListenSession()
-	assert.True(t, subscriptionAllowsNotification(session, mcp.MethodNotificationToolsListChanged))
-	assert.True(t, subscriptionAllowsNotification(session, mcp.MethodNotificationPromptsListChanged))
+	assert.True(t, subscriptionAllowsNotification(session, mcp.Notification{Method: mcp.MethodNotificationToolsListChanged}))
+	assert.True(t, subscriptionAllowsNotification(session, mcp.Notification{Method: mcp.MethodNotificationPromptsListChanged}))
 }
 
 func TestPerRequestLogLevel(t *testing.T) {
@@ -349,6 +364,160 @@ func TestPerRequestLogLevel(t *testing.T) {
 	}
 }
 
+func TestSubscriptionsListen_ResourceUpdatesWaitForAcknowledgement(t *testing.T) {
+	srv := NewMCPServer("listen-test", "1.0.0", WithResourceCapabilities(true, true))
+	session := newListenSession()
+	const uri = "file:///watched"
+	session.beforeAck = func() {
+		srv.SendNotificationToAllClients(mcp.MethodNotificationResourceUpdated, map[string]any{"uri": uri})
+	}
+
+	stop := listen(t, srv, session, mcp.SubscriptionFilter{ResourceSubscriptions: []string{uri}})
+	defer stop()
+	srv.SendNotificationToAllClients(mcp.MethodNotificationResourceUpdated, map[string]any{"uri": uri})
+	require.Len(t, session.notify, 1)
+	update := <-session.notify
+	assert.Equal(t, mcp.MethodNotificationResourceUpdated, update.Method)
+	assert.Equal(t, 7, update.Params.Meta[mcp.MetaKeySubscriptionID])
+}
+
+func TestSubscriptionsListen_ReusedSessionID(t *testing.T) {
+	srv := NewMCPServer("listen-test", "1.0.0", WithResourceCapabilities(true, true))
+	const uri = "file:///watched"
+	old := newListenSession()
+	stop := listen(t, srv, old, mcp.SubscriptionFilter{ResourceSubscriptions: []string{uri}})
+	defer stop()
+	srv.UnregisterSession(t.Context(), old.SessionID())
+
+	replacement := newListenSession()
+	require.NoError(t, srv.RegisterSession(t.Context(), replacement))
+	srv.SendNotificationToAllClients(mcp.MethodNotificationResourceUpdated, map[string]any{"uri": uri})
+	assert.Empty(t, old.notify)
+	require.Len(t, replacement.notify, 1)
+	assert.NotContains(t, (<-replacement.notify).Params.Meta, mcp.MetaKeySubscriptionID)
+}
+
+func TestSubscriptionsListen_FiltersDuringResourceCallbacks(t *testing.T) {
+	srv := NewMCPServer("listen-test", "1.0.0", WithResourceCapabilities(true, true))
+	session := newListenSession()
+	session.onResourceChange = func() {
+		srv.SendNotificationToAllClients(mcp.MethodNotificationToolsListChanged, nil)
+	}
+	stop := listen(t, srv, session, mcp.SubscriptionFilter{ResourceSubscriptions: []string{"file:///watched"}})
+	stop()
+	assert.Empty(t, session.notify)
+}
+
+type pausedFilterSession struct {
+	*listenSession
+	resume chan struct{}
+}
+
+func (s *pausedFilterSession) SubscriptionFilter() (mcp.SubscriptionFilter, bool) {
+	filter, active := s.listenSession.SubscriptionFilter()
+	<-s.resume
+	return filter, active
+}
+
+func TestSubscriptionsListen_BroadcastRacingActivation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		srv := NewMCPServer("listen-test", "1.0.0", WithResourceCapabilities(true, true))
+		session := &pausedFilterSession{newListenSession(), make(chan struct{})}
+		require.NoError(t, srv.RegisterSession(t.Context(), session))
+		const uri = "file:///watched"
+		go srv.SendNotificationToAllClients(mcp.MethodNotificationResourceUpdated, map[string]any{"uri": uri})
+		synctest.Wait()
+
+		ctx, cancel := context.WithCancel(srv.WithContext(t.Context(), session))
+		defer cancel()
+		req := mcp.SubscriptionsListenRequest{}
+		req.Params.Notifications.ResourceSubscriptions = []string{uri}
+		go func() {
+			_, err := srv.handleSubscriptionsListen(ctx, 7, req)
+			assert.Nil(t, err)
+		}()
+		synctest.Wait()
+		close(session.resume)
+		synctest.Wait()
+		require.Len(t, session.notify, 2)
+		ack, update := <-session.notify, <-session.notify
+		require.Equal(t, mcp.MethodNotificationSubscriptionsAcknowledged, ack.Method)
+		assert.Equal(t, mcp.MethodNotificationResourceUpdated, update.Method)
+		assert.Equal(t, 7, update.Params.Meta[mcp.MetaKeySubscriptionID])
+	})
+}
+
+func TestSubscriptionsListen_RejectedFilterSnapshotCannotDeliver(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		srv := NewMCPServer("listen-test", "1.0.0", WithResourceCapabilities(true, true))
+		session := &pausedFilterSession{newListenSession(), make(chan struct{})}
+		require.NoError(t, srv.RegisterSession(t.Context(), session))
+		session.failOn = "file:///denied"
+		session.beforeReject = func() {
+			go srv.SendNotificationToAllClients(mcp.MethodNotificationResourceUpdated, map[string]any{"uri": session.failOn})
+			synctest.Wait() // A broadcast reading the tentative filter stops after taking its snapshot.
+		}
+		req := mcp.SubscriptionsListenRequest{}
+		req.Params.Notifications.ResourceSubscriptions = []string{session.failOn}
+		_, err := srv.handleSubscriptionsListen(srv.WithContext(t.Context(), session), 7, req)
+		close(session.resume)
+		synctest.Wait()
+		require.NotNil(t, err)
+		assert.Equal(t, mcp.INVALID_PARAMS, err.code)
+		assert.Empty(t, session.notify)
+	})
+}
+
+func TestSubscriptionsListen_OverlappingResourceRegistrations(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		srv := NewMCPServer("listen-test", "1.0.0", WithResourceCapabilities(true, true))
+		session := newListenSession()
+		require.NoError(t, srv.RegisterSession(t.Context(), session))
+		session.failOn = "file:///pending"
+		blocked, reject := context.WithCancel(t.Context())
+		defer reject()
+		session.beforeReject = func() { <-blocked.Done() }
+		ctx, cancel := context.WithCancel(srv.WithContext(t.Context(), session))
+		defer cancel()
+		start := func(id int, uri string) <-chan *requestError {
+			req := mcp.SubscriptionsListenRequest{}
+			req.Params.Notifications.ResourceSubscriptions = []string{uri}
+			done := make(chan *requestError, 1)
+			go func() {
+				_, err := srv.handleSubscriptionsListen(ctx, id, req)
+				done <- err
+			}()
+			synctest.Wait()
+			return done
+		}
+		first := start(7, session.failOn)
+		second := start(8, "file:///active")
+		require.Len(t, session.notify, 1)
+		ack := <-session.notify
+		require.Equal(t, mcp.MethodNotificationSubscriptionsAcknowledged, ack.Method)
+		require.Equal(t, 8, ack.Params.Meta[mcp.MetaKeySubscriptionID])
+
+		checkUpdate := func() {
+			t.Helper()
+			srv.SendNotificationToAllClients(mcp.MethodNotificationResourceUpdated, map[string]any{"uri": session.failOn})
+			srv.SendNotificationToAllClients(mcp.MethodNotificationResourceUpdated, map[string]any{"uri": "file:///active"})
+			require.Len(t, session.notify, 1)
+			update := <-session.notify
+			assert.Equal(t, "file:///active", update.Params.AdditionalFields["uri"])
+			assert.Equal(t, 8, update.Params.Meta[mcp.MetaKeySubscriptionID])
+		}
+		checkUpdate()
+		reject()
+		err := <-first
+		require.NotNil(t, err)
+		assert.Equal(t, mcp.INVALID_PARAMS, err.code)
+		checkUpdate()
+		cancel()
+		require.Nil(t, <-second)
+		assert.Empty(t, srv.subscriptions)
+	})
+}
+
 func TestSubscriptionsListen_PartialResourceSubscriptionIsUnwound(t *testing.T) {
 	srv := NewMCPServer("listen-test", "1.0.0", WithResourceCapabilities(true, true))
 
@@ -356,6 +525,9 @@ func TestSubscriptionsListen_PartialResourceSubscriptionIsUnwound(t *testing.T) 
 	// life of the session.
 	session := newListenSession()
 	session.failOn = "file:///b"
+	session.beforeReject = func() {
+		srv.SendNotificationToAllClients(mcp.MethodNotificationResourceUpdated, map[string]any{"uri": session.failOn})
+	}
 	require.NoError(t, srv.RegisterSession(t.Context(), session))
 
 	ctx := srv.WithContext(t.Context(), session)
@@ -374,6 +546,7 @@ func TestSubscriptionsListen_PartialResourceSubscriptionIsUnwound(t *testing.T) 
 
 	require.NotNil(t, reqErr)
 	assert.Contains(t, reqErr.Error(), "file:///b")
+	assert.Empty(t, session.notify, "a rejected URI must not receive updates during registration")
 	assert.Empty(t, session.SubscribedResources(),
 		"a failed subscription must not leave earlier URIs subscribed")
 }
@@ -421,6 +594,6 @@ func TestSubscriptionsListen_SessionsWithoutAFilterStillReceiveEverything(t *tes
 		mcp.MethodNotificationTasksStatus,
 		"custom/broadcast",
 	} {
-		assert.True(t, subscriptionAllowsNotification(session, method), "method %q", method)
+		assert.True(t, subscriptionAllowsNotification(session, mcp.Notification{Method: method}), "method %q", method)
 	}
 }

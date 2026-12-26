@@ -240,51 +240,19 @@ func (s *MCPServer) sendNotificationToAllClients(notification mcp.JSONRPCNotific
 }
 
 func (s *MCPServer) broadcastToSession(session ClientSession, notification mcp.JSONRPCNotification) {
-	// From protocol version 2026-07-28 every server-to-client notification is
-	// opt-in: a session that opened a subscriptions/listen stream receives
-	// only the types it asked for (SEP-2575). Sessions that never opened one
-	// are unaffected.
-	var allowed bool
-	notification, allowed = prepareSubscriptionNotification(session, notification)
-	if !allowed {
-		return
-	}
-	if sessionWithStreamableHTTPConfig, ok := session.(SessionWithStreamableHTTPConfig); ok {
-		sessionWithStreamableHTTPConfig.UpgradeToSSEWhenReceiveNotification()
-	}
-	select {
-	case session.NotificationChannel() <- notification:
-		// Successfully sent notification
-	default:
-		// Channel is blocked, if there's an error hook, use it
-		if s.hooks != nil && len(s.hooks.OnError) > 0 {
-			err := ErrNotificationChannelBlocked
-			// Copy hooks pointer to local variable to avoid race condition
-			hooks := s.hooks
-			go func(sessionID string, hooks *Hooks) {
-				defer func() {
-					if r := recover(); r != nil {
-						log.Printf("mcp-go: panic in OnError hook (notification blocked, session %s): %v", sessionID, r)
-					}
-				}()
-				ctx := context.Background()
-				// Use the error hook to report the blocked channel
-				hooks.onError(ctx, nil, "notification", map[string]any{
-					"method":    notification.Method,
-					"sessionID": sessionID,
-				}, fmt.Errorf("notification channel blocked for session %s: %w", sessionID, err))
-			}(session.SessionID(), hooks)
-		}
-	}
+	_ = s.sendSubscriptionNotification(session, notification)
 }
 
-func prepareSubscriptionNotification(session ClientSession, notification mcp.JSONRPCNotification) (mcp.JSONRPCNotification, bool) {
-	if filtered, ok := session.(interface {
-		subscriptionNotification(mcp.JSONRPCNotification) (mcp.JSONRPCNotification, bool)
-	}); ok {
-		return filtered.subscriptionNotification(notification)
+func (s *MCPServer) sendSubscriptionNotification(session ClientSession, notification mcp.JSONRPCNotification) error {
+	owned, ok := session.(sessionWithOwnedSubscriptionFilter)
+	if !ok {
+		return s.sendCustomSubscriptionNotification(session, notification)
 	}
-	return notification, subscriptionAllowsNotification(session, notification.Method)
+	notification, allowed := owned.subscriptionNotification(notification)
+	if !allowed {
+		return nil
+	}
+	return s.enqueueNotification(session.SessionID(), notificationChannel(session), notification)
 }
 
 func (s *MCPServer) sendNotificationToSpecificClient(session ClientSession, notification mcp.JSONRPCNotification) error {
@@ -292,18 +260,21 @@ func (s *MCPServer) sendNotificationToSpecificClient(session ClientSession, noti
 	// and request-scoped notifications keep their existing delivery path.
 	switch notification.Method {
 	case mcp.MethodNotificationToolsListChanged, mcp.MethodNotificationPromptsListChanged, mcp.MethodNotificationResourcesListChanged:
-		var allowed bool
-		notification, allowed = prepareSubscriptionNotification(session, notification)
-		if !allowed {
-			return nil
-		}
+		return s.sendSubscriptionNotification(session, notification)
 	}
-	// upgrades the client-server communication to SSE stream when the server sends notifications to the client
-	if sessionWithStreamableHTTPConfig, ok := session.(SessionWithStreamableHTTPConfig); ok {
-		sessionWithStreamableHTTPConfig.UpgradeToSSEWhenReceiveNotification()
+	return s.enqueueNotification(session.SessionID(), notificationChannel(session), notification)
+}
+
+func notificationChannel(session ClientSession) chan<- mcp.JSONRPCNotification {
+	if httpSession, ok := session.(SessionWithStreamableHTTPConfig); ok {
+		httpSession.UpgradeToSSEWhenReceiveNotification()
 	}
+	return session.NotificationChannel()
+}
+
+func (s *MCPServer) enqueueNotification(sessionID string, ch chan<- mcp.JSONRPCNotification, notification mcp.JSONRPCNotification) error {
 	select {
-	case session.NotificationChannel() <- notification:
+	case ch <- notification:
 		return nil
 	default:
 		// Channel is blocked, if there's an error hook, use it
@@ -323,7 +294,7 @@ func (s *MCPServer) sendNotificationToSpecificClient(session ClientSession, noti
 					"method":    notification.Method,
 					"sessionID": sID,
 				}, fmt.Errorf("notification channel blocked for session %s: %w", sID, err))
-			}(session.SessionID(), hooks)
+			}(sessionID, hooks)
 		}
 		return ErrNotificationChannelBlocked
 	}

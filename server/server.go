@@ -290,6 +290,8 @@ type MCPServer struct {
 	toolResultSizeLimit          int
 	sessions                     sync.Map
 	listenSessions               sync.Map // see registerListenSession
+	subscriptionsMu              sync.RWMutex
+	subscriptions                map[subscriptionKey][]*listenRegistration
 	hooks                        *Hooks
 	taskHooks                    *TaskHooks
 	tasks                        map[string]*taskEntry
@@ -816,6 +818,7 @@ func NewMCPServer(
 		name:                       name,
 		version:                    version,
 		notificationHandlers:       make(map[string]NotificationHandlerFunc),
+		subscriptions:              make(map[subscriptionKey][]*listenRegistration),
 		tasks:                      make(map[string]*taskEntry),
 		expiredTasks:               make(map[string]time.Time),
 		promptCompletionProvider:   &DefaultPromptCompletionProvider{},

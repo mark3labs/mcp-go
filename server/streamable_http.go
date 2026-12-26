@@ -2947,6 +2947,25 @@ func (s *streamableHttpSession) SetSubscriptionFilter(filter mcp.SubscriptionFil
 	s.subscriptionFilter = filter
 }
 
+// Each listen stream owns its HTTP session. Queue the acknowledgement and
+// publish the filter under the same lock so broadcasts cannot overtake it.
+func (s *streamableHttpSession) activateSubscription(ctx context.Context, _ any, filter mcp.SubscriptionFilter, acknowledge func() error) (func(), error) {
+	s.subscriptionMu.Lock()
+	defer s.subscriptionMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return func() {}, err
+	}
+	if err := acknowledge(); err != nil {
+		return func() {}, err
+	}
+	s.subscriptionFilter = filter
+	return func() { s.SetSubscriptionFilter(mcp.SubscriptionFilter{}) }, nil
+}
+
+func (s *streamableHttpSession) subscriptionNotification(notification mcp.JSONRPCNotification) (mcp.JSONRPCNotification, bool) {
+	return notification, subscriptionAllowsNotification(s, notification.Notification)
+}
+
 // SubscriptionFilter reports a session serving a subscriptions/listen stream as
 // filtered for as long as it serves it, so that it receives nothing before its
 // filter is recorded or after it is cleared. Other sessions are unfiltered.
