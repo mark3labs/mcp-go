@@ -55,3 +55,34 @@ func TestSubscriptionsAcknowledgedParamsReuse(t *testing.T) {
 	assert.Nil(t, params.Meta)
 	require.Error(t, json.Unmarshal([]byte(`{"_meta":[]}`), &params))
 }
+
+func TestSubscriptionsAcknowledgedParamsRepeatedMeta(t *testing.T) {
+	tests := []struct {
+		name string
+		data string
+		want map[string]any
+	}{
+		{
+			"merge",
+			`{"_meta":{"io.modelcontextprotocol/subscriptionId":7},"_meta":{"trace":"x"}}`,
+			map[string]any{MetaKeySubscriptionID: float64(7), "trace": "x"},
+		},
+		{
+			"clear before merging",
+			`{"_meta":{"trace":"old"},"_meta":null,"_meta":{"io.modelcontextprotocol/subscriptionId":7}}`,
+			map[string]any{MetaKeySubscriptionID: float64(7)},
+		},
+		{
+			"merge large ID",
+			`{"_meta":{"io.modelcontextprotocol/subscriptionId":9007199254740993},"_meta":{"trace":"x"}}`,
+			map[string]any{MetaKeySubscriptionID: json.Number("9007199254740993"), "trace": "x"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var params SubscriptionsAcknowledgedParams
+			require.NoError(t, json.Unmarshal([]byte(tt.data), &params))
+			assert.Equal(t, tt.want, params.Meta)
+		})
+	}
+}
