@@ -124,6 +124,7 @@ func WithLogger(logger *slog.Logger) StreamableHTTPCOption {
 func WithSession(sessionID string) StreamableHTTPCOption {
 	return func(sc *StreamableHTTP) {
 		sc.sessionID.Store(sessionID)
+		sc.presetSession = sessionID != ""
 	}
 }
 
@@ -169,6 +170,7 @@ type StreamableHTTP struct {
 	host                string
 	logger              *slog.Logger
 	getListeningEnabled bool
+	presetSession       bool
 	maxMessageBytes     int64
 
 	reconnectInitialDelay time.Duration
@@ -280,7 +282,7 @@ func (c *StreamableHTTP) Start(ctx context.Context) error {
 
 	// A session adopted with WithSession is not initialized again, so no
 	// initialize request opens the gate the listener waits on.
-	if sessionID, _ := c.sessionID.Load().(string); sessionID != "" {
+	if c.presetSession {
 		c.initializedOnce.Do(func() {
 			close(c.initialized)
 		})
@@ -482,22 +484,19 @@ func (c *StreamableHTTP) SetProtocolVersion(version string) {
 	c.protocolVersion.Store(version)
 }
 
-// markInitializedOnDiscover opens the initialization gate once a
-// server/discover request has actually succeeded.
-//
-// A successful discover marks the connection ready in the same way initialize
-// does for legacy servers: it is the first request of a modern connection
-// (SEP-2575). A server predating the method answers HTTP 200 with a JSON-RPC
-// error, which is a failed probe: the gate must stay shut so the caller can
-// fall back to the initialize handshake before anything treats the transport
-// as ready.
-func (c *StreamableHTTP) markInitializedOnDiscover(request JSONRPCRequest, response *JSONRPCResponse) {
-	if request.Method != string(mcp.MethodServerDiscover) || response.Error != nil {
+// markInitialized releases the continuous listener after a successful
+// handshake. HTTP 200 alone can still carry a JSON-RPC error, including a
+// failed server/discover probe before falling back to initialize.
+func (c *StreamableHTTP) markInitialized(request JSONRPCRequest, response *JSONRPCResponse) {
+	if response.Error != nil {
 		return
 	}
-	c.initializedOnce.Do(func() {
-		close(c.initialized)
-	})
+	switch request.Method {
+	case string(mcp.MethodInitialize), string(mcp.MethodServerDiscover):
+		c.initializedOnce.Do(func() {
+			close(c.initialized)
+		})
+	}
 }
 
 // currentSession returns the session ID to send with a request, and whether
@@ -972,15 +971,11 @@ func (c *StreamableHTTP) SendRequest(
 	}
 
 	if request.Method == string(mcp.MethodInitialize) {
-		// saved the received session ID in the response
-		// empty session ID is allowed
+		// Make the ID available for SSE resumption and Close while the
+		// response is read, without signaling a successful handshake yet.
 		if sessionID := resp.Header.Get(HeaderKeySessionID); sessionID != "" {
 			c.publishSessionID(sessionID)
 		}
-
-		c.initializedOnce.Do(func() {
-			close(c.initialized)
-		})
 	}
 	// The session ID this response leaves in place, for markSessionStarted.
 	session, _ := c.sessionID.Load().(string)
@@ -1003,7 +998,7 @@ func (c *StreamableHTTP) SendRequest(
 			return nil, fmt.Errorf("response ID mismatch: got %s, want %s", response.ID, request.ID)
 		}
 
-		c.markInitializedOnDiscover(request, &response)
+		c.markInitialized(request, &response)
 		c.markSessionStarted(request, &response, session)
 
 		return &response, nil
@@ -1015,7 +1010,7 @@ func (c *StreamableHTTP) SendRequest(
 			return nil, err
 		}
 		if sseResponse != nil {
-			c.markInitializedOnDiscover(request, sseResponse)
+			c.markInitialized(request, sseResponse)
 			c.markSessionStarted(request, sseResponse, session)
 		}
 		return sseResponse, nil
