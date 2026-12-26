@@ -253,3 +253,21 @@ func TestErrorCodesMapToTypedErrors(t *testing.T) {
 		})
 	}
 }
+
+func TestMissingRequiredClientCapabilityErrorNamesEveryCapability(t *testing.T) {
+	tests := []struct {
+		name string
+		data string
+		want string
+	}{
+		{"spec data", `{"requiredCapabilities":{"sampling":{},"elicitation":{}}}`, "elicitation, sampling"},
+		{"capability only", `{"capability":"sampling"}`, "sampling"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			details := JSONRPCErrorDetails{Code: MISSING_REQUIRED_CLIENT_CAPABILITY, Data: json.RawMessage(tt.data)}
+			assert.Equal(t, MissingRequiredClientCapabilityError{Capability: tt.want}, details.AsError())
+		})
+	}
+}

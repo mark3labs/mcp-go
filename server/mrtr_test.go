@@ -3,6 +3,8 @@ package server
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/mark3labs/mcp-go/mcp"
@@ -349,4 +351,51 @@ func TestMultiRoundTrip_URLElicitationIsGatedOnModernClients(t *testing.T) {
 	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrServerInitiatedRequestUnsupported)
 	assert.Equal(t, 0, session.calls, "nothing should have been sent to the client")
+}
+
+func TestMultiRoundTrip_UndeclaredCapabilityIsRejected(t *testing.T) {
+	ask := NewInputRequestBuilder("state").
+		Elicit("name", mcp.ElicitationParams{Message: "name?"}).
+		Sample("greeting", mcp.CreateMessageParams{MaxTokens: 1}).
+		Roots("roots")
+	srv := NewMCPServer("test", "1.0.0", WithToolCapabilities(true), WithPromptCapabilities(true))
+	srv.AddTool(mcp.NewTool("ask"), func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return ask.ToolResult(), nil
+	})
+	srv.AddPrompt(mcp.NewPrompt("ask"), func(context.Context, mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+		return ask.PromptResult(), nil
+	})
+	httpServer := httptest.NewServer(NewStreamableHTTPServer(srv))
+	t.Cleanup(httpServer.Close)
+
+	type caps = map[string]any
+	tests := []struct {
+		name     string
+		method   mcp.MCPMethod
+		declared caps
+		missing  caps
+	}{
+		{"tool, nothing declared", mcp.MethodToolsCall, caps{}, caps{"elicitation": caps{}, "roots": caps{}, "sampling": caps{}}},
+		{"tool, some declared", mcp.MethodToolsCall, caps{"elicitation": caps{}, "roots": caps{}}, caps{"sampling": caps{}}},
+		{"tool, all declared", mcp.MethodToolsCall, caps{"elicitation": caps{}, "roots": caps{}, "sampling": caps{}}, nil},
+		{"prompt, some declared", mcp.MethodPromptsGet, caps{"elicitation": caps{}, "sampling": caps{}}, caps{"roots": caps{}}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			meta := modernMeta()
+			meta[mcp.MetaKeyClientCapabilities] = tt.declared
+			resp := postModernWithMeta(t, httpServer.URL, tt.method, map[string]any{"name": "ask"}, meta)
+			message := decodeJSONRPC(t, resp)
+
+			if tt.missing == nil {
+				assert.Equal(t, http.StatusOK, resp.StatusCode)
+				assert.Equal(t, string(mcp.ResultTypeInputRequired), message["result"].(map[string]any)["resultType"])
+				return
+			}
+			require.Equal(t, http.StatusBadRequest, resp.StatusCode)
+			errDetails := message["error"].(map[string]any)
+			assert.Equal(t, float64(mcp.MISSING_REQUIRED_CLIENT_CAPABILITY), errDetails["code"])
+			assert.Equal(t, map[string]any{"requiredCapabilities": tt.missing}, errDetails["data"])
+		})
+	}
 }

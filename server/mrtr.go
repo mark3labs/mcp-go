@@ -234,6 +234,37 @@ func resolveMultiRoundTrip[T any](
 	}
 }
 
+// undeclaredInputError rejects input requests that need a capability the client
+// did not declare for this request. Protocol version 2026-07-28 forbids sending
+// them. Requests of earlier versions carry no capabilities and are not checked.
+func undeclaredInputError(ctx context.Context, id any, requests mcp.InputRequests) *requestError {
+	info := RequestProtocolInfoFromContext(ctx)
+	if info == nil || info.ClientCapabilities == nil {
+		return nil
+	}
+	declared := info.ClientCapabilities
+
+	missing := map[string]any{}
+	for _, request := range requests {
+		switch {
+		case request.Method == mcp.MethodElicitationCreate && declared.Elicitation == nil:
+			missing["elicitation"] = struct{}{}
+		case request.Method == mcp.MethodSamplingCreateMessage && declared.Sampling == nil:
+			missing["sampling"] = struct{}{}
+		case request.Method == mcp.MethodListRoots && declared.Roots == nil:
+			missing["roots"] = struct{}{}
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	details := mcp.JSONRPCErrorDetails{
+		Code: mcp.MISSING_REQUIRED_CLIENT_CAPABILITY,
+		Data: map[string]any{"requiredCapabilities": missing},
+	}
+	return &requestError{id: id, code: details.Code, err: details.AsError(), data: details.Data}
+}
+
 // fulfillInputRequests answers a handler's input requests by issuing the
 // server-initiated requests that protocol versions before 2026-07-28 used.
 func (s *MCPServer) fulfillInputRequests(

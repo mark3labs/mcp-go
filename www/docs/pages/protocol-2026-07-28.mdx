@@ -207,10 +207,10 @@ if err == nil && result.NeedsInput() {
 
 `WithMaxInputRoundTrips` has no effect in manual mode. Capabilities are derived
 from registered handlers, so a relay with none should declare what its own user
-can answer, with `client.WithClientCapabilities`; servers should not ask for
-input a client has not declared. Manual mode covers multi round-trip results
-only: on a connection that negotiated an earlier protocol version, the server
-sends its requests directly and they still need handlers.
+can answer, with `client.WithClientCapabilities`; an mcp-go server rejects a
+call that needs input the client has not declared. Manual mode covers multi
+round-trip results only: on a connection that negotiated an earlier protocol
+version, the server sends its requests directly and they still need handlers.
 
 A relay that serves several callers over one client can declare each caller's
 capabilities per request instead. Capabilities set with
