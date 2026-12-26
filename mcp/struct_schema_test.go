@@ -87,6 +87,42 @@ func TestSchemaFor_JSONSchemaEnumTagSpacing(t *testing.T) {
 	}
 }
 
+func TestSchemaFor_JSONNumberEnum(t *testing.T) {
+	type request struct {
+		Number  json.Number  `json:"number" jsonschema:"enum=9007199254740993,enum=-1.25e-1"`
+		Pointer *json.Number `json:"pointer" jsonschema:"enum=1,enum=2"`
+		Quoted  json.Number  `json:"quoted,string" jsonschema:"enum=1,enum=2"`
+		Text    string       `json:"text" jsonschema:"enum=1,enum=2"`
+	}
+
+	schema, err := schemaFor[request]()
+	require.NoError(t, err)
+	assert.Equal(t, []any{json.Number("9007199254740993"), json.Number("-1.25e-1")}, schema.Properties["number"].Enum)
+	assert.Equal(t, []any{json.Number("1"), json.Number("2")}, schema.Properties["pointer"].Enum)
+	assert.Equal(t, []any{"1", "2"}, schema.Properties["quoted"].Enum)
+	assert.Equal(t, []any{"1", "2"}, schema.Properties["text"].Enum)
+
+	raw, err := SchemaForRaw[request]()
+	require.NoError(t, err)
+	assert.Contains(t, string(raw), `"enum":[9007199254740993,-1.25e-1]`)
+
+	resolved, err := schema.Resolve(nil)
+	require.NoError(t, err)
+	payload := map[string]any{
+		"number":  int64(9007199254740993),
+		"pointer": 1,
+		"quoted":  "1",
+		"text":    "1",
+	}
+	assert.NoError(t, resolved.Validate(payload))
+	payload["number"] = -0.125
+	assert.NoError(t, resolved.Validate(payload))
+	payload["number"] = int64(9007199254740992)
+	assert.Error(t, resolved.Validate(payload))
+	payload["number"] = "9007199254740993"
+	assert.Error(t, resolved.Validate(payload))
+}
+
 func TestSchemaFor_UnsupportedJSONSchemaOptionReturnsError(t *testing.T) {
 	type request struct {
 		Name string `json:"name" jsonschema:"description=User name"`

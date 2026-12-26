@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -76,18 +77,34 @@ func (c *SchemaCache) WarmRaw(typeName string, schema json.RawMessage) {
 	c.schemas[typeName] = clone
 }
 
-// Get retrieves a cached schema by type name as a generic map. The second
-// return value reports whether the entry was present.
+// Get retrieves a cached schema by type name as a generic map, with numeric
+// values preserved as json.Number. The second return value reports whether
+// the entry was present and could be decoded.
 func (c *SchemaCache) Get(typeName string) (map[string]any, bool) {
 	raw, ok := c.GetRaw(typeName)
 	if !ok {
 		return nil, false
 	}
-	out := make(map[string]any)
-	if err := json.Unmarshal(raw, &out); err != nil {
+	return schemaMap(raw)
+}
+
+func schemaMap(raw json.RawMessage) (map[string]any, bool) {
+	if !json.Valid(raw) {
 		return nil, false
 	}
-	return out, true
+
+	switch string(bytes.TrimSpace(raw)) {
+	case "true":
+		return map[string]any{}, true
+	case "false":
+		return map[string]any{"not": map[string]any{}}, true
+	}
+
+	var schema map[string]any
+	if err := decodeSchemaWithNumbers(raw, &schema); err != nil {
+		return nil, false
+	}
+	return schema, true
 }
 
 // GetRaw retrieves a cached schema by type name as raw JSON. The returned
@@ -339,18 +356,16 @@ func structTypeKey(t reflect.Type, seen map[reflect.Type]int) string {
 }
 
 // SchemaFor returns the JSON schema generated for the Go type T, formatted as
-// a generic map suitable for [SchemaCache.Warm]. It returns nil if reflection
-// or marshalling fails. Use [SchemaForRaw] when an error is desired.
+// a generic map suitable for [SchemaCache.Warm]. Numeric values are preserved
+// as json.Number. It returns nil if reflection or marshalling fails. Use
+// [SchemaForRaw] when an error or the original boolean schema is desired.
 func SchemaFor[T any]() map[string]any {
 	raw, err := SchemaForRaw[T]()
 	if err != nil {
 		return nil
 	}
-	out := make(map[string]any)
-	if err := json.Unmarshal(raw, &out); err != nil {
-		return nil
-	}
-	return out
+	schema, _ := schemaMap(raw)
+	return schema
 }
 
 // SchemaForRaw returns the JSON schema generated for the Go type T as raw
@@ -434,6 +449,7 @@ func WithCachedInputSchemaKey[T any](cache *SchemaCache, key string) ToolOption 
 // only on the tool's output copy. This adjustment does not follow $ref in
 // caller-supplied schemas. A definition can be shared by multiple Go types
 // with different required fields.
+// Numeric schema values are preserved as [json.Number].
 func WithCachedOutputSchema[T any](cache *SchemaCache) ToolOption {
 	return WithCachedOutputSchemaKey[T](cache, TypeKey[T]())
 }
@@ -464,6 +480,6 @@ func WithCachedOutputSchemaKey[T any](cache *SchemaCache, key string) ToolOption
 				cache.WarmRaw(key, fresh)
 			}
 		}
-		setOutputSchema[T](t, raw)
+		setGeneratedOutputSchema[T](t, raw)
 	}
 }
