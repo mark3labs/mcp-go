@@ -193,6 +193,11 @@ type StreamableHTTP struct {
 	listenSession   string
 	listenCancel    context.CancelFunc
 	listenCancelGen int
+	// handlerCancel ends the handlers of the requests received on the GET
+	// stream of handlerSession. They outlive the stream's connections, but not
+	// the session.
+	handlerSession string
+	handlerCancel  context.CancelFunc
 
 	initialized     chan struct{}
 	initializedOnce sync.Once
@@ -519,6 +524,9 @@ func (c *StreamableHTTP) endSession(sessionID string) {
 	defer c.sessionMu.Unlock()
 	if c.sessionID.CompareAndSwap(sessionID, "") && c.sessionEnded == nil {
 		c.sessionEnded = make(chan struct{})
+		if c.handlerCancel != nil && c.handlerSession == sessionID {
+			c.handlerCancel()
+		}
 	}
 }
 
@@ -550,6 +558,9 @@ func (c *StreamableHTTP) markSessionStarted(request JSONRPCRequest, response *JS
 	}
 	if c.listenCancel != nil && c.listenSession != session {
 		c.listenCancel()
+	}
+	if c.handlerCancel != nil && c.handlerSession != session {
+		c.handlerCancel()
 	}
 }
 
@@ -596,6 +607,22 @@ func (c *StreamableHTTP) listenDone(gen int) {
 	c.listenSession = ""
 	c.listenCancel = nil
 	c.listenCancelGen = 0
+}
+
+// receivedOnKey is the context key for the session a server request came from.
+type receivedOnKey struct{}
+
+// handlerContext returns the context for the handlers of the requests received
+// on session's GET stream. It ends with the session, or when cancel is called.
+func (c *StreamableHTTP) handlerContext(ctx context.Context, session string, gen int) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(context.WithValue(ctx, receivedOnKey{}, session))
+	c.sessionMu.Lock()
+	defer c.sessionMu.Unlock()
+	if c.listenerSlotCurrent(gen) {
+		c.handlerSession = session
+		c.handlerCancel = cancel
+	}
+	return ctx, cancel
 }
 
 // negotiatedProtocolVersion returns the protocol version in effect, or "" when
@@ -1055,6 +1082,8 @@ func isJSONRPCErrorBody(body []byte) bool {
 type sendHTTPOptions struct {
 	startsSession       bool
 	allowModernNotFound bool
+	// onSession, if set, is the only session the request may go out on.
+	onSession *string
 }
 
 // sendHTTP sends an HTTP request to the server. Once the session has ended,
@@ -1068,7 +1097,7 @@ func (c *StreamableHTTP) sendHTTP(
 	opts sendHTTPOptions,
 ) (resp *http.Response, err error) {
 	sessionID, ended := c.currentSession()
-	if ended && !opts.startsSession {
+	if ended && !opts.startsSession || opts.onSession != nil && *opts.onSession != sessionID {
 		return nil, ErrSessionTerminated
 	}
 
@@ -1558,11 +1587,6 @@ func (c *StreamableHTTP) listenForever(ctx context.Context, gen int) {
 	// when the connection drops, so its handler runs until the session ends.
 	var handlerCtx context.Context
 	cancelHandlers := func() {}
-	resetHandlers := func() {
-		cancelHandlers()
-		handlerCtx, cancelHandlers = context.WithCancel(ctx)
-	}
-	resetHandlers()
 	defer func() { cancelHandlers() }()
 	handlerSession := ""
 	for {
@@ -1580,8 +1604,9 @@ func (c *StreamableHTTP) listenForever(ctx context.Context, gen int) {
 			cancelConn()
 			return
 		}
-		if session != handlerSession {
-			resetHandlers()
+		if handlerCtx == nil || handlerCtx.Err() != nil || session != handlerSession {
+			cancelHandlers()
+			handlerCtx, cancelHandlers = c.handlerContext(ctx, session, gen)
 			handlerSession = session
 		}
 		opened, err := c.createGETConnectionToServer(connCtx, handlerCtx)
@@ -1589,7 +1614,7 @@ func (c *StreamableHTTP) listenForever(ctx context.Context, gen int) {
 		moved := connCtx.Err() != nil
 		cancelConn()
 		if moved || errors.Is(err, ErrSessionTerminated) {
-			resetHandlers()
+			cancelHandlers()
 		}
 		if opened {
 			openedOn = session
@@ -1829,9 +1854,14 @@ func (c *StreamableHTTP) sendResponseToServer(ctx context.Context, response *JSO
 		return
 	}
 
+	// The next session did not send the request, so it must not get the answer.
+	opts := sendHTTPOptions{}
+	if session, ok := ctx.Value(receivedOnKey{}).(string); ok {
+		opts.onSession = &session
+	}
 	ctx, cancel := c.contextAwareOfClientClose(ctx)
 
-	resp, err := c.sendHTTP(ctx, http.MethodPost, bytes.NewReader(responseBody), "application/json, text/event-stream", nil, sendHTTPOptions{})
+	resp, err := c.sendHTTP(ctx, http.MethodPost, bytes.NewReader(responseBody), "application/json, text/event-stream", nil, opts)
 	if err != nil {
 		cancel()
 		c.logger.Error("failed to send response to server", "err", err)
