@@ -258,11 +258,6 @@ func (r CallToolRequest) RequireString(key string) (string, error) {
 	return "", fmt.Errorf("required argument %q not found", key)
 }
 
-// rawIntArgument parses an exact int from RawArguments if it still matches value.
-func (r CallToolRequest) rawIntArgument(key string, value float64) (int, bool) {
-	return parseRawInt(r.rawArgument(key), value)
-}
-
 func (r CallToolRequest) rawArgument(key string) json.RawMessage {
 	if len(r.Params.RawArguments) == 0 {
 		return nil
@@ -282,21 +277,30 @@ func (r CallToolRequest) rawArgumentSlice(key string) []json.RawMessage {
 	return items
 }
 
-func parseRawInt(rawVal json.RawMessage, value float64) (int, bool) {
+// floatArgumentToInt uses raw JSON only when it still matches the decoded value.
+// In particular, a raw number below MinInt can round up to MinInt in float64.
+func floatArgumentToInt(rawVal json.RawMessage, value float64) (int, bool) {
 	s := strings.TrimSpace(string(rawVal))
 	if i, err := strconv.Atoi(s); err == nil {
-		return i, float64(i) == value
+		if float64(i) == value {
+			return i, true
+		}
+		return floatToInt(value)
 	}
-	if len(s) > 64 || !strings.ContainsAny(s, ".eE") {
-		return 0, false
+	atMin := value == float64(math.MinInt)
+	if !atMin && (len(s) > 64 || !strings.ContainsAny(s, ".eE")) {
+		return floatToInt(value)
 	}
 	f, err := strconv.ParseFloat(s, 64)
 	if err != nil || f != value || (f > -1 && f < 1) || f < float64(math.MinInt) || f > float64(math.MaxInt) {
-		return 0, false
+		return floatToInt(value)
+	}
+	if atMin {
+		return parseNegativeIntegerPart(s)
 	}
 	rat, ok := new(big.Rat).SetString(s)
 	if !ok || !rat.IsInt() {
-		return 0, false
+		return floatToInt(value)
 	}
 	i, err := strconv.Atoi(rat.Num().String())
 	if err != nil {
@@ -305,13 +309,52 @@ func parseRawInt(rawVal json.RawMessage, value float64) (int, bool) {
 	return i, true
 }
 
+// parseNegativeIntegerPart truncates a valid negative JSON number toward zero.
+// Only the significant integer digits are copied, even for long fractions.
+func parseNegativeIntegerPart(s string) (int, bool) {
+	const maxIntDigits = 19 // The largest signed 64-bit magnitude has 19 digits.
+	mantissa := s[1:]
+	exponent := 0
+	if i := strings.IndexAny(mantissa, "eE"); i >= 0 {
+		var err error
+		exponent, err = strconv.Atoi(mantissa[i+1:])
+		if err != nil {
+			return 0, false
+		}
+		mantissa = mantissa[:i]
+	}
+
+	whole, fraction, _ := strings.Cut(mantissa, ".")
+	whole = strings.TrimLeft(whole, "0")
+	digitsBeforePoint := len(whole)
+	if whole == "" {
+		significant := strings.TrimLeft(fraction, "0")
+		digitsBeforePoint = len(significant) - len(fraction)
+		fraction = significant
+	}
+	if exponent < 1-digitsBeforePoint || exponent > maxIntDigits-digitsBeforePoint {
+		return 0, false
+	}
+	digits := digitsBeforePoint + exponent
+	var integer [1 + maxIntDigits]byte
+	integer[0] = '-'
+	dst := integer[1 : 1+digits]
+	written := copy(dst, whole)
+	written += copy(dst[written:], fraction)
+	for i := written; i < len(dst); i++ {
+		dst[i] = '0'
+	}
+	n, err := strconv.Atoi(string(integer[:1+digits]))
+	return n, err == nil
+}
+
 // floatToInt converts a float argument the way int(v) does, truncating
 // toward zero, but reports false for values int cannot hold. Converting
 // those directly is implementation-defined in Go: on amd64 a count of 1e30
 // from a client silently became math.MinInt instead of an error or the
 // caller's default. The upper bound is exclusive because float64(math.MaxInt)
 // rounds up to 2^63, which no int holds; exact raw JSON integers at the
-// boundary still arrive through parseRawInt before this is consulted.
+// boundary still arrive through floatArgumentToInt before this is consulted.
 func floatToInt(v float64) (int, bool) {
 	if math.IsNaN(v) || math.IsInf(v, 0) {
 		return 0, false
@@ -331,10 +374,7 @@ func (r CallToolRequest) GetInt(key string, defaultValue int) int {
 		case int:
 			return v
 		case float64:
-			if i, ok := r.rawIntArgument(key, v); ok {
-				return i
-			}
-			if i, ok := floatToInt(v); ok {
+			if i, ok := floatArgumentToInt(r.rawArgument(key), v); ok {
 				return i
 			}
 		case string:
@@ -354,10 +394,7 @@ func (r CallToolRequest) RequireInt(key string) (int, error) {
 		case int:
 			return v, nil
 		case float64:
-			if i, ok := r.rawIntArgument(key, v); ok {
-				return i, nil
-			}
-			if i, ok := floatToInt(v); ok {
+			if i, ok := floatArgumentToInt(r.rawArgument(key), v); ok {
 				return i, nil
 			}
 			return 0, fmt.Errorf("argument %q cannot be converted to int", key)
@@ -515,13 +552,11 @@ func (r CallToolRequest) GetIntSlice(key string, defaultValue []int) []int {
 				case int:
 					result = append(result, num)
 				case float64:
+					var raw json.RawMessage
 					if i < len(rawItems) {
-						if exact, ok := parseRawInt(rawItems[i], num); ok {
-							result = append(result, exact)
-							continue
-						}
+						raw = rawItems[i]
 					}
-					if converted, ok := floatToInt(num); ok {
+					if converted, ok := floatArgumentToInt(raw, num); ok {
 						result = append(result, converted)
 					}
 				case string:
@@ -552,13 +587,11 @@ func (r CallToolRequest) RequireIntSlice(key string) ([]int, error) {
 				case int:
 					result = append(result, num)
 				case float64:
+					var raw json.RawMessage
 					if i < len(rawItems) {
-						if exact, ok := parseRawInt(rawItems[i], num); ok {
-							result = append(result, exact)
-							continue
-						}
+						raw = rawItems[i]
 					}
-					converted, ok := floatToInt(num)
+					converted, ok := floatArgumentToInt(raw, num)
 					if !ok {
 						return nil, fmt.Errorf("item %d in argument %q cannot be converted to int", i, key)
 					}
