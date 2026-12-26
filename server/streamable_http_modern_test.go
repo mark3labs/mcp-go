@@ -566,6 +566,7 @@ type listenMessage struct {
 	Method string `json:"method"`
 	Params struct {
 		Meta map[string]any `json:"_meta"`
+		URI  any            `json:"uri"`
 	} `json:"params"`
 }
 
@@ -692,22 +693,54 @@ func TestModernProtocol_ListenStreamReceivesListChanged(t *testing.T) {
 	})
 }
 
+func TestModernProtocol_ListenStreamReceivesResourceUpdates(t *testing.T) {
+	mcpServer := NewMCPServer("modern-test", "1.0.0", WithResourceCapabilities(true, true))
+	httpServer := httptest.NewServer(NewStreamableHTTPServer(mcpServer))
+	defer httpServer.Close()
+
+	const uri = "file:///reports/today"
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	stream := openListenStream(ctx, t, httpServer.URL, 7, map[string]any{
+		"resourceSubscriptions": []string{uri},
+		"resourcesListChanged":  true,
+	})
+	require.Equal(t, mcp.MethodNotificationSubscriptionsAcknowledged, nextListenMessage(t, stream).Method)
+
+	// Any unwanted update would arrive before the subscribed one.
+	mcpServer.SendNotificationToAllClients(mcp.MethodNotificationResourceUpdated, map[string]any{"uri": "file:///reports/yesterday"})
+	mcpServer.SendNotificationToAllClients(mcp.MethodNotificationResourceUpdated, nil)
+	mcpServer.SendNotificationToAllClients(mcp.MethodNotificationResourceUpdated, map[string]any{"uri": 42})
+	mcpServer.SendNotificationToAllClients(mcp.MethodNotificationResourceUpdated, map[string]any{"uri": uri})
+	mcpServer.SendNotificationToAllClients(mcp.MethodNotificationResourcesListChanged, nil)
+
+	update := nextListenMessage(t, stream)
+	require.Equal(t, mcp.MethodNotificationResourceUpdated, update.Method)
+	assert.Equal(t, uri, update.Params.URI)
+	assert.Equal(t, float64(7), update.Params.Meta[mcp.MetaKeySubscriptionID])
+	changed := nextListenMessage(t, stream)
+	assert.Equal(t, mcp.MethodNotificationResourcesListChanged, changed.Method)
+	assert.Equal(t, float64(7), changed.Params.Meta[mcp.MetaKeySubscriptionID])
+}
+
 // A listen stream's session receives no broadcast before subscriptions/listen
 // has recorded what the client asked for, nor after it is cleared.
 func TestStreamableHTTPSessionListenStreamIsFilteredThroughout(t *testing.T) {
 	session := newStreamableHttpSession("", nil, nil, nil, nil, new(atomic.Int64))
-	assert.True(t, subscriptionAllowsNotification(session, mcp.MethodNotificationToolsListChanged),
+	toolsChanged := mcp.Notification{Method: mcp.MethodNotificationToolsListChanged}
+	promptsChanged := mcp.Notification{Method: mcp.MethodNotificationPromptsListChanged}
+	assert.True(t, subscriptionAllowsNotification(session, toolsChanged),
 		"a session that serves no subscription stream is unfiltered")
 
 	session.serveSubscriptionStream()
-	assert.False(t, subscriptionAllowsNotification(session, mcp.MethodNotificationToolsListChanged))
+	assert.False(t, subscriptionAllowsNotification(session, toolsChanged))
 
 	session.SetSubscriptionFilter(mcp.SubscriptionFilter{ToolsListChanged: true})
-	assert.True(t, subscriptionAllowsNotification(session, mcp.MethodNotificationToolsListChanged))
-	assert.False(t, subscriptionAllowsNotification(session, mcp.MethodNotificationPromptsListChanged))
+	assert.True(t, subscriptionAllowsNotification(session, toolsChanged))
+	assert.False(t, subscriptionAllowsNotification(session, promptsChanged))
 
 	session.SetSubscriptionFilter(mcp.SubscriptionFilter{})
-	assert.False(t, subscriptionAllowsNotification(session, mcp.MethodNotificationToolsListChanged))
+	assert.False(t, subscriptionAllowsNotification(session, toolsChanged))
 }
 
 // A subscriptions/listen sent as a notification has no ID to tag the stream

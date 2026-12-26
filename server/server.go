@@ -290,6 +290,11 @@ type MCPServer struct {
 	toolResultSizeLimit          int
 	sessions                     sync.Map
 	listenSessions               sync.Map // see registerListenSession
+	subscriptionsMu              sync.RWMutex
+	subscriptions                map[subscriptionKey][]*listenRegistration
+	resolvingSubscriptions       map[*listenRegistration]pendingSubscription
+	sessionGenerations           map[string]uint64
+	lastSessionGeneration        uint64
 	hooks                        *Hooks
 	taskHooks                    *TaskHooks
 	tasks                        map[string]*taskEntry
@@ -816,6 +821,9 @@ func NewMCPServer(
 		name:                       name,
 		version:                    version,
 		notificationHandlers:       make(map[string]NotificationHandlerFunc),
+		subscriptions:              make(map[subscriptionKey][]*listenRegistration),
+		resolvingSubscriptions:     make(map[*listenRegistration]pendingSubscription),
+		sessionGenerations:         make(map[string]uint64),
 		tasks:                      make(map[string]*taskEntry),
 		expiredTasks:               make(map[string]time.Time),
 		promptCompletionProvider:   &DefaultPromptCompletionProvider{},
@@ -3419,12 +3427,11 @@ func (s *MCPServer) sendTaskStatusNotification(entry *taskEntry, task mcp.Task) 
 	}
 	// Resolve the destination once. Even if Listen returns after this lookup,
 	// the selected queue belongs to the original listener.
-	value, _ := s.sessions.Load(entry.sessionID)
-	session, ok := value.(ClientSession)
-	if !ok || !session.Initialized() {
+	target, err := s.loadNotificationTarget(entry.sessionID)
+	if err != nil {
 		return
 	}
-	if listener, _ := session.(*stdioListener); listener != entry.stdioOwner {
+	if listener, _ := target.session.(*stdioListener); listener != entry.stdioOwner {
 		return
 	}
 
@@ -3447,7 +3454,7 @@ func (s *MCPServer) sendTaskStatusNotification(entry *taskEntry, task mcp.Task) 
 		taskMap["pollInterval"] = *task.PollInterval
 	}
 
-	_ = s.sendSessionNotification(session, mcp.MethodNotificationTasksStatus, taskMap)
+	_ = s.sendSessionNotification(target, mcp.MethodNotificationTasksStatus, taskMap)
 }
 
 // getSessionID extracts the session ID from the context.

@@ -1,9 +1,12 @@
 package server
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"reflect"
+	"slices"
 
 	"github.com/mark3labs/mcp-go/mcp"
 )
@@ -50,6 +53,7 @@ type SessionWithSubscriptionFilter interface {
 type sessionWithOwnedSubscriptionFilter interface {
 	SessionWithSubscriptionFilter
 	activateSubscription(ctx context.Context, id any, filter mcp.SubscriptionFilter, acknowledge func() error) (func(), error)
+	subscriptionNotification(mcp.JSONRPCNotification) (mcp.JSONRPCNotification, bool)
 }
 
 // handleSubscriptionsListen serves the subscriptions/listen RPC introduced in
@@ -85,16 +89,17 @@ func (s *MCPServer) handleSubscriptionsListen(
 
 	allowed := s.allowedSubscriptions(request.Params.Notifications)
 
-	// Record the filter so notification fan-out can honour the opt-in.
 	owned, ownsFilter := session.(sessionWithOwnedSubscriptionFilter)
-	if filtered, ok := session.(SessionWithSubscriptionFilter); ok && !ownsFilter {
-		filtered.SetSubscriptionFilter(allowed)
-		defer filtered.SetSubscriptionFilter(mcp.SubscriptionFilter{})
+	filtered, hasFilter := session.(SessionWithSubscriptionFilter)
+	var registration *listenRegistration
+	if !ownsFilter && (hasFilter || len(allowed.ResourceSubscriptions) > 0) {
+		registration = &listenRegistration{id: id, filter: allowed, done: ctx.Done()}
+		registration.filter.ResourceSubscriptions = slices.Clone(allowed.ResourceSubscriptions)
+		untrack := s.trackSubscription(session, registration)
+		defer untrack()
 	}
 
-	// Resource subscriptions are expressed through the existing per-session
-	// subscription store, so notifications/resources/updated fan-out is
-	// unchanged.
+	// Also register the URIs with sessions that maintain a resource subscription store.
 	if subs, ok := session.(SessionWithResourceSubscriptions); ok {
 		// Track what actually took effect, and arm the cleanup before
 		// subscribing: a failure partway through the list must not leave the
@@ -123,6 +128,11 @@ func (s *MCPServer) handleSubscriptionsListen(
 		}
 	}
 
+	if hasFilter && !ownsFilter {
+		filtered.SetSubscriptionFilter(allowed)
+		defer filtered.SetSubscriptionFilter(mcp.SubscriptionFilter{})
+	}
+
 	// Acknowledge the subscription so the client learns which of its requested
 	// notification types were actually established. Every message on the
 	// stream, including this one, is tagged with the subscription ID so the
@@ -137,12 +147,16 @@ func (s *MCPServer) handleSubscriptionsListen(
 			},
 		},
 	}
-	acknowledge := func() error { return s.sendNotificationToSpecificClient(session, ack) }
+	acknowledge := func() error {
+		return s.sendNotificationToSpecificClient(notificationTarget{session: session}, ack)
+	}
 	var ackErr error
 	if ownsFilter {
 		var clear func()
 		clear, ackErr = owned.activateSubscription(ctx, id, allowed, acknowledge)
 		defer clear()
+	} else if registration != nil {
+		ackErr = s.activateSubscription(ctx, session, registration, ack)
 	} else {
 		ackErr = acknowledge()
 	}
@@ -164,6 +178,210 @@ func (s *MCPServer) handleSubscriptionsListen(
 	meta := result.EnsureResultMeta()
 	meta.SetSubscriptionID(id)
 	return result, nil
+}
+
+// Session IDs can be reused before the previous listen request returns.
+type subscriptionKey struct {
+	session    ClientSession
+	id         string
+	ch         chan<- mcp.JSONRPCNotification
+	generation uint64
+}
+
+// pendingSubscription covers only sessions already registered when the
+// listen started. Once SessionID returns we can narrow it to one registration.
+type pendingSubscription struct {
+	session    ClientSession
+	generation uint64
+	id         string
+}
+
+func (p pendingSubscription) matches(key subscriptionKey, session ClientSession) bool {
+	if p.session == nil {
+		return key.id == p.id && key.generation == p.generation
+	}
+	// SessionID itself can re-enter delivery. Exclude registrations created
+	// after this listen started before comparing the session values.
+	return key.generation <= p.generation && sameSessionValue(reflect.ValueOf(session), reflect.ValueOf(p.session))
+}
+
+// canKeyBySession excludes values that cannot be compared or retrieved from
+// a map using their own key, such as structs containing NaN.
+func canKeyBySession(session ClientSession) bool {
+	v := reflect.ValueOf(session)
+	return v.Comparable() && v.Equal(v)
+}
+
+// A custom session exposes only one filter, but each listen request has its
+// own acknowledgement and ID. A nil channel means it is still registering.
+type listenRegistration struct {
+	id     any
+	filter mcp.SubscriptionFilter
+	done   <-chan struct{}
+	ch     chan<- mcp.JSONRPCNotification
+}
+
+// trackSubscription keeps pending requests visible so broadcasts cannot
+// fall back to unfiltered legacy delivery while registration is in progress.
+func (s *MCPServer) trackSubscription(session ClientSession, sub *listenRegistration) func() {
+	key := subscriptionKey{session: session}
+	if !canKeyBySession(session) {
+		// Both callbacks can broadcast or replace the registered session.
+		s.subscriptionsMu.Lock()
+		start := s.lastSessionGeneration
+		s.resolvingSubscriptions[sub] = pendingSubscription{session: session, generation: start}
+		s.subscriptionsMu.Unlock()
+		defer func() {
+			s.subscriptionsMu.Lock()
+			delete(s.resolvingSubscriptions, sub)
+			s.subscriptionsMu.Unlock()
+		}()
+		id := session.SessionID()
+		s.subscriptionsMu.Lock()
+		generation := s.sessionGenerations[id]
+		if generation > start {
+			// The ID was reused inside SessionID. This request belongs to the old session.
+			generation = 0
+		}
+		s.resolvingSubscriptions[sub] = pendingSubscription{id: id, generation: generation}
+		s.subscriptionsMu.Unlock()
+		key = subscriptionKey{id: id, ch: session.NotificationChannel(), generation: generation}
+	}
+
+	s.subscriptionsMu.Lock()
+	s.subscriptions[key] = append(s.subscriptions[key], sub)
+	s.subscriptionsMu.Unlock()
+
+	return func() {
+		s.subscriptionsMu.Lock()
+		defer s.subscriptionsMu.Unlock()
+		subs := s.subscriptions[key]
+		if len(subs) == 1 {
+			delete(s.subscriptions, key)
+		} else {
+			i := slices.Index(subs, sub)
+			s.subscriptions[key] = slices.Delete(subs, i, i+1)
+		}
+	}
+}
+
+// subscriptionsFor prefers an acknowledged listener over an in-flight lookup
+// for the same session. The caller must hold subscriptionsMu.
+func (s *MCPServer) subscriptionsFor(key subscriptionKey, session ClientSession) []*listenRegistration {
+	if subs := s.subscriptions[key]; len(subs) > 0 || key.session != nil {
+		return subs
+	}
+	for sub, pending := range s.resolvingSubscriptions {
+		if pending.matches(key, session) {
+			return []*listenRegistration{sub}
+		}
+	}
+	return nil
+}
+
+// sameSessionValue checks for a possible match while SessionID is unknown.
+// Compare references without reading mutable contents.
+func sameSessionValue(a, b reflect.Value) bool {
+	if a.Type() != b.Type() {
+		return false
+	}
+	switch a.Kind() {
+	case reflect.Interface:
+		if a.IsNil() || b.IsNil() {
+			return a.IsNil() && b.IsNil()
+		}
+		return sameSessionValue(a.Elem(), b.Elem())
+	case reflect.Struct:
+		for i := range a.NumField() {
+			if !sameSessionValue(a.Field(i), b.Field(i)) {
+				return false
+			}
+		}
+	case reflect.Array:
+		for i := range a.Len() {
+			if !sameSessionValue(a.Index(i), b.Index(i)) {
+				return false
+			}
+		}
+	case reflect.Slice:
+		return a.Pointer() == b.Pointer() && a.Len() == b.Len() && a.Cap() == b.Cap()
+	case reflect.Map:
+		return a.Pointer() == b.Pointer()
+	case reflect.Func:
+		// A code pointer cannot distinguish closures with different captures.
+		return a.IsNil() == b.IsNil()
+	case reflect.Float32, reflect.Float64:
+		return cmp.Compare(a.Float(), b.Float()) == 0
+	case reflect.Complex64, reflect.Complex128:
+		x, y := a.Complex(), b.Complex()
+		return cmp.Compare(real(x), real(y)) == 0 && cmp.Compare(imag(x), imag(y)) == 0
+	default:
+		return a.Equal(b)
+	}
+	return true
+}
+
+func (s *MCPServer) activateSubscription(ctx context.Context, session ClientSession, sub *listenRegistration, ack mcp.JSONRPCNotification) error {
+	// Resolve the channel before locking: a session callback can broadcast.
+	sessionID, ch := session.SessionID(), notificationChannel(session)
+	s.subscriptionsMu.Lock()
+	defer s.subscriptionsMu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := s.enqueueNotification(sessionID, ch, ack); err != nil {
+		return err
+	}
+	sub.ch = ch
+	return nil
+}
+
+// sendCustomSubscriptionNotification serializes delivery with the acknowledgement.
+// Custom session callbacks must run outside the lock because they can broadcast.
+func (s *MCPServer) sendCustomSubscriptionNotification(target notificationTarget, notification mcp.JSONRPCNotification) error {
+	session := target.session
+	id := session.SessionID()
+	key := subscriptionKey{session: session}
+	if !canKeyBySession(session) {
+		key = subscriptionKey{id: id, ch: session.NotificationChannel(), generation: target.generation}
+	}
+	var fallback chan<- mcp.JSONRPCNotification
+	s.subscriptionsMu.RLock()
+	subs := s.subscriptionsFor(key, session)
+	if len(subs) == 0 {
+		s.subscriptionsMu.RUnlock()
+		if !subscriptionAllowsNotification(session, notification.Notification) {
+			return nil
+		}
+		fallback = notificationChannel(session)
+		s.subscriptionsMu.RLock()
+		subs = s.subscriptionsFor(key, session)
+	}
+	defer s.subscriptionsMu.RUnlock()
+
+	// A listen request may have activated while the callbacks ran. Only
+	// enqueue an untagged notification if the session is still untracked.
+	if len(subs) == 0 {
+		if target.generation != 0 && s.sessionGenerations[id] != target.generation {
+			return nil
+		}
+		return s.enqueueNotification(id, fallback, notification)
+	}
+	var err error
+	for _, sub := range subs {
+		if sub.ch == nil || !subscriptionFilterAllowsNotification(sub.filter, notification.Notification) {
+			continue
+		}
+		select {
+		case <-sub.done:
+			continue
+		default:
+			if sendErr := s.enqueueNotification(id, sub.ch, tagSubscription(notification, sub.id)); sendErr != nil {
+				err = sendErr
+			}
+		}
+	}
+	return err
 }
 
 // registerListenSession makes a session serving a subscriptions/listen stream
@@ -204,11 +422,11 @@ func (s *MCPServer) allowedSubscriptions(want mcp.SubscriptionFilter) mcp.Subscr
 }
 
 // subscriptionAllowsNotification reports whether a session that opted in
-// through subscriptions/listen should receive the given notification method.
+// through subscriptions/listen should receive the given notification.
 //
 // Sessions that never opened a subscription stream are unaffected: they are
 // legacy sessions, where notifications are not opt-in.
-func subscriptionAllowsNotification(session ClientSession, method string) bool {
+func subscriptionAllowsNotification(session ClientSession, notification mcp.Notification) bool {
 	filtered, ok := session.(SessionWithSubscriptionFilter)
 	if !ok {
 		return true
@@ -217,17 +435,20 @@ func subscriptionAllowsNotification(session ClientSession, method string) bool {
 	if !active {
 		return true
 	}
-	return subscriptionFilterAllowsNotification(filter, method)
+	return subscriptionFilterAllowsNotification(filter, notification)
 }
 
-func subscriptionFilterAllowsNotification(filter mcp.SubscriptionFilter, method string) bool {
-	switch method {
+func subscriptionFilterAllowsNotification(filter mcp.SubscriptionFilter, notification mcp.Notification) bool {
+	switch notification.Method {
 	case mcp.MethodNotificationToolsListChanged:
 		return filter.ToolsListChanged
 	case mcp.MethodNotificationPromptsListChanged:
 		return filter.PromptsListChanged
 	case mcp.MethodNotificationResourcesListChanged:
 		return filter.ResourcesListChanged
+	case mcp.MethodNotificationResourceUpdated:
+		uri, ok := notification.Params.AdditionalFields["uri"].(string)
+		return ok && slices.Contains(filter.ResourceSubscriptions, uri)
 	default:
 		// Opt-in is absolute: a server MUST NOT deliver a notification type
 		// the client did not request. Anything outside the filter's
@@ -235,10 +456,6 @@ func subscriptionFilterAllowsNotification(filter mcp.SubscriptionFilter, method 
 		// therefore stays off the subscription stream. An extension that
 		// defines its own notifications negotiates them through its own
 		// capability and needs its own delivery path.
-		//
-		// notifications/resources/updated is unaffected: it is fanned out per
-		// subscribed URI through SessionWithResourceSubscriptions rather than
-		// broadcast.
 		return false
 	}
 }

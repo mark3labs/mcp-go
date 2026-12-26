@@ -36,7 +36,8 @@ func TestInProcessSession_SubscriptionFilter(t *testing.T) {
 	session := NewInProcessSession("subscription-test", nil)
 	_, active := session.SubscriptionFilter()
 	require.False(t, active)
-	require.True(t, subscriptionAllowsNotification(session, mcp.MethodNotificationToolsListChanged))
+	toolsChanged := mcp.Notification{Method: mcp.MethodNotificationToolsListChanged}
+	require.True(t, subscriptionAllowsNotification(session, toolsChanged))
 
 	filter := mcp.SubscriptionFilter{ResourceSubscriptions: []string{"file:///watched"}}
 	session.SetSubscriptionFilter(filter)
@@ -44,7 +45,7 @@ func TestInProcessSession_SubscriptionFilter(t *testing.T) {
 	got, active := session.SubscriptionFilter()
 	require.True(t, active, "a resource-only subscription is active")
 	require.Equal(t, []string{"file:///watched"}, got.ResourceSubscriptions)
-	require.False(t, subscriptionAllowsNotification(session, mcp.MethodNotificationToolsListChanged))
+	require.False(t, subscriptionAllowsNotification(session, toolsChanged))
 
 	got.ResourceSubscriptions[0] = "file:///snapshot-mutation"
 	got, _ = session.SubscriptionFilter()
@@ -182,6 +183,31 @@ func TestInProcessSession_TargetedListChanges(t *testing.T) {
 	second := <-session.ClientNotifications()
 	require.Equal(t, string(mcp.MethodNotificationProgress), second.Method)
 	require.NotContains(t, second.Params.Meta, mcp.MetaKeySubscriptionID)
+}
+
+func TestInProcessSession_TargetedResourceUpdates(t *testing.T) {
+	srv := NewMCPServer("targeted", "1.0")
+	session := NewInProcessSession("targeted", nil)
+	session.Initialize()
+	require.NoError(t, srv.RegisterSession(t.Context(), session))
+	const uri = "file:///watched"
+	clear := session.setOwnedSubscriptionFilter(t.Context(), "listen", mcp.SubscriptionFilter{ResourceSubscriptions: []string{uri}})
+
+	send := func(target string) {
+		t.Helper()
+		require.NoError(t, srv.SendNotificationToSpecificClient(session.SessionID(), mcp.MethodNotificationResourceUpdated, map[string]any{"uri": target}))
+	}
+	send("file:///other")
+	send(uri)
+	require.Len(t, session.ClientNotifications(), 1)
+	update := <-session.ClientNotifications()
+	assert.Equal(t, uri, update.Params.AdditionalFields["uri"])
+	assert.Equal(t, "listen", update.Params.Meta[mcp.MetaKeySubscriptionID])
+
+	clear()
+	send("file:///other")
+	require.Len(t, session.ClientNotifications(), 1)
+	assert.NotContains(t, (<-session.ClientNotifications()).Params.Meta, mcp.MetaKeySubscriptionID)
 }
 
 func TestInProcessSession_FailedAcknowledgementPreservesSubscription(t *testing.T) {

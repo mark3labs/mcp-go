@@ -161,7 +161,7 @@ func (s *InProcessSession) subscriptionNotification(notification mcp.JSONRPCNoti
 	if s.subscriptionFilter.IsEmpty() {
 		return notification, true
 	}
-	if !subscriptionFilterAllowsNotification(s.subscriptionFilter, notification.Method) {
+	if !subscriptionFilterAllowsNotification(s.subscriptionFilter, notification.Notification) {
 		return notification, false
 	}
 	if s.subscriptionID != nil {
