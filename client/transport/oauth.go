@@ -439,6 +439,22 @@ func (h *OAuthHandler) GetAuthorizationHeader(ctx context.Context) (string, erro
 	return fmt.Sprintf("%s %s", tokenType, token.AccessToken), nil
 }
 
+// authorizeRequest adds the Authorization header to req. Without a usable
+// token it leaves req as it is: the server may not need one for this request,
+// and its 401 response says where to get one (RFC 9728 §5.1), which is
+// needed before the first authorization.
+func (h *OAuthHandler) authorizeRequest(ctx context.Context, req *http.Request) error {
+	header, err := h.GetAuthorizationHeader(ctx)
+	if errors.Is(err, ErrOAuthAuthorizationRequired) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("failed to get authorization header: %w", err)
+	}
+	req.Header.Set("Authorization", header)
+	return nil
+}
+
 // getValidToken returns a valid token, refreshing if necessary
 func (h *OAuthHandler) getValidToken(ctx context.Context) (*Token, error) {
 	token, err := h.config.TokenStore.GetToken(ctx)
@@ -1078,7 +1094,8 @@ func (h *OAuthHandler) fetchServerMetadata(ctx context.Context) (metadataDiscove
 	// addressed resource — same scheme and host, and a path equal to or a
 	// segment-aware prefix of the addressed path (see resourceBindsToURL) —
 	// so servers mounted at /mcp that declare their origin as the resource
-	// keep working while a resource naming another server is rejected.
+	// keep working while a resource naming another server is rejected. That
+	// also goes for a server that advertises one of its well-known URLs.
 	if explicitMetadataURL {
 		if protectedResource.Resource == "" {
 			return metadataDiscoveryResult{}, fmt.Errorf(
@@ -1086,7 +1103,11 @@ func (h *OAuthHandler) fetchServerMetadata(ctx context.Context) (metadataDiscove
 				protectedResourceURL,
 			)
 		}
-		if !resourceIdentifiersEqual(protectedResource.Resource, baseURL) {
+		matches := resourceIdentifiersEqual(protectedResource.Resource, baseURL)
+		if !matches && isWellKnownProtectedResourceURL(protectedResourceURL, baseURL) {
+			matches = resourceBindsToURL(protectedResource.Resource, baseURL)
+		}
+		if !matches {
 			return metadataDiscoveryResult{}, fmt.Errorf(
 				"advertised protected resource metadata declares resource %q which does not match base URL %q",
 				protectedResource.Resource, baseURL,
@@ -1210,6 +1231,23 @@ func (h *OAuthHandler) fetchRootProtectedResource(ctx context.Context, baseURL, 
 		return nil
 	}
 	return &doc
+}
+
+// isWellKnownProtectedResourceURL reports whether metadataURL is one of the
+// two URLs where discovery looks for baseURL's protected resource metadata on
+// its own: at the path of the MCP endpoint, or at the root.
+func isWellKnownProtectedResourceURL(metadataURL, baseURL string) bool {
+	u, err := url.Parse(baseURL)
+	if err != nil {
+		return false
+	}
+	for _, path := range []string{strings.TrimSuffix(u.EscapedPath(), "/"), ""} {
+		wellKnown := u.Scheme + "://" + u.Host + "/.well-known/oauth-protected-resource" + path
+		if resourceIdentifiersEqual(metadataURL, wellKnown) {
+			return true
+		}
+	}
+	return false
 }
 
 // buildWellKnownURL constructs a well-known discovery URL by inserting the

@@ -290,20 +290,9 @@ func (c *SSE) start(ctx context.Context) error {
 
 	// Add OAuth authorization if configured
 	if c.oauthHandler != nil {
-		authHeader, err := c.oauthHandler.GetAuthorizationHeader(ctx)
-		if err != nil {
-			// If we get an authorization error, return a specific error that can be handled by the client
-			if errors.Is(err, ErrOAuthAuthorizationRequired) {
-				return &OAuthAuthorizationRequiredError{
-					Handler: c.oauthHandler,
-					AuthorizationRequiredError: AuthorizationRequiredError{
-						ResourceMetadataURL: "", // No response available in this code path
-					},
-				}
-			}
-			return fmt.Errorf("failed to get authorization header: %w", err)
+		if err := c.oauthHandler.authorizeRequest(ctx, req); err != nil {
+			return err
 		}
-		req.Header.Set("Authorization", authHeader)
 	}
 
 	resp, err := c.httpClient.Do(req)
@@ -671,20 +660,9 @@ func (c *SSE) SendRequest(
 
 	// Add OAuth authorization if configured
 	if c.oauthHandler != nil {
-		authHeader, err := c.oauthHandler.GetAuthorizationHeader(ctx)
-		if err != nil {
-			// If we get an authorization error, return a specific error that can be handled by the client
-			if errors.Is(err, ErrOAuthAuthorizationRequired) {
-				return nil, &OAuthAuthorizationRequiredError{
-					Handler: c.oauthHandler,
-					AuthorizationRequiredError: AuthorizationRequiredError{
-						ResourceMetadataURL: "", // No response available in this code path
-					},
-				}
-			}
-			return nil, fmt.Errorf("failed to get authorization header: %w", err)
+		if err := c.oauthHandler.authorizeRequest(ctx, req); err != nil {
+			return nil, err
 		}
-		req.Header.Set("Authorization", authHeader)
 	}
 
 	if c.headerFunc != nil {
@@ -970,20 +948,9 @@ func (c *SSE) SendNotification(ctx context.Context, notification mcp.JSONRPCNoti
 
 	// Add OAuth authorization if configured
 	if c.oauthHandler != nil {
-		authHeader, err := c.oauthHandler.GetAuthorizationHeader(ctx)
-		if err != nil {
-			// If we get an authorization error, return a specific error that can be handled by the client
-			if errors.Is(err, ErrOAuthAuthorizationRequired) {
-				return &OAuthAuthorizationRequiredError{
-					Handler: c.oauthHandler,
-					AuthorizationRequiredError: AuthorizationRequiredError{
-						ResourceMetadataURL: "", // No response available in this code path
-					},
-				}
-			}
-			return fmt.Errorf("failed to get authorization header: %w", err)
+		if err := c.oauthHandler.authorizeRequest(ctx, req); err != nil {
+			return err
 		}
-		req.Header.Set("Authorization", authHeader)
 	}
 
 	if c.headerFunc != nil {
