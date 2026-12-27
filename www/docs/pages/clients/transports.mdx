@@ -1190,11 +1190,8 @@ import (
     "github.com/mark3labs/mcp-go/client/transport"
 )
 
-func tracedClient() (*client.Client, error) {
-    inner, err := transport.NewStdio("my-server", nil)
-    if err != nil {
-        return nil, err
-    }
+func tracedClient() *client.Client {
+    inner := transport.NewStdio("my-server", nil)
 
     logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{
         Level: slog.LevelDebug,
@@ -1206,9 +1203,12 @@ func tracedClient() (*client.Client, error) {
         transport.WithLoggingPayloads(true), // include params/result bodies
     )
 
-    return client.NewClient(logged), nil
+    return client.NewClient(logged)
 }
 ```
+
+`client.GetStderr` and `client.GetEndpoint` also work on a logged client. To call
+other methods of the wrapped transport, keep a reference to `inner`.
 
 Each record carries the message direction, method name, request id and (for
 responses) the duration of the round-trip:

@@ -1324,6 +1324,18 @@ func (c *Client) GetTransport() transport.Interface {
 	return c.transport
 }
 
+// unwrapTransport returns the transport inside any wrappers, such as the one
+// transport.NewLogging returns.
+func unwrapTransport(t transport.Interface) transport.Interface {
+	for {
+		wrapper, ok := t.(interface{ Unwrap() transport.Interface })
+		if !ok {
+			return t
+		}
+		t = wrapper.Unwrap()
+	}
+}
+
 // GetServerCapabilities returns the server capabilities.
 func (c *Client) GetServerCapabilities() mcp.ServerCapabilities {
 	return c.serverCapabilities

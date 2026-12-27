@@ -107,6 +107,12 @@ func newLoggingTransport(inner Interface, logger *slog.Logger, opts ...LoggingOp
 	return lt
 }
 
+// Unwrap returns the wrapped transport, for access to methods that only it has,
+// such as [Stdio.Stderr].
+func (l *LoggingTransport) Unwrap() Interface {
+	return l.inner
+}
+
 // Start delegates to the wrapped transport.
 func (l *LoggingTransport) Start(ctx context.Context) error {
 	return l.inner.Start(ctx)
