@@ -952,32 +952,8 @@ func (c *StreamableHTTP) SendRequest(
 	// Check if we got an error response
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted {
 
-		// Handle unauthorized error
 		if resp.StatusCode == http.StatusUnauthorized {
-			// Extract discovered metadata URL per RFC9728
-			metadataURL := extractResourceMetadataURL(resp.Header.Values("WWW-Authenticate"))
-
-			// Feed discovered URL back to OAuthHandler so next auth attempt uses it.
-			// HandleUnauthorizedResponse applies RFC 9728 origin validation — a
-			// compromised resource advertising a cross-origin PRM URL is ignored.
-			if c.oauthHandler != nil {
-				c.oauthHandler.HandleUnauthorizedResponse(resp)
-			}
-
-			// If OAuth handler exists, return OAuth-specific error
-			if c.oauthHandler != nil {
-				return nil, &OAuthAuthorizationRequiredError{
-					Handler: c.oauthHandler,
-					AuthorizationRequiredError: AuthorizationRequiredError{
-						ResourceMetadataURL: metadataURL,
-					},
-				}
-			}
-
-			// No OAuth handler, return base authorization error
-			return nil, &AuthorizationRequiredError{
-				ResourceMetadataURL: metadataURL,
-			}
+			return nil, c.unauthorizedError(resp)
 		}
 
 		// Per the MCP spec's backwards compatibility section: if an initialize
@@ -1341,6 +1317,9 @@ func (c *StreamableHTTP) resumeSSE(ctx context.Context, cursor *sseCursor, handl
 	}
 	// Cancel before closing the body, as SendRequest does.
 	defer func() { cancel(); resp.Body.Close() }()
+	if resp.StatusCode == http.StatusUnauthorized {
+		return false, c.unauthorizedError(resp)
+	}
 	if resp.StatusCode != http.StatusOK {
 		return false, fmt.Errorf("unexpected status %d", resp.StatusCode)
 	}
@@ -1505,30 +1484,7 @@ func (c *StreamableHTTP) SendNotification(ctx context.Context, notification mcp.
 	case http.StatusOK, http.StatusAccepted, http.StatusNoContent:
 		return nil
 	case http.StatusUnauthorized:
-		// Extract discovered metadata URL per RFC9728
-		metadataURL := extractResourceMetadataURL(resp.Header.Values("WWW-Authenticate"))
-
-		// Feed discovered URL back to OAuthHandler so next auth attempt uses it.
-		// HandleUnauthorizedResponse applies RFC 9728 origin validation — a
-		// compromised resource advertising a cross-origin PRM URL is ignored.
-		if c.oauthHandler != nil {
-			c.oauthHandler.HandleUnauthorizedResponse(resp)
-		}
-
-		// If OAuth handler exists, return OAuth-specific error
-		if c.oauthHandler != nil {
-			return &OAuthAuthorizationRequiredError{
-				Handler: c.oauthHandler,
-				AuthorizationRequiredError: AuthorizationRequiredError{
-					ResourceMetadataURL: metadataURL,
-				},
-			}
-		}
-
-		// No OAuth handler, return base authorization error
-		return &AuthorizationRequiredError{
-			ResourceMetadataURL: metadataURL,
-		}
+		return c.unauthorizedError(resp)
 	default:
 		body := readErrorBody(resp.Body)
 		return fmt.Errorf(
@@ -1536,6 +1492,23 @@ func (c *StreamableHTTP) SendNotification(ctx context.Context, notification mcp.
 			resp.StatusCode,
 			body,
 		)
+	}
+}
+
+// unauthorizedError turns a 401 response into the matching authorization error
+// and passes the metadata URL it announces (RFC 9728) to the OAuth handler,
+// which ignores one from another origin.
+func (c *StreamableHTTP) unauthorizedError(resp *http.Response) error {
+	authErr := AuthorizationRequiredError{
+		ResourceMetadataURL: extractResourceMetadataURL(resp.Header.Values("WWW-Authenticate")),
+	}
+	if c.oauthHandler == nil {
+		return &authErr
+	}
+	c.oauthHandler.HandleUnauthorizedResponse(resp)
+	return &OAuthAuthorizationRequiredError{
+		Handler:                    c.oauthHandler,
+		AuthorizationRequiredError: authErr,
 	}
 }
 
@@ -1717,6 +1690,10 @@ func (c *StreamableHTTP) createGETConnectionToServer(ctx, handlerCtx context.Con
 	// Check if we got an error response
 	if resp.StatusCode == http.StatusMethodNotAllowed {
 		return false, ErrGetMethodNotAllowed
+	}
+
+	if resp.StatusCode == http.StatusUnauthorized {
+		return false, c.unauthorizedError(resp)
 	}
 
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted {

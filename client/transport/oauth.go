@@ -442,17 +442,37 @@ func (h *OAuthHandler) GetAuthorizationHeader(ctx context.Context) (string, erro
 // authorizeRequest adds the Authorization header to req. Without a usable
 // token it leaves req as it is: the server may not need one for this request,
 // and its 401 response says where to get one (RFC 9728 §5.1), which is
-// needed before the first authorization.
+// needed before the first authorization. A token that could not be refreshed
+// for now is an error, so that the request doesn't go out as anonymous.
 func (h *OAuthHandler) authorizeRequest(ctx context.Context, req *http.Request) error {
 	header, err := h.GetAuthorizationHeader(ctx)
-	if errors.Is(err, ErrOAuthAuthorizationRequired) {
+	var refreshErr *tokenRefreshError
+	switch {
+	case err == nil:
+		req.Header.Set("Authorization", header)
 		return nil
-	}
-	if err != nil {
+	case errors.As(err, &refreshErr):
+		return fmt.Errorf("%w: %w", &OAuthAuthorizationRequiredError{Handler: h}, err)
+	case errors.Is(err, ErrOAuthAuthorizationRequired):
+		return nil
+	default:
 		return fmt.Errorf("failed to get authorization header: %w", err)
 	}
-	req.Header.Set("Authorization", header)
-	return nil
+}
+
+// tokenRefreshError is a refresh that failed without the authorization server
+// refusing it, for example on a network error or a 5xx. It matches
+// ErrOAuthAuthorizationRequired.
+type tokenRefreshError struct {
+	cause error
+}
+
+func (e *tokenRefreshError) Error() string {
+	return fmt.Sprintf("failed to refresh the token: %v", e.cause)
+}
+
+func (e *tokenRefreshError) Unwrap() []error {
+	return []error{ErrOAuthAuthorizationRequired, e.cause}
 }
 
 // getValidToken returns a valid token, refreshing if necessary
@@ -496,13 +516,16 @@ func (h *OAuthHandler) getValidToken(ctx context.Context) (*Token, error) {
 			return nil, refresh.err
 		}
 		var oauthErr OAuthError
-		if !token.IsExpired() && token.AccessToken != "" && !errors.As(refresh.err, &oauthErr) {
+		if errors.As(refresh.err, &oauthErr) || errors.Is(refresh.err, ErrNoToken) {
+			return nil, ErrOAuthAuthorizationRequired
+		}
+		if !token.IsExpired() && token.AccessToken != "" {
 			if err := h.checkKnownTokenIssuer(token); err != nil {
 				return nil, err
 			}
 			return token, nil
 		}
-		return nil, ErrOAuthAuthorizationRequired
+		return nil, &tokenRefreshError{cause: refresh.err}
 	}
 	return refresh.token, nil
 }
