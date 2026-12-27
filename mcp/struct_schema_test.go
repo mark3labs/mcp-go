@@ -294,14 +294,19 @@ func TestSchemaFor_NilMaps(t *testing.T) {
 	compiled := compileRoundTripSchema(t, raw)
 
 	for name, value := range map[string]result{
-		"nil maps":        {},
-		"nested nil maps": {Nested: map[string]map[string]int{"a": nil}, Items: []item{{}}},
+		"nil maps": {},
+		"nested nil maps": {
+			Nested:  map[string]map[string]int{"a": nil},
+			Items:   []item{{}},
+			Pointer: new(map[string]string),
+		},
 		"filled maps": {
 			embedded: embedded{Promoted: map[string]int{"a": 1}},
 			Labels:   map[string]string{"a": "b"},
 			Any:      map[string]any{"a": nil},
 			Nested:   map[string]map[string]int{"a": {"b": 1}},
 			Items:    []item{{Labels: map[string]string{"a": "b"}}},
+			Pointer:  &map[string]string{"a": "b"},
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
