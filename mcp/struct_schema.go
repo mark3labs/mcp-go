@@ -30,8 +30,13 @@ func schemaFor[T any]() (*jsonschema.Schema, error) {
 			return nil, err
 		}
 		schema, err = state.schemaForFieldType(reflect.TypeFor[T](), opts, false)
-	} else {
+	} else if schema != nil { // nil if native inference does not support T
+		rootType := schema.Type
 		schema, err = state.reconcileNativeSchema(reflect.TypeFor[T](), schema, opts, false)
+		if err == nil && rootType == "object" {
+			// Only nested maps may be null: a tool schema's root is an object.
+			schema.Type, schema.Types = rootType, nil
+		}
 	}
 	if err != nil {
 		return nil, err
@@ -218,6 +223,8 @@ func (s *schemaFallbackState) schemaForFieldType(
 
 // reconcileNativeSchema preserves native leaf schemas and rebuilds struct
 // properties only when Go-name visibility disagrees with JSON field selection.
+// It also lets maps be null: encoding/json encodes a nil map as null, like a
+// nil slice, but native inference allows null only for slices and pointers.
 func (s *schemaFallbackState) reconcileNativeSchema(
 	t reflect.Type,
 	schema *jsonschema.Schema,
@@ -270,6 +277,9 @@ func (s *schemaFallbackState) reconcileNativeSchema(
 	case reflect.Array, reflect.Slice:
 		schema.Items, err = s.reconcileNativeSchema(t.Elem(), schema.Items, opts, addressable || t.Kind() == reflect.Slice)
 	case reflect.Map:
+		if schema.Type == "object" {
+			schema.Type, schema.Types = "", []string{"null", "object"}
+		}
 		if t.Key().Kind() == reflect.String {
 			schema.AdditionalProperties, err = s.reconcileNativeSchema(t.Elem(), schema.AdditionalProperties, opts, false)
 		}

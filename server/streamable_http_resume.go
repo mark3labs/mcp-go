@@ -104,10 +104,12 @@ func (st *resumableStream) deliver(ctx context.Context, message any, last bool) 
 		st.server.logger.Error("Failed to store SSE event", "err", err, "stream", st.id)
 		eventID = ""
 	}
+	conn, postW := st.conn, st.postW
 	if last {
 		st.closed = true
+		st.postW = nil
+		st.retireIfDoneLocked()
 	}
-	conn, postW := st.conn, st.postW
 	st.mu.Unlock()
 
 	switch {
@@ -169,11 +171,21 @@ func (st *resumableStream) clearPostWriterIf(w HTTPResponseWriter) {
 	}
 }
 
+// retireIfDoneLocked removes completed request streams from the live index.
+// Keep an attached GET reachable until it drains the final event or is
+// superseded. Later resumes can replay directly from the event store.
+func (st *resumableStream) retireIfDoneLocked() {
+	if st.closed && st.conn == nil {
+		st.server.resumableStreams.Delete(st.id)
+	}
+}
+
 // detachLocked supersedes whatever is currently attached. Callers must hold mu.
 func (st *resumableStream) detachLocked() {
 	if st.conn != nil {
 		st.conn.closeGone()
 		st.conn = nil
+		st.retireIfDoneLocked()
 	}
 	st.postW = nil
 }
@@ -184,6 +196,7 @@ func (st *resumableStream) detachIf(conn *resumableConn) {
 	defer st.mu.Unlock()
 	if st.conn == conn {
 		st.conn = nil
+		st.retireIfDoneLocked()
 	}
 }
 
