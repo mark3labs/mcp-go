@@ -332,3 +332,16 @@ func TestSchemaFor_NilMaps(t *testing.T) {
 		}`, string(root))
 	})
 }
+
+func TestSchemaFor_UnsupportedRoot(t *testing.T) {
+	for name, schemaForRaw := range map[string]func() (json.RawMessage, error){
+		"map with integer keys": SchemaForRaw[map[int]int],
+		"func":                  SchemaForRaw[func()],
+	} {
+		t.Run(name, func(t *testing.T) {
+			raw, err := schemaForRaw()
+			require.NoError(t, err)
+			assert.JSONEq(t, "null", string(raw))
+		})
+	}
+}

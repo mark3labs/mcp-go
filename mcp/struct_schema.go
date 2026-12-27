@@ -30,7 +30,7 @@ func schemaFor[T any]() (*jsonschema.Schema, error) {
 			return nil, err
 		}
 		schema, err = state.schemaForFieldType(reflect.TypeFor[T](), opts, false)
-	} else {
+	} else if schema != nil { // nil if native inference does not support T
 		rootType := schema.Type
 		schema, err = state.reconcileNativeSchema(reflect.TypeFor[T](), schema, opts, false)
 		if err == nil && rootType == "object" {
