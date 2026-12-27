@@ -264,6 +264,10 @@ func TestOAuthHandler_RefreshesShortlyBeforeExpiry(t *testing.T) {
 	unavailable := func(w http.ResponseWriter, _ string) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 	}
+	unavailableWithOAuthError := func(w http.ResponseWriter, _ string) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_ = json.NewEncoder(w).Encode(map[string]any{"error": "server_error"})
+	}
 	rejected := func(w http.ResponseWriter, _ string) {
 		w.WriteHeader(http.StatusBadRequest)
 		_ = json.NewEncoder(w).Encode(map[string]any{"error": "invalid_grant"})
@@ -322,6 +326,14 @@ func TestOAuthHandler_RefreshesShortlyBeforeExpiry(t *testing.T) {
 			expiresIn:     5 * time.Second,
 			refreshToken:  "single-use",
 			token:         unavailable,
+			wantHeader:    "Bearer old-access",
+			wantRefreshes: 1,
+		},
+		{
+			name:          "expires soon, refresh unavailable with an OAuth error",
+			expiresIn:     5 * time.Second,
+			refreshToken:  "single-use",
+			token:         unavailableWithOAuthError,
 			wantHeader:    "Bearer old-access",
 			wantRefreshes: 1,
 		},

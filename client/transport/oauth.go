@@ -35,6 +35,10 @@ var ErrAuthorizationServerChanged = errors.New("authorization server changed")
 // token must not be used in place of the new one.
 var errRefreshedTokenNotSaved = errors.New("failed to save token")
 
+// errAuthorizationServerUnavailable marks a 5xx or 429 response to a refresh:
+// even with an OAuth error in its body, it doesn't refuse the refresh token.
+var errAuthorizationServerUnavailable = errors.New("authorization server unavailable")
+
 // OAuthConfig holds the OAuth configuration for the client
 type OAuthConfig struct {
 	// ClientID is the OAuth client ID
@@ -516,7 +520,8 @@ func (h *OAuthHandler) getValidToken(ctx context.Context) (*Token, error) {
 			return nil, refresh.err
 		}
 		var oauthErr OAuthError
-		if errors.As(refresh.err, &oauthErr) || errors.Is(refresh.err, ErrNoToken) {
+		refused := errors.As(refresh.err, &oauthErr) && !errors.Is(refresh.err, errAuthorizationServerUnavailable)
+		if refused || errors.Is(refresh.err, ErrNoToken) {
 			return nil, ErrOAuthAuthorizationRequired
 		}
 		if !token.IsExpired() && token.AccessToken != "" {
@@ -622,7 +627,11 @@ func (h *OAuthHandler) refreshToken(ctx context.Context, refreshToken, issuer st
 	// 201 Created for successful token responses.
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		body := readErrorBody(resp.Body)
-		return nil, extractOAuthError(body, resp.StatusCode, "refresh token request failed")
+		err := extractOAuthError(body, resp.StatusCode, "refresh token request failed")
+		if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests {
+			return nil, fmt.Errorf("%w: %w", errAuthorizationServerUnavailable, err)
+		}
+		return nil, err
 	}
 
 	// Read the response body for parsing

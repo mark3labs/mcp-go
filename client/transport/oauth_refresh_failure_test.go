@@ -97,27 +97,42 @@ func (s *secondReadFails) GetToken(ctx context.Context) (*Token, error) {
 	return s.TokenStore.GetToken(ctx)
 }
 
+func respondWith(status int, body string) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(status)
+		_, _ = w.Write([]byte(body))
+	}
+}
+
 const wellKnownMetadataPath = "/.well-known/oauth-protected-resource/mcp"
 
 func TestOAuth_RefreshFailingForNowSendsNoRequest(t *testing.T) {
-	unavailable := func(w http.ResponseWriter, _ *http.Request) {
-		http.Error(w, "down for maintenance", http.StatusServiceUnavailable)
+	tests := []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{"plain 503", http.StatusServiceUnavailable, "down for maintenance"},
+		{"503 with an OAuth error", http.StatusServiceUnavailable, `{"error":"server_error","error_description":"down for maintenance"}`},
+		{"429 with an OAuth error", http.StatusTooManyRequests, `{"error":"slow_down","error_description":"down for maintenance"}`},
 	}
 
-	t.Run("authorization server unavailable", func(t *testing.T) {
-		server := newRefreshTestServer(t, wellKnownMetadataPath, unavailable)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := newRefreshTestServer(t, wellKnownMetadataPath, respondWith(tt.status, tt.body))
 
-		err := sendInitialize(t.Context(), t, server.URL+"/mcp", server.configWithExpiredToken(t))
+			err := sendInitialize(t.Context(), t, server.URL+"/mcp", server.configWithExpiredToken(t))
 
-		require.ErrorContains(t, err, "down for maintenance")
-		var authErr *OAuthAuthorizationRequiredError
-		require.ErrorAs(t, err, &authErr)
-		assert.NotNil(t, authErr.Handler)
-		assert.Zero(t, server.mcpRequests.Load())
-	})
+			require.ErrorContains(t, err, "down for maintenance")
+			var authErr *OAuthAuthorizationRequiredError
+			require.ErrorAs(t, err, &authErr)
+			assert.NotNil(t, authErr.Handler)
+			assert.Zero(t, server.mcpRequests.Load())
+		})
+	}
 
 	t.Run("token store failing", func(t *testing.T) {
-		server := newRefreshTestServer(t, wellKnownMetadataPath, unavailable)
+		server := newRefreshTestServer(t, wellKnownMetadataPath, respondWith(http.StatusServiceUnavailable, ""))
 		config := server.configWithExpiredToken(t)
 		config.TokenStore = &secondReadFails{TokenStore: config.TokenStore}
 
@@ -130,11 +145,6 @@ func TestOAuth_RefreshFailingForNowSendsNoRequest(t *testing.T) {
 }
 
 func TestOAuth_UnusableRefreshTokenSendsTheRequest(t *testing.T) {
-	refused := func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusBadRequest)
-		_, _ = w.Write([]byte(`{"error":"invalid_grant"}`))
-	}
-
 	tests := []struct {
 		name         string
 		metadataPath string
@@ -145,7 +155,7 @@ func TestOAuth_UnusableRefreshTokenSendsTheRequest(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			server := newRefreshTestServer(t, tt.metadataPath, refused)
+			server := newRefreshTestServer(t, tt.metadataPath, respondWith(http.StatusBadRequest, `{"error":"invalid_grant"}`))
 
 			err := sendInitialize(t.Context(), t, server.URL+"/mcp", server.configWithExpiredToken(t))
 
