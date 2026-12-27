@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -39,7 +40,7 @@ func TestCompletedPOSTStreamsReleaseWritersAndRemainReplayable(t *testing.T) {
 	sessionID := initializeSession(t, ts.URL)
 
 	var eventID string
-	for i := 0; i < 32; i++ {
+	for i := range 32 {
 		w := newFlushableHTTPResponseWriter()
 		var dst HTTPResponseWriter = w
 		if i == 0 {
@@ -48,7 +49,7 @@ func TestCompletedPOSTStreamsReleaseWritersAndRemainReplayable(t *testing.T) {
 		h.Handle(dst, &HTTPRequest{
 			Method: http.MethodPost, URL: &url.URL{Path: "/mcp"}, Context: t.Context(),
 			Header: http.Header{"Content-Type": {"application/json"}, "Accept": {"application/json, text/event-stream"}, HeaderKeySessionID: {sessionID}},
-			Body:   []byte(fmt.Sprintf(`{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"progress"}}`, i+1)),
+			Body:   fmt.Appendf(nil, `{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"progress"}}`, i+1),
 		})
 		if i == 0 {
 			require.Contains(t, string(w.body), "started")
@@ -67,7 +68,11 @@ func TestCompletedPOSTStreamsReleaseWritersAndRemainReplayable(t *testing.T) {
 	messages := sseMessages(t, string(replay.body))
 	require.Len(t, messages, 1)
 	require.Contains(t, string(messages[0]), "tool result")
-	require.Contains(t, string(messages[0]), `"id":1`)
+	var response struct {
+		ID int `json:"id"`
+	}
+	require.NoError(t, json.Unmarshal(messages[0], &response))
+	require.Equal(t, 1, response.ID)
 	retained := 0
 	h.resumableStreams.Range(func(_, v any) bool {
 		st := v.(*resumableStream)
