@@ -3031,20 +3031,7 @@ func (s *streamableHttpSession) RequestSampling(ctx context.Context, request mcp
 		if response.err != nil {
 			return nil, response.err
 		}
-		var result mcp.CreateMessageResult
-		if err := json.Unmarshal(response.result, &result); err != nil {
-			return nil, fmt.Errorf("failed to unmarshal sampling response: %v", err)
-		}
-
-		// Parse content from map[string]any to proper Content type (TextContent, ImageContent, AudioContent)
-		// HTTP transport unmarshals Content as map[string]any, we need to convert it to the proper type
-		content, err := mcp.ParseSamplingContent(result.Content)
-		if err != nil {
-			return nil, fmt.Errorf("failed to parse sampling response content: %w", err)
-		}
-		result.Content = content
-
-		return &result, nil
+		return mcp.ParseCreateMessageResult(response.result)
 	case <-ctx.Done():
 		if len(responseChan) == 0 {
 			if scoped == nil {

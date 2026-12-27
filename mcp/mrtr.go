@@ -186,22 +186,11 @@ func (r *InputResponse) DecodeFor(method MCPMethod) error {
 		}
 		r.Elicitation = &result
 	case MethodSamplingCreateMessage:
-		var result CreateMessageResult
-		if err := json.Unmarshal(r.raw, &result); err != nil {
-			return fmt.Errorf("input response %s: %w", method, err)
-		}
-		var wire struct {
-			Content json.RawMessage `json:"content"`
-		}
-		if err := json.Unmarshal(r.raw, &wire); err != nil {
-			return fmt.Errorf("input response %s: %w", method, err)
-		}
-		content, err := parseWireSamplingContent(result.Content, wire.Content)
+		result, err := ParseCreateMessageResult(r.raw)
 		if err != nil {
 			return fmt.Errorf("input response %s: %w", method, err)
 		}
-		result.Content = content
-		r.Sampling = &result
+		r.Sampling = result
 	case MethodListRoots:
 		var result ListRootsResult
 		if err := json.Unmarshal(r.raw, &result); err != nil {
