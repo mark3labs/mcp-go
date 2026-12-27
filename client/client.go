@@ -1324,13 +1324,17 @@ func (c *Client) GetTransport() transport.Interface {
 	return c.transport
 }
 
-// unwrapTransport returns the transport inside any wrappers, such as the one
-// transport.NewLogging returns.
-func unwrapTransport(t transport.Interface) transport.Interface {
+// findTransport returns the first transport that is a T, starting with t and
+// continuing inside any wrappers, such as the one transport.NewLogging returns.
+func findTransport[T any](t transport.Interface) (T, bool) {
 	for {
+		if found, ok := t.(T); ok {
+			return found, true
+		}
 		wrapper, ok := t.(interface{ Unwrap() transport.Interface })
 		if !ok {
-			return t
+			var zero T
+			return zero, false
 		}
 		t = wrapper.Unwrap()
 	}

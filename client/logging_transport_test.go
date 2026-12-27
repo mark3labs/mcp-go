@@ -13,6 +13,15 @@ import (
 	"github.com/mark3labs/mcp-go/server/servertest"
 )
 
+// stderrWrapper is a transport wrapper with a stderr reader of its own.
+type stderrWrapper struct {
+	transport.Interface
+	stderr io.Reader
+}
+
+func (w stderrWrapper) Unwrap() transport.Interface { return w.Interface }
+func (w stderrWrapper) Stderr() io.Reader           { return w.stderr }
+
 func TestGetStderr_LoggingTransport(t *testing.T) {
 	logger := slog.New(slog.DiscardHandler)
 	stderr, stderrWriter := io.Pipe()
@@ -27,6 +36,7 @@ func TestGetStderr_LoggingTransport(t *testing.T) {
 	}{
 		{name: "logged stdio", inner: stdio, want: true},
 		{name: "stdio logged twice", inner: transport.NewLogging(stdio, logger), want: true},
+		{name: "logged wrapper with its own stderr", inner: stderrWrapper{Interface: http, stderr: stderr}, want: true},
 		{name: "logged streamable HTTP", inner: http, want: false},
 	}
 	for _, tt := range tests {
