@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"slices"
@@ -164,20 +165,21 @@ func (t *Token) expiryDelta() time.Duration {
 // tokenResponse is a token endpoint response as it arrives on the wire
 // (RFC 6749 §5.1). It is kept apart from Token, whose expires_at is the
 // stored form: some servers add a non-standard expires_at of their own, as
-// Unix seconds, which must not fail the exchange.
+// Unix seconds, and some send expires_in as a string. Neither must fail the
+// exchange.
 type tokenResponse struct {
 	AccessToken  string          `json:"access_token"`
 	TokenType    string          `json:"token_type"`
 	RefreshToken string          `json:"refresh_token,omitempty"`
-	ExpiresIn    int64           `json:"expires_in,omitempty"`
+	ExpiresIn    json.RawMessage `json:"expires_in,omitempty"`
 	Scope        string          `json:"scope,omitempty"`
 	ExpiresAt    json.RawMessage `json:"expires_at,omitempty"`
 }
 
 // decodeTokenResponse decodes a token endpoint response and sets the
-// token's expiry. expires_in decides it; failing that, a server's own
-// expires_at, as Unix seconds or an RFC 3339 string, is used when it can be
-// read and ignored when it can't.
+// token's expiry. expires_in decides it when it can be read; failing that, a
+// server's own expires_at, as Unix seconds or an RFC 3339 string, is used when
+// it can be read and ignored when it can't.
 func decodeTokenResponse(body []byte) (*Token, error) {
 	var resp tokenResponse
 	if err := json.Unmarshal(body, &resp); err != nil {
@@ -187,20 +189,38 @@ func decodeTokenResponse(body []byte) (*Token, error) {
 		AccessToken:  resp.AccessToken,
 		TokenType:    resp.TokenType,
 		RefreshToken: resp.RefreshToken,
-		ExpiresIn:    resp.ExpiresIn,
+		ExpiresIn:    parseExpiresIn(resp.ExpiresIn),
 		Scope:        resp.Scope,
 	}
-	if resp.ExpiresIn > 0 {
-		token.ExpiresAt = time.Now().Add(time.Duration(resp.ExpiresIn) * time.Second)
+	if token.ExpiresIn > 0 {
+		token.ExpiresAt = time.Now().Add(time.Duration(token.ExpiresIn) * time.Second)
 	} else {
 		token.ExpiresAt = parseExpiresAt(resp.ExpiresAt)
-		// Record the lifetime the token was issued with, rounded up to a
-		// second, which expiryDelta caps the refresh margin with.
+		// Record the lifetime the token was issued with, rounded up and
+		// capped like expires_in, which expiryDelta caps the refresh margin
+		// with.
 		if lifetime := time.Until(token.ExpiresAt); !token.ExpiresAt.IsZero() && lifetime > 0 {
-			token.ExpiresIn = int64((lifetime + time.Second - 1) / time.Second)
+			token.ExpiresIn = int64(min((lifetime-1)/time.Second+1, math.MaxInt32))
 		}
 	}
 	return token, nil
+}
+
+// parseExpiresIn reads a server's expires_in, a number or a string holding
+// one, or returns 0. A fraction is rounded up, so that a short lifetime does
+// not become no expiry. It is capped at math.MaxInt32 seconds, as in
+// golang.org/x/oauth2, so that it does not overflow a time.Duration.
+func parseExpiresIn(raw json.RawMessage) int64 {
+	var number json.Number
+	if err := json.Unmarshal(raw, &number); err != nil {
+		return 0
+	}
+	// On an error, seconds is 0, or infinite if the number is out of range.
+	seconds, _ := number.Float64()
+	if seconds <= 0 {
+		return 0
+	}
+	return int64(min(math.Ceil(seconds), math.MaxInt32))
 }
 
 // parseExpiresAt reads a server's expires_at, or returns the zero time.

@@ -8,6 +8,43 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestOutputSchema_EmbeddedPointer(t *testing.T) {
+	type Details struct {
+		Summary string `json:"summary" jsonschema:"enum=ok,enum=done"`
+		ID      string `json:"id"`
+	}
+	type Report struct {
+		*Details
+		ID string `json:"id"`
+	}
+	type Batch struct {
+		Reports []Report `json:"reports"`
+	}
+
+	cache := NewSchemaCache()
+	wantInput, err := SchemaForRaw[Report]()
+	require.NoError(t, err)
+	var input ToolInputSchema
+	require.NoError(t, json.Unmarshal(wantInput, &input))
+	assert.ElementsMatch(t, []string{"summary", "id"}, input.Required)
+
+	output := NewTool("report", WithOutputSchema[Report]()).OutputSchema
+	assert.Equal(t, []string{"id"}, output.Required)
+	assert.Equal(t, []any{"ok", "done"}, output.Properties["summary"].(map[string]any)["enum"])
+
+	cached := WithCachedOutputSchema[Report](cache)
+	assert.Equal(t, output, NewTool("cold", cached).OutputSchema)
+	assert.Equal(t, output, NewTool("warm", cached).OutputSchema)
+	assert.JSONEq(t, string(wantInput), string(NewTool("report", WithCachedInputSchema[Report](cache)).RawInputSchema))
+
+	batch := NewTool("batch", WithOutputSchema[Batch]()).OutputSchema
+	reports := batch.Properties["reports"].(map[string]any)
+	assert.Equal(t, []any{"id"}, reports["items"].(map[string]any)["required"])
+
+	index := NewTool("index", WithOutputSchema[map[string]Report]()).OutputSchema
+	assert.Equal(t, []any{"id"}, index.AdditionalProperties.(map[string]any)["required"])
+}
+
 func TestSchemaFor_JSONSchemaEnumTagSpacing(t *testing.T) {
 	type withLeadingSpace struct {
 		Name string `json:"name" jsonschema_description:"User name to query" jsonschema:" enum=Alice,enum=Bob"`
@@ -200,4 +237,38 @@ func TestSchemaFor_QuotedInt(t *testing.T) {
 	require.JSONEq(t, `{"count":"42","mode":"fast"}`, string(payload))
 	assert.Equal(t, "string", count["type"])
 	assert.Equal(t, "Number of results", count["description"])
+}
+
+func TestSchemaFor_SliceEnumTag(t *testing.T) {
+	type request struct {
+		Tags    []string   `json:"tags" jsonschema:"Tags to apply,enum=red,enum=green"`
+		Pointer *[]string  `json:"pointer" jsonschema:"enum=red,enum=green"`
+		Pair    [2]string  `json:"pair" jsonschema:"enum=red,enum=green"`
+		Matrix  [][]string `json:"matrix" jsonschema:"enum=red,enum=green"`
+		Free    []string   `json:"free"`
+		Mode    string     `json:"mode" jsonschema:"enum=red,enum=green"`
+	}
+
+	raw, err := SchemaForRaw[request]()
+	require.NoError(t, err)
+
+	var schema struct {
+		Properties map[string]map[string]any `json:"properties"`
+	}
+	require.NoError(t, json.Unmarshal(raw, &schema))
+
+	want := []any{"red", "green"}
+	for _, name := range []string{"tags", "pointer", "pair", "matrix"} {
+		t.Run(name, func(t *testing.T) {
+			prop := schema.Properties[name]
+			for prop["items"] != nil {
+				assert.NotContains(t, prop, "enum", "no array equals one of the strings")
+				prop = prop["items"].(map[string]any)
+			}
+			assert.Equal(t, want, prop["enum"])
+		})
+	}
+	assert.Equal(t, "Tags to apply", schema.Properties["tags"]["description"])
+	assert.NotContains(t, schema.Properties["free"]["items"], "enum")
+	assert.Equal(t, want, schema.Properties["mode"]["enum"])
 }

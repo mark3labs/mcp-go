@@ -284,3 +284,34 @@ func TestInputSamplingPayloadsKeepEmptyToolResultContent(t *testing.T) {
 	assert.Contains(t, string(encoded), `"content":[]`)
 	assert.NotContains(t, string(encoded), `"content":null`)
 }
+
+func TestInputSamplingPreservesStructuredContent(t *testing.T) {
+	const toolResult = `{"type":"tool_result","toolUseId":"lookup","content":[],"structuredContent":{"id":9007199254740993}}`
+	tests := []struct {
+		name    string
+		content string
+	}{
+		{"single", toolResult},
+		{"array", `[{"type":"text","text":"result"},` + toolResult + `]`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			message := `{"role":"user","content":` + tt.content + `}`
+			var request InputRequest
+			require.NoError(t, json.Unmarshal([]byte(
+				`{"method":"sampling/createMessage","params":{"maxTokens":10,"messages":[`+message+`]}}`,
+			), &request))
+			require.Len(t, request.Sampling.Messages, 1)
+			encoded, err := json.Marshal(request)
+			require.NoError(t, err)
+			assert.Contains(t, string(encoded), `"id":9007199254740993`)
+
+			var response InputResponse
+			require.NoError(t, json.Unmarshal([]byte(message), &response))
+			require.NoError(t, response.DecodeFor(MethodSamplingCreateMessage))
+			encoded, err = json.Marshal(response)
+			require.NoError(t, err)
+			assert.Contains(t, string(encoded), `"id":9007199254740993`)
+		})
+	}
+}

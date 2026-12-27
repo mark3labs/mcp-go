@@ -7,6 +7,7 @@ import (
 	"slices"
 	"sync"
 
+	"github.com/mark3labs/mcp-go/client/transport"
 	"github.com/mark3labs/mcp-go/mcp"
 )
 
@@ -59,6 +60,12 @@ func (c *Client) Listen(ctx context.Context, filter mcp.SubscriptionFilter) erro
 		if !slices.Contains(filter.ResourceSubscriptions, uri) {
 			filter.ResourceSubscriptions = append(filter.ResourceSubscriptions, uri)
 		}
+	}
+	// A replacement that expired before taking ownership must leave the
+	// current stream and its filter intact.
+	if err := ctx.Err(); err != nil {
+		c.subscriptions.mu.Unlock()
+		return transport.NewError(err)
 	}
 	// Retain a filter of our own. The request below is serialized by the
 	// transport after the mutex is released, so the outgoing slice must not

@@ -215,15 +215,14 @@ func TestSSEStreamEndKeepsResponseDeliveredDuringPost(t *testing.T) {
 }
 
 func TestSSEStreamEndKeepsRejectedPostFailing(t *testing.T) {
-	posted := make(chan struct{})
+	rejected := make(chan struct{})
 	release := make(chan struct{})
-	var postedOnce sync.Once
+	var rejectedOnce sync.Once
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost {
 			w.WriteHeader(http.StatusInternalServerError)
 			_, _ = io.WriteString(w, "partial")
 			w.(http.Flusher).Flush()
-			postedOnce.Do(func() { close(posted) })
 			select {
 			case <-release:
 			case <-r.Context().Done():
@@ -234,7 +233,7 @@ func TestSSEStreamEndKeepsRejectedPostFailing(t *testing.T) {
 		_, _ = io.WriteString(w, "event: endpoint\ndata: /messages\n\n")
 		w.(http.Flusher).Flush()
 		select {
-		case <-posted:
+		case <-rejected:
 		case <-r.Context().Done():
 			return
 		}
@@ -246,7 +245,19 @@ func TestSSEStreamEndKeepsRejectedPostFailing(t *testing.T) {
 		srv.Close()
 	})
 
-	tr, err := NewSSE(srv.URL, WithEndpointTimeout(time.Second))
+	// The stream answers only once the client holds the POST's status. A
+	// stream that ends earlier cancels the POST before its status is known,
+	// and the response the stream delivered is then returned.
+	base := srv.Client().Transport
+	httpClient := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		resp, err := base.RoundTrip(req)
+		if err == nil && req.Method == http.MethodPost {
+			rejectedOnce.Do(func() { close(rejected) })
+		}
+		return resp, err
+	})}
+
+	tr, err := NewSSE(srv.URL, WithEndpointTimeout(time.Second), WithHTTPClient(httpClient))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = tr.Close() })
 	require.NoError(t, tr.Start(t.Context()))
