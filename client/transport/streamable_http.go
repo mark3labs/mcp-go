@@ -923,6 +923,7 @@ func (c *StreamableHTTP) SendRequest(
 	resp, err := c.sendHTTP(ctx, http.MethodPost, bytes.NewReader(requestBody), "application/json, text/event-stream", request.Header, sendHTTPOptions{
 		startsSession:       c.startsConnection(request),
 		allowModernNotFound: true,
+		withoutToken:        connectsWithoutToken(request.Method),
 	})
 	if err != nil {
 		cancel()
@@ -1061,6 +1062,8 @@ func isJSONRPCErrorBody(body []byte) bool {
 type sendHTTPOptions struct {
 	startsSession       bool
 	allowModernNotFound bool
+	// withoutToken lets the request go out without a token if there is none.
+	withoutToken bool
 	// onSession, if set, is the only session the request may go out on.
 	onSession *string
 }
@@ -1121,7 +1124,7 @@ func (c *StreamableHTTP) sendHTTP(
 
 	// Add OAuth authorization if configured
 	if c.oauthHandler != nil {
-		if err := c.oauthHandler.authorizeRequest(ctx, req); err != nil {
+		if err := c.oauthHandler.authorizeRequest(ctx, req, opts.withoutToken); err != nil {
 			return nil, err
 		}
 	}
@@ -1465,7 +1468,9 @@ func (c *StreamableHTTP) SendNotification(ctx context.Context, notification mcp.
 	// Create HTTP request
 	ctx, cancel := c.contextAwareOfClientClose(ctx)
 
-	resp, err := c.sendHTTP(ctx, http.MethodPost, bytes.NewReader(requestBody), "application/json, text/event-stream", nil, sendHTTPOptions{})
+	resp, err := c.sendHTTP(ctx, http.MethodPost, bytes.NewReader(requestBody), "application/json, text/event-stream", nil, sendHTTPOptions{
+		withoutToken: connectsWithoutToken(notification.Method),
+	})
 	if err != nil {
 		cancel()
 		if closedErr := c.errIfClosed(); closedErr != nil {

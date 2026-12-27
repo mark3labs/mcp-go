@@ -290,7 +290,7 @@ func (c *SSE) start(ctx context.Context) error {
 
 	// Add OAuth authorization if configured
 	if c.oauthHandler != nil {
-		if err := c.oauthHandler.authorizeRequest(ctx, req); err != nil {
+		if err := c.oauthHandler.authorizeRequest(ctx, req, true); err != nil {
 			return err
 		}
 	}
@@ -660,7 +660,7 @@ func (c *SSE) SendRequest(
 
 	// Add OAuth authorization if configured
 	if c.oauthHandler != nil {
-		if err := c.oauthHandler.authorizeRequest(ctx, req); err != nil {
+		if err := c.oauthHandler.authorizeRequest(ctx, req, connectsWithoutToken(request.Method)); err != nil {
 			return nil, err
 		}
 	}
@@ -948,7 +948,7 @@ func (c *SSE) SendNotification(ctx context.Context, notification mcp.JSONRPCNoti
 
 	// Add OAuth authorization if configured
 	if c.oauthHandler != nil {
-		if err := c.oauthHandler.authorizeRequest(ctx, req); err != nil {
+		if err := c.oauthHandler.authorizeRequest(ctx, req, connectsWithoutToken(notification.Method)); err != nil {
 			return err
 		}
 	}

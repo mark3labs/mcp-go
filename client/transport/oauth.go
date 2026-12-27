@@ -452,12 +452,25 @@ func (h *OAuthHandler) GetAuthorizationHeader(ctx context.Context) (string, erro
 	return fmt.Sprintf("%s %s", tokenType, token.AccessToken), nil
 }
 
+// connectsWithoutToken reports whether a message with this method may go out
+// without a token: those that establish the connection, which the server
+// answers with a 401 that says where to get one.
+func connectsWithoutToken(method string) bool {
+	switch mcp.MCPMethod(method) {
+	case mcp.MethodServerDiscover, mcp.MethodInitialize, mcp.MethodNotificationInitialized:
+		return true
+	default:
+		return false
+	}
+}
+
 // authorizeRequest adds the Authorization header to req. Without a usable
-// token it leaves req as it is: the server may not need one for this request,
-// and its 401 response says where to get one (RFC 9728 §5.1), which is
-// needed before the first authorization. A token that could not be refreshed
-// for now is an error, so that the request doesn't go out as anonymous.
-func (h *OAuthHandler) authorizeRequest(ctx context.Context, req *http.Request) error {
+// token it returns an error, so that nothing goes out as anonymous. The
+// exception is a req that establishes the connection, as connecting tells: it
+// is left as it is, because the server's 401 response says where to get a
+// token (RFC 9728 §5.1), which is needed before the first authorization. A
+// token that could not be refreshed for now is an error for that one too.
+func (h *OAuthHandler) authorizeRequest(ctx context.Context, req *http.Request, connecting bool) error {
 	header, err := h.GetAuthorizationHeader(ctx)
 	var refreshErr *tokenRefreshError
 	switch {
@@ -466,10 +479,12 @@ func (h *OAuthHandler) authorizeRequest(ctx context.Context, req *http.Request) 
 		return nil
 	case errors.As(err, &refreshErr):
 		return fmt.Errorf("%w: %w", &OAuthAuthorizationRequiredError{Handler: h}, err)
-	case errors.Is(err, ErrOAuthAuthorizationRequired):
+	case !errors.Is(err, ErrOAuthAuthorizationRequired):
+		return fmt.Errorf("failed to get authorization header: %w", err)
+	case connecting:
 		return nil
 	default:
-		return fmt.Errorf("failed to get authorization header: %w", err)
+		return &OAuthAuthorizationRequiredError{Handler: h}
 	}
 }
 

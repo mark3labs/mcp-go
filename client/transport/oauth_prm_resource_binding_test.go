@@ -14,6 +14,7 @@ package transport
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -196,8 +197,8 @@ func TestOAuthHandler_WellKnownPRM_AdvertisedPRMResourceIsRejected(t *testing.T)
 // public flow end to end through the transport: because the well-known PRM
 // that declares the victim's resource is rejected, the attacker's
 // authorization server never mints a token for the victim — no
-// registration or token request reaches it — and the transport sends no
-// token to the attacker's MCP server.
+// registration or token request reaches it — and the transport sends
+// nothing to the attacker's MCP server.
 func TestOAuthHandler_WellKnownPRM_EndToEndNoTokenForVictim(t *testing.T) {
 	s := newPRMBindingServers(t, true)
 	ctx := t.Context()
@@ -235,31 +236,33 @@ func TestOAuthHandler_WellKnownPRM_EndToEndNoTokenForVictim(t *testing.T) {
 	}
 
 	// A request through the transport cannot carry a victim token: none was
-	// ever minted, so the request goes out without an Authorization header.
+	// ever minted, so the transport reports that authorization is required
+	// and sends nothing.
 	if _, err := tr.SendRequest(ctx, JSONRPCRequest{
 		JSONRPC: "2.0",
 		ID:      mcp.NewRequestId(1),
 		Method:  "tools/list",
-	}); err != nil {
-		t.Fatalf("SendRequest failed: %v", err)
+	}); !errors.Is(err, ErrOAuthAuthorizationRequired) {
+		t.Fatalf("expected SendRequest to fail with %v, got: %v", ErrOAuthAuthorizationRequired, err)
 	}
 
-	// No credential reached the attacker: no registration or token request
-	// to the AS, no recorded resource, and no Authorization header at RS1.
+	// Nothing reached the attacker: no registration or token request to the
+	// AS, no MCP request to RS1, no recorded resource or Authorization
+	// header.
 	if got := s.registerRequests.Load(); got != 0 {
 		t.Fatalf("AS received %d registration requests, want 0", got)
 	}
 	if got := s.tokenRequests.Load(); got != 0 {
 		t.Fatalf("AS received %d token requests, want 0", got)
 	}
-	if got := s.mcpRequests.Load(); got != 1 {
-		t.Fatalf("RS1 received %d MCP requests, want 1", got)
+	if got := s.mcpRequests.Load(); got != 0 {
+		t.Fatalf("RS1 received %d MCP requests, want 0", got)
 	}
 	if got := s.gotTokenResource.Load(); got != nil {
 		t.Fatalf("AS token request recorded resource %q, want none", *got)
 	}
-	if got := s.gotAuthHeader.Load(); got == nil || *got != "" {
-		t.Fatalf("RS1 received Authorization %v, want an empty one", got)
+	if got := s.gotAuthHeader.Load(); got != nil {
+		t.Fatalf("RS1 received Authorization %q, want none", *got)
 	}
 }
 

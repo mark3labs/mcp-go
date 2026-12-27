@@ -209,7 +209,9 @@ func TestStreamableHTTP_UnauthorizedGET(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name+" with OAuth", func(t *testing.T) {
 			server := newServer(t)
-			transport, err := NewStreamableHTTP(server.URL, WithHTTPOAuth(oauthConfigWithoutToken()))
+			config := oauthConfigWithoutToken()
+			require.NoError(t, config.TokenStore.SaveToken(t.Context(), &Token{AccessToken: "revoked"}))
+			transport, err := NewStreamableHTTP(server.URL, WithHTTPOAuth(config))
 			require.NoError(t, err)
 			defer transport.Close()
 

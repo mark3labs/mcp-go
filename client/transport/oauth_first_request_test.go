@@ -15,10 +15,10 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 )
 
-// oauthProtectedServer is an MCP server at /mcp that needs a token for every
-// method but "ping". Its 401 response advertises the metadata at metadataPath,
-// which declares serverURL+resourcePath as the resource and serverURL+"/auth"
-// as the authorization server.
+// oauthProtectedServer is an MCP server at /mcp that answers 401 to every
+// request. The response advertises the metadata at metadataPath, which declares
+// serverURL+resourcePath as the resource and serverURL+"/auth" as the
+// authorization server.
 func oauthProtectedServer(t *testing.T, metadataPath, resourcePath string) *httptest.Server {
 	t.Helper()
 
@@ -38,18 +38,9 @@ func oauthProtectedServer(t *testing.T, metadataPath, resourcePath string) *http
 				"token_endpoint":         server.URL + "/auth/token",
 			}
 		case "/mcp":
-			var request struct {
-				ID     any    `json:"id"`
-				Method string `json:"method"`
-			}
-			_ = json.NewDecoder(r.Body).Decode(&request)
-			if request.Method != "ping" {
-				w.Header().Set("WWW-Authenticate", `Bearer resource_metadata="`+server.URL+metadataPath+`"`)
-				w.WriteHeader(http.StatusUnauthorized)
-				return
-			}
-			assert.NotContains(t, r.Header, "Authorization")
-			body = map[string]any{"jsonrpc": "2.0", "id": request.ID, "result": map[string]any{}}
+			w.Header().Set("WWW-Authenticate", `Bearer resource_metadata="`+server.URL+metadataPath+`"`)
+			w.WriteHeader(http.StatusUnauthorized)
+			return
 		default:
 			w.WriteHeader(http.StatusNotFound)
 			return
@@ -117,18 +108,6 @@ func TestOAuth_FirstRequestDiscoversAdvertisedMetadata(t *testing.T) {
 	}
 }
 
-func TestOAuth_RequestThatNeedsNoToken(t *testing.T) {
-	server := oauthProtectedServer(t, "/custom/metadata.json", "/mcp")
-	transport, err := NewStreamableHTTP(server.URL+"/mcp", WithHTTPOAuth(oauthConfigWithoutToken()))
-	require.NoError(t, err)
-	defer transport.Close()
-
-	response, err := transport.SendRequest(t.Context(), JSONRPCRequest{JSONRPC: "2.0", ID: mcp.NewRequestId(1), Method: "ping"})
-
-	require.NoError(t, err)
-	assert.JSONEq(t, `{}`, string(response.Result))
-}
-
 type failingTokenStore struct{ TokenStore }
 
 var errTokenStore = errors.New("token store is locked")
@@ -143,7 +122,7 @@ func TestOAuth_TokenStoreErrorIsReported(t *testing.T) {
 	require.NoError(t, err)
 	defer transport.Close()
 
-	_, err = transport.SendRequest(t.Context(), JSONRPCRequest{JSONRPC: "2.0", ID: mcp.NewRequestId(1), Method: "ping"})
+	_, err = transport.SendRequest(t.Context(), JSONRPCRequest{JSONRPC: "2.0", ID: mcp.NewRequestId(1), Method: "initialize"})
 
 	require.ErrorIs(t, err, errTokenStore)
 }

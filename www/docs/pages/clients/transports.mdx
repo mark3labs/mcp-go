@@ -443,11 +443,14 @@ func createAuthenticatedStreamableHTTPClient() (*client.Client, error) {
 }
 ```
 
-Without a usable token, requests go out without an `Authorization` header. When
-the server answers `401 Unauthorized`, the call returns an error that
-`client.IsOAuthAuthorizationRequiredError` recognizes, and the handler from
-`client.GetOAuthHandler` finds the authorization server through the metadata URL
-in the response's `WWW-Authenticate` header. Repeat the call once authorized.
+Without a usable token, only the messages that establish the connection are sent:
+the SSE stream, `server/discover`, `initialize` and `notifications/initialized`,
+without an `Authorization` header. When the server answers `401 Unauthorized`,
+the call returns an error that `client.IsOAuthAuthorizationRequiredError`
+recognizes, and the handler from `client.GetOAuthHandler` finds the
+authorization server through the metadata URL in the response's
+`WWW-Authenticate` header. Every other call, such as a tool call, returns such an
+error without sending anything. Repeat the call once authorized.
 
 ### StreamableHTTP Connection Pooling
 
