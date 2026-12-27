@@ -763,6 +763,9 @@ func (h *OAuthHandler) SetProtectedResourceMetadataURL(u string) {
 // misconfigured resource from redirecting clients to an attacker's
 // metadata endpoint.
 //
+// A discovery in flight goes on if the URL stays the same: a listener that is
+// refused gets the same challenge each time it reconnects.
+//
 // It is safe to call with a nil response.
 func (h *OAuthHandler) HandleUnauthorizedResponse(resp *http.Response) {
 	if resp == nil {
@@ -773,10 +776,20 @@ func (h *OAuthHandler) HandleUnauthorizedResponse(resp *http.Response) {
 			if err := h.validateAdvertisedPRMURL(candidate); err != nil {
 				continue
 			}
-			h.SetProtectedResourceMetadataURL(candidate)
+			if !h.isDiscoveringFrom(candidate) {
+				h.SetProtectedResourceMetadataURL(candidate)
+			}
 			return
 		}
 	}
+}
+
+// isDiscoveringFrom reports whether a discovery that starts at this protected
+// resource metadata URL is in flight.
+func (h *OAuthHandler) isDiscoveringFrom(metadataURL string) bool {
+	h.metadataMu.Lock()
+	defer h.metadataMu.Unlock()
+	return h.metadataFlight != nil && h.config.ProtectedResourceMetadataURL == metadataURL
 }
 
 // validateAdvertisedPRMURL enforces that a PRM URL advertised by the
