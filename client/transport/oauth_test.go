@@ -4,14 +4,18 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
@@ -1509,7 +1513,7 @@ func TestOAuthHandler_SetProtectedResourceMetadataURL(t *testing.T) {
 	})
 	handler.SetBaseURL(metadataServer.URL)
 
-	// First fetch caches metadata via sync.Once
+	// First fetch caches metadata
 	meta1, err := handler.GetServerMetadata(t.Context())
 	if err != nil {
 		t.Fatalf("First GetServerMetadata failed: %v", err)
@@ -1518,7 +1522,7 @@ func TestOAuthHandler_SetProtectedResourceMetadataURL(t *testing.T) {
 		t.Fatalf("Expected issuer %q, got %q", serverURL, meta1.Issuer)
 	}
 
-	// Update the URL and verify it resets the once so re-discovery happens
+	// Update the URL and verify it invalidates cached discovery state so re-discovery happens
 	newURL := metadataServer.URL + "/updated/.well-known/oauth-protected-resource"
 	handler.SetProtectedResourceMetadataURL(newURL)
 
@@ -1545,7 +1549,7 @@ func TestOAuthHandler_SetProtectedResourceMetadataURL(t *testing.T) {
 		t.Fatal("Expected non-nil metadata from second GetServerMetadata")
 	}
 
-	// Verify the updated URL was fetched (proves sync.Once was reset)
+	// Verify the updated URL was fetched (proves cached discovery state was reset)
 	if !slices.Contains(requestedPaths, "/updated/.well-known/oauth-protected-resource") {
 		t.Errorf("Expected server to receive request for /updated/.well-known/oauth-protected-resource, got paths: %v", requestedPaths)
 	}
@@ -2848,4 +2852,294 @@ func TestOAuthHandler_GetServerMetadata_CanceledDiscoveryIsRetried(t *testing.T)
 			assert.Equal(t, server.URL+tt.wantEndpoint, metadata.AuthorizationEndpoint)
 		})
 	}
+}
+
+type metadataRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f metadataRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func jsonMetadataResponse(body string) *http.Response {
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(body)),
+	}
+}
+
+func TestOAuthHandler_GetServerMetadata_WaiterRespectsOwnContext(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var hits atomic.Int32
+		release := make(chan struct{})
+		handler := NewOAuthHandler(OAuthConfig{
+			AuthServerMetadataURL: "https://auth.example.test/.well-known/oauth-authorization-server",
+			HTTPClient: &http.Client{
+				Transport: metadataRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+					hits.Add(1)
+					select {
+					case <-release:
+					case <-r.Context().Done():
+						return nil, r.Context().Err()
+					}
+					return jsonMetadataResponse(`{"issuer":"https://auth.example.test","authorization_endpoint":"https://auth.example.test/authorize","token_endpoint":"https://auth.example.test/token"}`), nil
+				}),
+			},
+		})
+
+		type result struct {
+			md  *AuthServerMetadata
+			err error
+		}
+		caller1 := make(chan result, 1)
+		go func() {
+			md, err := handler.GetServerMetadata(t.Context())
+			caller1 <- result{md: md, err: err}
+		}()
+		synctest.Wait()
+		require.Equal(t, int32(1), hits.Load())
+
+		ctx2, cancel2 := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		defer cancel2()
+		caller2 := make(chan error, 1)
+		go func() {
+			_, err := handler.GetServerMetadata(ctx2)
+			caller2 <- err
+		}()
+		synctest.Wait()
+
+		// Caller 2's 50ms deadline must unblock it promptly without waiting for release.
+		time.Sleep(50 * time.Millisecond)
+		synctest.Wait()
+		require.ErrorIs(t, <-caller2, context.DeadlineExceeded)
+
+		close(release)
+		res1 := <-caller1
+		require.NoError(t, res1.err)
+		require.NotNil(t, res1.md)
+		assert.Equal(t, "https://auth.example.test", res1.md.Issuer)
+		assert.Equal(t, int32(1), hits.Load())
+
+		// Subsequent call hits the cache without issuing another HTTP request.
+		cached, err := handler.GetServerMetadata(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, res1.md, cached)
+		assert.Equal(t, int32(1), hits.Load())
+	})
+}
+
+func TestOAuthHandler_GetServerMetadata_FirstCallerCancelDoesNotPoisonPeer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var hits atomic.Int32
+		release := make(chan struct{})
+		handler := NewOAuthHandler(OAuthConfig{
+			AuthServerMetadataURL: "https://auth.example.test/.well-known/oauth-authorization-server",
+			HTTPClient: &http.Client{
+				Transport: metadataRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+					hits.Add(1)
+					select {
+					case <-release:
+					case <-r.Context().Done():
+						return nil, r.Context().Err()
+					}
+					return jsonMetadataResponse(`{"issuer":"https://auth.example.test","authorization_endpoint":"https://auth.example.test/authorize","token_endpoint":"https://auth.example.test/token"}`), nil
+				}),
+			},
+		})
+
+		ctx1, cancel1 := context.WithCancel(t.Context())
+		defer cancel1()
+		caller1 := make(chan error, 1)
+		go func() {
+			_, err := handler.GetServerMetadata(ctx1)
+			caller1 <- err
+		}()
+		synctest.Wait()
+
+		type result struct {
+			md  *AuthServerMetadata
+			err error
+		}
+		caller2 := make(chan result, 1)
+		go func() {
+			md, err := handler.GetServerMetadata(t.Context())
+			caller2 <- result{md: md, err: err}
+		}()
+		synctest.Wait()
+
+		// Cancelling caller 1 must not abort the shared fetch while caller 2 is waiting.
+		cancel1()
+		require.ErrorIs(t, <-caller1, context.Canceled)
+
+		close(release)
+		res2 := <-caller2
+		require.NoError(t, res2.err)
+		require.NotNil(t, res2.md)
+		assert.Equal(t, "https://auth.example.test", res2.md.Issuer)
+		assert.Equal(t, int32(1), hits.Load())
+
+		cached, err := handler.GetServerMetadata(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, res2.md, cached)
+		assert.Equal(t, int32(1), hits.Load())
+	})
+}
+
+func TestOAuthHandler_GetServerMetadata_LastCallerCancelAbortsAndLateResultIgnored(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var hits atomic.Int32
+		releaseStale := make(chan struct{})
+		handler := NewOAuthHandler(OAuthConfig{
+			AuthServerMetadataURL: "https://auth.example.test/.well-known/oauth-authorization-server",
+			HTTPClient: &http.Client{
+				Transport: metadataRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+					if hits.Add(1) == 1 {
+						<-r.Context().Done()
+						<-releaseStale
+						return jsonMetadataResponse(`{"issuer":"https://stale.example.test"}`), nil
+					}
+					return jsonMetadataResponse(`{"issuer":"https://fresh.example.test"}`), nil
+				}),
+			},
+		})
+
+		ctx1, cancel1 := context.WithCancel(t.Context())
+		defer cancel1()
+		caller1 := make(chan error, 1)
+		go func() {
+			_, err := handler.GetServerMetadata(ctx1)
+			caller1 <- err
+		}()
+		synctest.Wait()
+
+		cancel1()
+		require.ErrorIs(t, <-caller1, context.Canceled)
+
+		md, err := handler.GetServerMetadata(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, "https://fresh.example.test", md.Issuer)
+
+		close(releaseStale)
+		synctest.Wait()
+
+		cached, err := handler.GetServerMetadata(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, "https://fresh.example.test", cached.Issuer)
+		assert.Equal(t, int32(2), hits.Load())
+	})
+}
+
+func TestOAuthHandler_GetServerMetadata_MultiHopRespectsPerRequestTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		handler := NewOAuthHandler(OAuthConfig{
+			HTTPClient: &http.Client{
+				Timeout: 30 * time.Second,
+				Transport: metadataRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+					select {
+					case <-r.Context().Done():
+						return nil, r.Context().Err()
+					case <-time.After(16 * time.Second):
+					}
+					if strings.Contains(r.URL.Path, "oauth-protected-resource") {
+						return jsonMetadataResponse(`{"resource":"https://auth.example.test","authorization_servers":["https://auth.example.test"]}`), nil
+					}
+					return jsonMetadataResponse(`{"issuer":"https://auth.example.test","authorization_endpoint":"https://auth.example.test/authorize","token_endpoint":"https://auth.example.test/token"}`), nil
+				}),
+			},
+		})
+		handler.SetBaseURL("https://auth.example.test")
+
+		ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+		defer cancel()
+		md, err := handler.GetServerMetadata(ctx)
+		require.NoError(t, err)
+		require.NotNil(t, md)
+		assert.Equal(t, "https://auth.example.test", md.Issuer)
+	})
+}
+
+func TestOAuthHandler_GetServerMetadata_TransportPanicAndGoexit(t *testing.T) {
+	t.Run("transport panic propagates to caller and leaves handler usable", func(t *testing.T) {
+		var calls atomic.Int32
+		handler := NewOAuthHandler(OAuthConfig{
+			AuthServerMetadataURL: "https://auth.example.test/.well-known/oauth-authorization-server",
+			HTTPClient: &http.Client{
+				Transport: metadataRoundTripFunc(func(*http.Request) (*http.Response, error) {
+					if calls.Add(1) == 1 {
+						panic("transport boom")
+					}
+					return jsonMetadataResponse(`{"issuer":"https://auth.example.test"}`), nil
+				}),
+			},
+		})
+
+		assert.PanicsWithValue(t, "transport boom", func() {
+			_, _ = handler.GetServerMetadata(t.Context())
+		})
+
+		md, err := handler.GetServerMetadata(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, "https://auth.example.test", md.Issuer)
+	})
+
+	t.Run("transport Goexit unblocks waiters without hanging", func(t *testing.T) {
+		var calls atomic.Int32
+		handler := NewOAuthHandler(OAuthConfig{
+			AuthServerMetadataURL: "https://auth.example.test/.well-known/oauth-authorization-server",
+			HTTPClient: &http.Client{
+				Transport: metadataRoundTripFunc(func(*http.Request) (*http.Response, error) {
+					if calls.Add(1) == 1 {
+						runtime.Goexit()
+					}
+					return jsonMetadataResponse(`{"issuer":"https://auth.example.test"}`), nil
+				}),
+			},
+		})
+
+		_, err := handler.GetServerMetadata(t.Context())
+		require.Error(t, err)
+
+		md, err := handler.GetServerMetadata(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, "https://auth.example.test", md.Issuer)
+	})
+}
+
+func TestOAuthHandler_GetServerMetadata_ResetInvalidatesInFlightWithoutLoop(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var hits atomic.Int32
+		handler := NewOAuthHandler(OAuthConfig{
+			HTTPClient: &http.Client{
+				Transport: metadataRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+					hits.Add(1)
+					if r.URL.Path == "/new-prm" {
+						return jsonMetadataResponse(`{"resource":"https://auth.example.test","authorization_servers":["https://auth.example.test"]}`), nil
+					}
+					if r.URL.Path == "/.well-known/oauth-authorization-server" {
+						return jsonMetadataResponse(`{"issuer":"https://auth.example.test"}`), nil
+					}
+					<-r.Context().Done()
+					return nil, r.Context().Err()
+				}),
+			},
+		})
+		handler.SetBaseURL("https://auth.example.test")
+
+		done := make(chan error, 1)
+		go func() {
+			_, err := handler.GetServerMetadata(t.Context())
+			done <- err
+		}()
+		synctest.Wait()
+
+		// Resetting the PRM URL invalidates and cancels the in-flight discovery without restarting in a loop.
+		handler.SetProtectedResourceMetadataURL("https://auth.example.test/new-prm")
+		require.Error(t, <-done)
+		assert.Equal(t, int32(1), hits.Load())
+
+		// The next call discovers cleanly against the updated PRM URL.
+		md, err := handler.GetServerMetadata(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, "https://auth.example.test", md.Issuer)
+	})
 }

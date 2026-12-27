@@ -343,23 +343,32 @@ func (t AuthorizationTransaction) GoString() string {
 	return t.String()
 }
 
+type metadataDiscoveryFlight struct {
+	done       chan struct{}
+	gen        uint64
+	waiters    int
+	cancel     context.CancelFunc
+	metadata   *AuthServerMetadata
+	err        error
+	panicValue any
+	panicked   bool
+}
+
 // OAuthHandler handles OAuth authentication for HTTP requests
 type OAuthHandler struct {
 	config           OAuthConfig
 	httpClient       *http.Client
 	serverMetadata   *AuthServerMetadata
 	metadataFetchErr error
-	// metadataOnce gates the discovery RPCs so they run once per
-	// OAuthHandler, or again after a discovery that failed. It is a pointer
-	// (rather than an embedded value) so SetProtectedResourceMetadataURL
-	// can swap in a fresh sync.Once without racing against a concurrently
-	// running Do on the previous instance. The pointer itself is protected by metadataMu; callers
-	// snapshot the pointer under the lock and then invoke Do without
-	// holding the lock.
-	metadataOnce *sync.Once
-	baseURL      string
+	// metadataGen increments whenever SetProtectedResourceMetadataURL invalidates
+	// cached or in-flight discovery state. metadataFlight deduplicates concurrent
+	// discovery calls without tying waiters to another caller's context.
+	metadataGen    uint64
+	metadataFlight *metadataDiscoveryFlight
+	baseURL        string
 	// metadataMu protects baseURL, serverMetadata, metadataFetchErr,
-	// metadataOnce, config.ProtectedResourceMetadataURL, knownIssuer, and resourceURL.
+	// metadataGen, metadataFlight, config.ProtectedResourceMetadataURL,
+	// knownIssuer, and resourceURL.
 	// It MUST NOT be held across HTTP I/O — see getServerMetadata for the
 	// snapshot/publish discipline that keeps network round trips out of
 	// the critical section (#871).
@@ -666,11 +675,13 @@ func (h *OAuthHandler) SetProtectedResourceMetadataURL(u string) {
 	h.config.ProtectedResourceMetadataURL = u
 	h.serverMetadata = nil
 	h.metadataFetchErr = nil
-	// Install a fresh sync.Once so the next getServerMetadata call
-	// triggers re-discovery. Replacing the pointer (rather than mutating
-	// the pointed-to value) keeps this safe against concurrent Do calls
-	// that captured the previous instance.
-	h.metadataOnce = &sync.Once{}
+	// Advance the generation and cancel any in-flight discovery so subsequent
+	// getServerMetadata calls discover against the updated URL.
+	h.metadataGen++
+	if h.metadataFlight != nil {
+		h.metadataFlight.cancel()
+		h.metadataFlight = nil
+	}
 	h.resourceURL = ""
 }
 
@@ -871,91 +882,143 @@ type metadataDiscoveryResult struct {
 
 // getServerMetadata fetches the OAuth server metadata.
 //
-// Discovery is gated by metadataOnce so the network round trips happen
-// once per OAuthHandler, or again after a discovery that failed. metadataMu
-// is taken only to snapshot configuration inputs before the fetch and to
-// publish the result afterwards; it is intentionally NOT held while HTTP
-// requests are in flight so that concurrent callers of other
-// metadataMu-guarded methods (e.g. SetProtectedResourceMetadataURL,
-// getResourceURL, validateAdvertisedPRMURL) are not blocked on network I/O.
-// See #871.
+// Concurrent calls share a single in-flight discovery whose HTTP requests run
+// on a context detached from any individual caller's deadline/cancellation so
+// one caller cancelling does not poison live peers, while each waiter still
+// honors its own ctx cancellation. The underlying discovery is cancelled when
+// the last waiter leaves or when SetProtectedResourceMetadataURL invalidates
+// the current generation. metadataMu is taken only to snapshot configuration
+// inputs before the fetch and to publish the result afterwards; it is
+// intentionally NOT held while HTTP requests are in flight (#871).
 func (h *OAuthHandler) getServerMetadata(ctx context.Context) (*AuthServerMetadata, error) {
-	// Snapshot (and lazily initialize) the current sync.Once under the
-	// lock. Using a pointer means SetProtectedResourceMetadataURL can
-	// install a fresh once without racing with a Do already in flight on
-	// the previous instance.
-	h.metadataMu.Lock()
-	if h.metadataOnce == nil {
-		h.metadataOnce = &sync.Once{}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	once := h.metadataOnce
+
+	h.metadataMu.Lock()
+	if h.serverMetadata != nil {
+		md := h.serverMetadata
+		h.metadataMu.Unlock()
+		return md, nil
+	}
+	flight := h.metadataFlight
+	if flight == nil {
+		fetchCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+		flight = &metadataDiscoveryFlight{
+			done:   make(chan struct{}),
+			gen:    h.metadataGen,
+			cancel: cancel,
+		}
+		h.metadataFlight = flight
+		go h.runMetadataDiscovery(fetchCtx, flight)
+	}
+	flight.waiters++
 	h.metadataMu.Unlock()
 
-	once.Do(func() {
-		result, err := h.fetchServerMetadata(ctx)
+	select {
+	case <-ctx.Done():
 		h.metadataMu.Lock()
-		defer h.metadataMu.Unlock()
-		// If SetProtectedResourceMetadataURL swapped in a fresh sync.Once
-		// while the fetch was in flight, the configuration that produced
-		// `result` is now stale. Discard the result instead of letting it
-		// clobber the newer state; the next getServerMetadata call will
-		// drive re-discovery through the new once.
-		if h.metadataOnce != once {
-			return
-		}
-		// A failed discovery is reported to the callers waiting on it, but
-		// not kept: it may come from the first caller's context ending or
-		// from a network error, so the next call discovers again. Each
-		// discovery reports its own failure, not one left by the last.
-		h.metadataFetchErr = nil
-		defer func() {
-			if h.metadataFetchErr != nil {
-				h.metadataOnce = &sync.Once{}
+		flight.waiters--
+		if flight.waiters == 0 {
+			if h.metadataFlight == flight {
+				h.metadataFlight = nil
 			}
-		}()
-		if err != nil {
-			h.metadataFetchErr = err
-			return
+			flight.cancel()
 		}
-		// Only overwrite serverMetadata on a positive result. Preserving the
-		// existing value on a no-op fetch (nil metadata, nil error) matches
-		// the prior behavior where fetchMetadataFromURL silently returned on
-		// non-200 responses without touching shared state.
-		if result.metadata != nil {
-			h.serverMetadata = result.metadata
-			h.knownIssuer = result.metadata.Issuer
-			h.metadataFetchErr = nil
-		}
-		if result.resourceURL != "" {
-			h.resourceURL = result.resourceURL
-		}
-		// Discovery completed without producing metadata or an error (e.g. a
-		// non-2xx response handled by fetchMetadataFromURL). Record an explicit
-		// error — including the discovery target — so callers receive an
-		// error instead of a nil *AuthServerMetadata, which they would
-		// dereference and panic on. Skip when serverMetadata is already
-		// populated: a no-op re-discovery preserves the prior value.
-		if h.serverMetadata == nil && h.metadataFetchErr == nil {
-			if h.config.AuthServerMetadataURL != "" {
-				h.metadataFetchErr = fmt.Errorf("authorization server metadata unavailable: discovery at %q returned no metadata", h.config.AuthServerMetadataURL)
-			} else {
-				h.metadataFetchErr = errors.New("authorization server metadata unavailable: auto-discovery from the server base URL returned no metadata")
-			}
-		}
-	})
-
-	h.metadataMu.Lock()
-	defer h.metadataMu.Unlock()
-	if h.metadataFetchErr != nil {
-		return nil, h.metadataFetchErr
+		h.metadataMu.Unlock()
+		return nil, ctx.Err()
+	case <-flight.done:
 	}
-	// Defensive backstop: a concurrent SetProtectedResourceMetadataURL may have
-	// reset state after our once ran. Never return (nil, nil) — every caller
-	// dereferences the returned metadata.
-	if h.serverMetadata == nil {
+
+	if flight.panicked {
+		panic(flight.panicValue)
+	}
+	if flight.err != nil {
+		return nil, flight.err
+	}
+	h.metadataMu.Lock()
+	stale := h.metadataGen != flight.gen
+	h.metadataMu.Unlock()
+	if stale {
 		return nil, errors.New("authorization server metadata unavailable")
 	}
-	return h.serverMetadata, nil
+	if flight.metadata != nil {
+		return flight.metadata, nil
+	}
+	return nil, errors.New("authorization server metadata unavailable")
+}
+
+func (h *OAuthHandler) runMetadataDiscovery(ctx context.Context, flight *metadataDiscoveryFlight) {
+	completed := false
+	var result metadataDiscoveryResult
+	var fetchErr error
+
+	defer func() {
+		flight.cancel()
+		if r := recover(); r != nil {
+			flight.panicValue = r
+			flight.panicked = true
+		} else if !completed {
+			fetchErr = errors.New("authorization server metadata discovery exited unexpectedly")
+		}
+
+		h.metadataMu.Lock()
+		active := h.metadataFlight == flight
+		if active {
+			h.metadataFlight = nil
+		}
+		if !flight.panicked {
+			if active && h.metadataGen == flight.gen {
+				h.publishMetadataDiscoveryLocked(result, fetchErr, flight)
+			} else {
+				flight.err = errors.New("authorization server metadata unavailable")
+			}
+		}
+		h.metadataMu.Unlock()
+		close(flight.done)
+	}()
+
+	result, fetchErr = h.fetchServerMetadata(ctx)
+	completed = true
+}
+
+func (h *OAuthHandler) publishMetadataDiscoveryLocked(
+	result metadataDiscoveryResult,
+	err error,
+	flight *metadataDiscoveryFlight,
+) {
+	h.metadataFetchErr = nil
+	if err != nil {
+		h.metadataFetchErr = err
+		flight.err = err
+		return
+	}
+	// Only overwrite serverMetadata on a positive result. Preserving the
+	// existing value on a no-op fetch (nil metadata, nil error) matches
+	// the prior behavior where fetchMetadataFromURL silently returned on
+	// non-200 responses without touching shared state.
+	if result.metadata != nil {
+		h.serverMetadata = result.metadata
+		h.knownIssuer = result.metadata.Issuer
+	}
+	if result.resourceURL != "" {
+		h.resourceURL = result.resourceURL
+	}
+	// Discovery completed without producing metadata or an error (e.g. a
+	// non-2xx response handled by fetchMetadataFromURL). Record an explicit
+	// error — including the discovery target — so callers receive an
+	// error instead of a nil *AuthServerMetadata, which they would
+	// dereference and panic on.
+	if h.serverMetadata == nil {
+		if h.config.AuthServerMetadataURL != "" {
+			h.metadataFetchErr = fmt.Errorf("authorization server metadata unavailable: discovery at %q returned no metadata", h.config.AuthServerMetadataURL)
+		} else {
+			h.metadataFetchErr = errors.New("authorization server metadata unavailable: auto-discovery from the server base URL returned no metadata")
+		}
+		flight.err = h.metadataFetchErr
+		return
+	}
+	flight.metadata = h.serverMetadata
 }
 
 // fetchServerMetadata performs OAuth server metadata discovery without
