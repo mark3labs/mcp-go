@@ -160,14 +160,12 @@ func TestOAuth_AdvertisedMetadataDeclaringTheOrigin(t *testing.T) {
 	}
 }
 
-func TestOAuth_RepeatedChallengeDuringDiscovery(t *testing.T) {
-	challenge := func(url string) *http.Response {
-		return &http.Response{Header: http.Header{"Www-Authenticate": {`Bearer resource_metadata="` + url + `"`}}}
-	}
+func TestStreamableHTTP_RefusedListenerDuringDiscovery(t *testing.T) {
 	tests := []struct {
-		name     string
-		again    string
-		accepted bool
+		name string
+		// again is the metadata URL of the second 401 response.
+		again string
+		keeps bool
 	}{
 		{"with the same metadata URL", "/slow", true},
 		{"with another metadata URL", "/other", false},
@@ -177,44 +175,56 @@ func TestOAuth_RepeatedChallengeDuringDiscovery(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			discovering, release := make(chan struct{}), make(chan struct{})
 			protected := oauthProtectedServer(t, "/metadata", "/mcp")
+			metadataURL := make(chan string, 2)
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path != "/slow" {
+				switch r.URL.Path {
+				case "/mcp":
+					w.Header().Set("WWW-Authenticate", `Bearer resource_metadata="http://`+r.Host+<-metadataURL+`"`)
+					w.WriteHeader(http.StatusUnauthorized)
+				case "/slow":
+					close(discovering)
+					select {
+					case <-release:
+					case <-r.Context().Done():
+					}
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"resource":              "http://" + r.Host + "/mcp",
+						"authorization_servers": []string{protected.URL + "/auth"},
+					})
+				default:
 					w.WriteHeader(http.StatusNotFound)
-					return
 				}
-				close(discovering)
-				select {
-				case <-release:
-				case <-r.Context().Done():
-				}
-				w.Header().Set("Content-Type", "application/json")
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"resource":              "http://" + r.Host + "/mcp",
-					"authorization_servers": []string{protected.URL + "/auth"},
-				})
 			}))
 			defer server.Close()
-			transport, err := NewStreamableHTTP(server.URL+"/mcp", WithHTTPOAuth(oauthConfigWithoutToken()))
+			config := oauthConfigWithoutToken()
+			require.NoError(t, config.TokenStore.SaveToken(t.Context(), &Token{AccessToken: "revoked"}))
+			transport, err := NewStreamableHTTP(server.URL+"/mcp", WithHTTPOAuth(config))
 			require.NoError(t, err)
 			defer transport.Close()
-			handler := transport.GetOAuthHandler()
-			handler.HandleUnauthorizedResponse(challenge(server.URL + "/slow"))
+			listen := func(advertised string) {
+				metadataURL <- advertised
+				_, err := transport.createGETConnectionToServer(t.Context(), t.Context())
+				var authErr *OAuthAuthorizationRequiredError
+				require.ErrorAs(t, err, &authErr)
+				assert.Equal(t, server.URL+advertised, authErr.ResourceMetadataURL)
+				assert.Equal(t, server.URL+advertised, authErr.Handler.config.ProtectedResourceMetadataURL)
+			}
+			listen("/slow")
 			result := make(chan error, 1)
 			go func() {
-				_, err := handler.GetServerMetadata(t.Context())
+				_, err := transport.GetOAuthHandler().GetServerMetadata(t.Context())
 				result <- err
 			}()
 			<-discovering
 
-			handler.HandleUnauthorizedResponse(challenge(server.URL + tt.again))
+			listen(tt.again)
 			close(release)
 
-			err = <-result
-			assert.Equal(t, server.URL+tt.again, handler.config.ProtectedResourceMetadataURL)
-			if tt.accepted {
-				require.NoError(t, err)
+			if tt.keeps {
+				require.NoError(t, <-result)
 			} else {
-				require.Error(t, err)
+				require.Error(t, <-result)
 			}
 		})
 	}

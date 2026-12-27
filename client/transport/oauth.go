@@ -731,10 +731,17 @@ func extractOAuthError(body []byte, statusCode int, context string) error {
 // header, prefer HandleUnauthorizedResponse, which applies origin
 // validation before storing.
 func (h *OAuthHandler) SetProtectedResourceMetadataURL(u string) {
+	h.setProtectedResourceMetadataURL(u, false)
+}
+
+func (h *OAuthHandler) setProtectedResourceMetadataURL(u string, onlyNew bool) {
 	h.credentialsMu.Lock()
 	defer h.credentialsMu.Unlock()
 	h.metadataMu.Lock()
 	defer h.metadataMu.Unlock()
+	if onlyNew && h.config.ProtectedResourceMetadataURL == u {
+		return
+	}
 	h.config.ProtectedResourceMetadataURL = u
 	h.serverMetadata = nil
 	h.metadataFetchErr = nil
@@ -763,11 +770,15 @@ func (h *OAuthHandler) SetProtectedResourceMetadataURL(u string) {
 // misconfigured resource from redirecting clients to an attacker's
 // metadata endpoint.
 //
-// A discovery in flight goes on if the URL stays the same: a listener that is
-// refused gets the same challenge each time it reconnects.
-//
 // It is safe to call with a nil response.
 func (h *OAuthHandler) HandleUnauthorizedResponse(resp *http.Response) {
+	h.handleUnauthorizedResponse(resp, false)
+}
+
+// handleUnauthorizedResponse does the work of
+// [OAuthHandler.HandleUnauthorizedResponse]. With onlyNew, a metadata URL that
+// is already known changes nothing.
+func (h *OAuthHandler) handleUnauthorizedResponse(resp *http.Response, onlyNew bool) {
 	if resp == nil {
 		return
 	}
@@ -776,20 +787,10 @@ func (h *OAuthHandler) HandleUnauthorizedResponse(resp *http.Response) {
 			if err := h.validateAdvertisedPRMURL(candidate); err != nil {
 				continue
 			}
-			if !h.isDiscoveringFrom(candidate) {
-				h.SetProtectedResourceMetadataURL(candidate)
-			}
+			h.setProtectedResourceMetadataURL(candidate, onlyNew)
 			return
 		}
 	}
-}
-
-// isDiscoveringFrom reports whether a discovery that starts at this protected
-// resource metadata URL is in flight.
-func (h *OAuthHandler) isDiscoveringFrom(metadataURL string) bool {
-	h.metadataMu.Lock()
-	defer h.metadataMu.Unlock()
-	return h.metadataFlight != nil && h.config.ProtectedResourceMetadataURL == metadataURL
 }
 
 // validateAdvertisedPRMURL enforces that a PRM URL advertised by the
