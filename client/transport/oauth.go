@@ -1512,7 +1512,12 @@ func (h *OAuthHandler) performRegistration(ctx context.Context, metadata *AuthSe
 		"token_endpoint_auth_method": "none", // For public clients
 		"grant_types":                []string{"authorization_code", "refresh_token"},
 		"response_types":             []string{"code"},
-		"scope":                      strings.Join(h.config.Scopes, " "),
+	}
+
+	// RFC 7591 §2: a server may give the client default scopes only when scope
+	// is omitted, so an empty one must not be sent.
+	if len(h.config.Scopes) > 0 {
+		regRequest["scope"] = strings.Join(h.config.Scopes, " ")
 	}
 
 	if h.config.ClientURI != "" {
