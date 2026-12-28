@@ -153,6 +153,27 @@ func TestInProcessSession_ChannelAndServerNotificationsKeepOrder(t *testing.T) {
 	requireDelivered(t, done)
 }
 
+func TestInProcessSession_ForwardNotificationsStopsWhenChannelCloses(t *testing.T) {
+	srv, session, delivered := newForwardingSession(t)
+	ctx, handled := session.TrackNotifications(srv.WithContext(t.Context(), session))
+	require.NoError(t, srv.SendNotificationToClient(ctx, "notifications/own", nil))
+	close(session.NotificationChannel())
+	done := handled()
+
+	require.Equal(t, "notifications/own", <-delivered)
+	requireDelivered(t, done)
+	select {
+	case method := <-delivered:
+		t.Fatalf("delivered %q after the channel was closed", method)
+	case <-time.After(50 * time.Millisecond):
+	}
+	require.Eventually(t, func() bool {
+		session.trackMu.Lock()
+		defer session.trackMu.Unlock()
+		return session.forwardStopped
+	}, 5*time.Second, time.Millisecond)
+}
+
 func TestInProcessSession_ClientNotificationsSeesServerNotifications(t *testing.T) {
 	srv, session, delivered := newForwardingSession(t)
 	ctx, handled := session.TrackNotifications(srv.WithContext(t.Context(), session))

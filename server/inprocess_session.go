@@ -86,15 +86,19 @@ func (s *InProcessSession) ClientNotifications() <-chan mcp.JSONRPCNotification 
 
 // ForwardNotifications starts a goroutine that passes the notifications of s
 // to deliver, one at a time and in the order they were queued, until ctx is
-// done. It reads the same channel as ClientNotifications, so another reader
-// takes notifications away from it. It must be called at most once.
+// done or the channel is closed. It reads the same channel as
+// ClientNotifications, so another reader takes notifications away from it. It
+// must be called at most once.
 func (s *InProcessSession) ForwardNotifications(ctx context.Context, deliver func(mcp.JSONRPCNotification)) {
 	go func() {
 		defer s.stopForwarding()
 		for ctx.Err() == nil {
 			select {
 			case <-ctx.Done():
-			case notification := <-s.notifications:
+			case notification, ok := <-s.notifications:
+				if !ok {
+					return
+				}
 				tracker := s.takeTracked(notification)
 				deliver(notification)
 				if tracker != nil {
