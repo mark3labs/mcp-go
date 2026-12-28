@@ -1136,7 +1136,7 @@ func (lw *lockedWriter) Write(p []byte) (int, error) {
 }
 
 // ServeStdio is a convenience function that creates and starts a StdioServer with os.Stdin and os.Stdout.
-// It sets up signal handling for graceful shutdown on SIGTERM and SIGINT.
+// It sets up signal handling for graceful shutdown on SIGTERM and SIGINT, and removes it before returning.
 // Returns an error if the server encounters any issues during operation.
 func ServeStdio(server *MCPServer, opts ...StdioOption) error {
 	s := NewStdioServer(server)
@@ -1145,17 +1145,10 @@ func ServeStdio(server *MCPServer, opts ...StdioOption) error {
 		opt(s)
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	// Set up signal handling
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, syscall.SIGTERM, syscall.SIGINT)
-
-	go func() {
-		<-sigChan
-		cancel()
-	}()
+	// stop restores the previous signal behavior, so once ServeStdio has
+	// returned, SIGTERM and SIGINT reach the program as they did before.
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
 
 	return s.Listen(ctx, os.Stdin, os.Stdout)
 }
