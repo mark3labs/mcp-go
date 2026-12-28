@@ -161,3 +161,72 @@ func TestStreamableHTTP_TerminatedSessionDoesNotLeakListeningPump(t *testing.T) 
 		t.Fatal("attach must return a closed connection for a terminated session stream")
 	}
 }
+
+// TestStreamableHTTP_CleanupRacingWithListeningStreamRegistration verifies
+// that a GET holding a session cannot register a new listening stream after
+// session termination has started, and that cleanup leaves no stream or pump
+// entries behind.
+func TestStreamableHTTP_CleanupRacingWithListeningStreamRegistration(t *testing.T) {
+	mcpServer := NewMCPServer("test", "1.0")
+	eventStore := NewInMemoryEventStore()
+	handler := NewStreamableHTTPServer(mcpServer,
+		WithStateful(true),
+		WithEventStore(eventStore),
+	)
+	t.Cleanup(func() { _ = handler.Shutdown(t.Context()) })
+
+	const sessionID = "cleanup-racing-session"
+	session := handler.newSession(sessionID)
+	handler.activeSessions.Store(sessionID, session)
+
+	// Register the stream as if an earlier GET already established it.
+	original := handler.ensureListeningStream(sessionID, session)
+	require.NotNil(t, original)
+	require.False(t, original.closed)
+
+	// Hold the lifecycle lock to make registration overlap with termination.
+	// A GET that already holds this session must wait for the lock.
+	session.lifecycleMu.Lock()
+
+	ensureStarted := make(chan struct{})
+	ensureDone := make(chan *resumableStream, 1)
+	go func() {
+		close(ensureStarted)
+		ensureDone <- handler.ensureListeningStream(sessionID, session)
+	}()
+
+	<-ensureStarted
+
+	// Termination closes done while holding the same lifecycle lock used by
+	// ensureListeningStream. Once the lock is released, the waiting GET must
+	// observe the closed session instead of registering a stream or pump.
+	session.closeDone()
+	session.lifecycleMu.Unlock()
+
+	var returned *resumableStream
+	select {
+	case returned = <-ensureDone:
+	case <-time.After(time.Second):
+		t.Fatal("ensureListeningStream did not return after session termination")
+	}
+	require.NotNil(t, returned)
+	require.True(t, returned.closed,
+		"GET must not register a listening stream after session termination")
+
+	// Run the actual session cleanup to remove the stream registered by the
+	// earlier GET and verify that the racing GET did not resurrect any state.
+	handler.cleanupSessionState(t.Context(), sessionID)
+
+	_, exists := handler.listeningStreams.Load(sessionID)
+	require.False(t, exists, "listening stream entry remained after cleanup")
+
+	_, exists = handler.listeningPumpStops.Load(sessionID)
+	require.False(t, exists, "listening pump entry remained after cleanup")
+
+	var remaining int
+	handler.resumableStreams.Range(func(_, _ any) bool {
+		remaining++
+		return true
+	})
+	require.Zero(t, remaining, "resumable stream entries remained after cleanup")
+}

@@ -286,6 +286,8 @@ func (st *resumableStream) serve(w HTTPResponseWriter, r *HTTPRequest, conn *res
 // ensureListeningStream returns the session's standalone listening stream,
 // creating it, along with the pump that feeds it, on first use.
 func (s *StreamableHTTPServer) ensureListeningStream(sessionID string, session *streamableHttpSession) *resumableStream {
+	session.lifecycleMu.Lock()
+	defer session.lifecycleMu.Unlock()
 	select {
 	case <-session.done:
 		return &resumableStream{

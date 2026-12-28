@@ -2026,7 +2026,18 @@ func (s *StreamableHTTPServer) sessionOwnedBy(r *HTTPRequest, mgr SessionIdManag
 
 // cleanupSessionState removes all per-session transport state for the given session ID.
 func (s *StreamableHTTPServer) cleanupSessionState(ctx context.Context, sessionID string) {
-	if s.eventStore != nil {
+	var session *streamableHttpSession
+	if v, ok := s.activeSessions.Load(sessionID); ok {
+		session, _ = v.(*streamableHttpSession)
+	}
+	if session != nil {
+		session.lifecycleMu.Lock()
+		session.closeDone()
+		if s.eventStore != nil {
+			s.cleanupResumableState(ctx, sessionID)
+		}
+		session.lifecycleMu.Unlock()
+	} else if s.eventStore != nil {
 		s.cleanupResumableState(ctx, sessionID)
 	}
 	// End the session's pending server-initiated requests and drop its
@@ -2543,6 +2554,9 @@ type streamableHttpSession struct {
 	subscriptionMu     sync.RWMutex
 	listening          bool
 	subscriptionFilter mcp.SubscriptionFilter
+	// lifecycleMu serializes listening stream registration against session
+	// termination so teardown cannot race ahead of stream/pump setup.
+	lifecycleMu sync.Mutex
 }
 
 func newStreamableHttpSession(sessionID string, toolStore *sessionToolsStore, resourcesStore *sessionResourcesStore, templatesStore *sessionResourceTemplatesStore, levels *sessionLogLevelsStore, requestIDCounter *atomic.Int64) *streamableHttpSession {
