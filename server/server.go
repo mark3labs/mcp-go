@@ -877,7 +877,7 @@ func (s *MCPServer) AddResources(resources ...ServerResource) {
 	s.resourcesMu.Unlock()
 
 	// When the list of available resources changes, servers that declared the listChanged capability SHOULD send a notification
-	if s.capabilities.resources.listChanged {
+	if s.resourcesListChanged() {
 		// Send notification to all initialized sessions
 		s.SendNotificationToAllClients(mcp.MethodNotificationResourcesListChanged, nil)
 	}
@@ -892,7 +892,7 @@ func (s *MCPServer) SetResources(resources ...ServerResource) {
 		s.resources[item.Resource.URI] = resourceEntry{resource: item.Resource, handler: item.Handler}
 	}
 	s.resourcesMu.Unlock()
-	if s.capabilities.resources.listChanged {
+	if s.resourcesListChanged() {
 		s.SendNotificationToAllClients(mcp.MethodNotificationResourcesListChanged, nil)
 	}
 }
@@ -918,7 +918,7 @@ func (s *MCPServer) DeleteResources(uris ...string) {
 	s.resourcesMu.Unlock()
 
 	// Send notification to all initialized sessions if listChanged capability is enabled and we actually remove a resource
-	if exists && s.capabilities.resources != nil && s.capabilities.resources.listChanged {
+	if exists && s.resourcesListChanged() {
 		s.SendNotificationToAllClients(mcp.MethodNotificationResourcesListChanged, nil)
 	}
 }
@@ -950,7 +950,7 @@ func (s *MCPServer) RemoveResource(uri string) {
 	s.resourcesMu.Unlock()
 
 	// Send notification to all initialized sessions if listChanged capability is enabled and we actually remove a resource
-	if exists && s.capabilities.resources != nil && s.capabilities.resources.listChanged {
+	if exists && s.resourcesListChanged() {
 		s.SendNotificationToAllClients(mcp.MethodNotificationResourcesListChanged, nil)
 	}
 }
@@ -978,7 +978,7 @@ func (s *MCPServer) AddResourceTemplates(resourceTemplates ...ServerResourceTemp
 	s.resourcesMu.Unlock()
 
 	// When the list of available resources changes, servers that declared the listChanged capability SHOULD send a notification
-	if s.capabilities.resources.listChanged {
+	if s.resourcesListChanged() {
 		// Send notification to all initialized sessions
 		s.SendNotificationToAllClients(mcp.MethodNotificationResourcesListChanged, nil)
 	}
@@ -1002,7 +1002,7 @@ func (s *MCPServer) SetResourceTemplates(templates ...ServerResourceTemplate) {
 		s.nextResourceTemplateOrder++
 	}
 	s.resourcesMu.Unlock()
-	if s.capabilities.resources.listChanged {
+	if s.resourcesListChanged() {
 		s.SendNotificationToAllClients(mcp.MethodNotificationResourcesListChanged, nil)
 	}
 }
@@ -1027,7 +1027,7 @@ func (s *MCPServer) AddPrompts(prompts ...ServerPrompt) {
 	s.promptsMu.Unlock()
 
 	// When the list of available prompts changes, servers that declared the listChanged capability SHOULD send a notification.
-	if s.capabilities.prompts.listChanged {
+	if s.promptsListChanged() {
 		// Send notification to all initialized sessions
 		s.SendNotificationToAllClients(mcp.MethodNotificationPromptsListChanged, nil)
 	}
@@ -1049,7 +1049,7 @@ func (s *MCPServer) SetPrompts(prompts ...ServerPrompt) {
 		s.promptHandlers[item.Prompt.Name] = item.Handler
 	}
 	s.promptsMu.Unlock()
-	if s.capabilities.prompts.listChanged {
+	if s.promptsListChanged() {
 		s.SendNotificationToAllClients(mcp.MethodNotificationPromptsListChanged, nil)
 	}
 }
@@ -1068,7 +1068,7 @@ func (s *MCPServer) DeletePrompts(names ...string) {
 	s.promptsMu.Unlock()
 
 	// Send notification to all initialized sessions if listChanged capability is enabled, and we actually remove a prompt
-	if exists && s.capabilities.prompts != nil && s.capabilities.prompts.listChanged {
+	if exists && s.promptsListChanged() {
 		// Send notification to all initialized sessions
 		s.SendNotificationToAllClients(mcp.MethodNotificationPromptsListChanged, nil)
 	}
@@ -1171,6 +1171,30 @@ func (s *MCPServer) implicitlyRegisterCapabilities(check func() bool, register f
 	s.capabilitiesMu.Unlock()
 }
 
+func (s *MCPServer) toolsListChanged() bool {
+	s.capabilitiesMu.RLock()
+	defer s.capabilitiesMu.RUnlock()
+	return s.capabilities.tools != nil && s.capabilities.tools.listChanged
+}
+
+func (s *MCPServer) resourcesListChanged() bool {
+	s.capabilitiesMu.RLock()
+	defer s.capabilitiesMu.RUnlock()
+	return s.capabilities.resources != nil && s.capabilities.resources.listChanged
+}
+
+func (s *MCPServer) resourcesSubscribeEnabled() bool {
+	s.capabilitiesMu.RLock()
+	defer s.capabilitiesMu.RUnlock()
+	return s.capabilities.resources != nil && s.capabilities.resources.subscribe
+}
+
+func (s *MCPServer) promptsListChanged() bool {
+	s.capabilitiesMu.RLock()
+	defer s.capabilitiesMu.RUnlock()
+	return s.capabilities.prompts != nil && s.capabilities.prompts.listChanged
+}
+
 // AddTools registers multiple tools at once
 func (s *MCPServer) AddTools(tools ...ServerTool) {
 	s.implicitlyRegisterToolCapabilities()
@@ -1201,7 +1225,7 @@ func (s *MCPServer) AddTools(tools ...ServerTool) {
 	s.toolsMu.Unlock()
 
 	// When the list of available tools changes, servers that declared the listChanged capability SHOULD send a notification.
-	if s.capabilities.tools.listChanged {
+	if s.toolsListChanged() {
 		// Send notification to all initialized sessions
 		s.SendNotificationToAllClients(mcp.MethodNotificationToolsListChanged, nil)
 	}
@@ -1235,7 +1259,7 @@ func (s *MCPServer) AddTaskTools(taskTools ...ServerTaskTool) {
 	s.toolsMu.Unlock()
 
 	// When the list of available tools changes, servers that declared the listChanged capability SHOULD send a notification.
-	if s.capabilities.tools.listChanged {
+	if s.toolsListChanged() {
 		// Send notification to all initialized sessions
 		s.SendNotificationToAllClients(mcp.MethodNotificationToolsListChanged, nil)
 	}
@@ -1274,7 +1298,7 @@ func (s *MCPServer) SetTools(tools ...ServerTool) {
 	s.outputValidator.invalidateAll()
 
 	// When the list of available tools changes, servers that declared the listChanged capability SHOULD send a notification.
-	if s.capabilities.tools.listChanged {
+	if s.toolsListChanged() {
 		// Send notification to all initialized sessions
 		s.SendNotificationToAllClients(mcp.MethodNotificationToolsListChanged, nil)
 	}
@@ -1328,7 +1352,7 @@ func (s *MCPServer) DeleteTools(names ...string) {
 	s.outputValidator.invalidate(names...)
 
 	// When the list of available tools changes, servers that declared the listChanged capability SHOULD send a notification.
-	if exists && s.capabilities.tools != nil && s.capabilities.tools.listChanged {
+	if exists && s.toolsListChanged() {
 		// Send notification to all initialized sessions
 		s.SendNotificationToAllClients(mcp.MethodNotificationToolsListChanged, nil)
 	}
@@ -1514,7 +1538,7 @@ func (s *MCPServer) handleSubscribe(
 	id any,
 	request mcp.SubscribeRequest,
 ) (*mcp.EmptyResult, *requestError) {
-	if s.capabilities.resources == nil || !s.capabilities.resources.subscribe {
+	if !s.resourcesSubscribeEnabled() {
 		return nil, &requestError{
 			id:   id,
 			code: mcp.METHOD_NOT_FOUND,
@@ -1557,7 +1581,7 @@ func (s *MCPServer) handleUnsubscribe(
 	id any,
 	request mcp.UnsubscribeRequest,
 ) (*mcp.EmptyResult, *requestError) {
-	if s.capabilities.resources == nil || !s.capabilities.resources.subscribe {
+	if !s.resourcesSubscribeEnabled() {
 		return nil, &requestError{
 			id:   id,
 			code: mcp.METHOD_NOT_FOUND,
