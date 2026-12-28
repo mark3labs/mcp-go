@@ -470,6 +470,9 @@ func NewStreamableHTTPServer(server *MCPServer, opts ...StreamableHTTPOption) *S
 		sessionOwners:            newSessionOwnerStore(),
 	}
 	s.pendingRequests = newPendingRequestTable(s.sessionOwners)
+	s.pendingRequests.onRelease = func(sessionID string) {
+		s.removeStreamState(context.Background(), sessionID)
+	}
 	s.tasksCtx, s.cancelTasks = context.WithCancel(context.Background())
 
 	// Apply all options
@@ -1168,6 +1171,10 @@ func (s *StreamableHTTPServer) handlePost(w HTTPResponseWriter, r *HTTPRequest) 
 		}
 		closeDone = scoped.close
 		ctx = context.WithValue(ctx, requestScopedSSEKey{}, scoped)
+		if sessionID != "" {
+			s.pendingRequests.beginPOST(sessionID)
+			defer s.pendingRequests.endPOST(sessionID)
+		}
 	}
 
 	go func() {
@@ -1657,6 +1664,7 @@ func (s *StreamableHTTPServer) handleGet(w HTTPResponseWriter, r *HTTPRequest) {
 			writeHTTPErrorf(w, http.StatusBadRequest, "Session registration failed: %v", err)
 			return
 		}
+		s.pendingRequests.unretain(sessionKey)
 		if !resumable {
 			defer s.disconnectGETStream(r.ctx(), sessionKey)
 		}
@@ -2189,6 +2197,7 @@ func (s *StreamableHTTPServer) cleanupSessionState(ctx context.Context, sessionI
 	// owned.
 	s.pendingRequests.mu.Lock()
 	s.pendingRequests.cancelSession(sessionID)
+	delete(s.pendingRequests.retained, sessionID)
 	s.sessionOwners.delete(sessionID)
 	s.pendingRequests.mu.Unlock()
 	s.sessionLastActive.Delete(sessionID)
@@ -2199,21 +2208,30 @@ func (s *StreamableHTTPServer) cleanupSessionState(ctx context.Context, sessionI
 // disconnected without ending the session: a POST of the same session may
 // still be served and can reach the client on its own stream. While such a
 // POST awaits an answer from the client, the state that the answer and the
-// POST's stream depend on stays, until the session is deleted or swept.
+// POST's stream depend on stays, until the session's last POST and its last
+// request are done, or the session is deleted or swept.
 func (s *StreamableHTTPServer) disconnectGETStream(ctx context.Context, sessionID string) {
 	s.pendingRequests.mu.Lock()
 	awaited := s.pendingRequests.cancelGETRequests(sessionID)
-	if !awaited {
+	if awaited {
+		s.pendingRequests.retained[sessionID] = struct{}{}
+	} else {
 		s.sessionOwners.delete(sessionID)
 	}
 	s.pendingRequests.mu.Unlock()
 	if !awaited {
-		if s.eventStore != nil {
-			s.cleanupResumableState(ctx, sessionID)
-		}
-		s.sessionLastActive.Delete(sessionID)
+		s.removeStreamState(ctx, sessionID)
 	}
 	s.unregisterSession(ctx, sessionID)
+}
+
+// removeStreamState removes what a disconnected session keeps besides its
+// owner record.
+func (s *StreamableHTTPServer) removeStreamState(ctx context.Context, sessionID string) {
+	if s.eventStore != nil {
+		s.cleanupResumableState(ctx, sessionID)
+	}
+	s.sessionLastActive.Delete(sessionID)
 }
 
 // unregisterSession closes the session's GET stream and removes the session
@@ -2573,6 +2591,13 @@ type pendingRequestTable struct {
 	// says when the last one is gone. Holding the lifetimes weakly keeps the
 	// map from growing with every ID a client ever sent.
 	lifetimes map[string]weak.Pointer[sessionLifetime]
+	// posts counts the POSTs being served per session ID.
+	posts map[string]int
+	// retained holds the sessions whose GET stream disconnected while a
+	// request on a POST was pending. Their state is removed, and onRelease
+	// called, once no POST is served and no request is pending.
+	retained  map[string]struct{}
+	onRelease func(sessionID string)
 }
 
 // sessionLifetime is shared by the session objects created for one session ID
@@ -2583,7 +2608,12 @@ type sessionLifetime struct {
 }
 
 func newPendingRequestTable(owners *sessionOwnerStore) *pendingRequestTable {
-	return &pendingRequestTable{owners: owners, lifetimes: make(map[string]weak.Pointer[sessionLifetime])}
+	return &pendingRequestTable{
+		owners:    owners,
+		lifetimes: make(map[string]weak.Pointer[sessionLifetime]),
+		posts:     make(map[string]int),
+		retained:  make(map[string]struct{}),
+	}
 }
 
 // lifetime returns the current lifetime of the session, or nil for a request
@@ -2641,6 +2671,62 @@ func (t *pendingRequestTable) add(key pendingRequestKey, req pendingClientReques
 	}
 	t.requests.Store(key, req)
 	return nil
+}
+
+// remove drops a request whose caller stopped waiting.
+func (t *pendingRequestTable) remove(key pendingRequestKey) {
+	t.mu.Lock()
+	t.requests.Delete(key)
+	t.releaseAndUnlock(key.sessionID)
+}
+
+func (t *pendingRequestTable) beginPOST(sessionID string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.posts[sessionID]++
+}
+
+func (t *pendingRequestTable) endPOST(sessionID string) {
+	t.mu.Lock()
+	if t.posts[sessionID]--; t.posts[sessionID] == 0 {
+		delete(t.posts, sessionID)
+	}
+	t.releaseAndUnlock(sessionID)
+}
+
+// unretain is for a new GET stream of the session, whose own disconnect
+// decides about the state again.
+func (t *pendingRequestTable) unretain(sessionID string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	delete(t.retained, sessionID)
+}
+
+// releaseAndUnlock removes the state of a retained session that nothing needs
+// anymore. The caller must hold the lock, which is released before onRelease
+// calls into the event store.
+func (t *pendingRequestTable) releaseAndUnlock(sessionID string) {
+	if _, ok := t.retained[sessionID]; !ok || t.posts[sessionID] > 0 || t.hasPending(sessionID) {
+		t.mu.Unlock()
+		return
+	}
+	delete(t.retained, sessionID)
+	if t.owners != nil {
+		t.owners.delete(sessionID)
+	}
+	t.mu.Unlock()
+	if t.onRelease != nil {
+		t.onRelease(sessionID)
+	}
+}
+
+func (t *pendingRequestTable) hasPending(sessionID string) (found bool) {
+	t.requests.Range(func(key, _ any) bool {
+		pendingKey, ok := key.(pendingRequestKey)
+		found = ok && pendingKey.sessionID == sessionID
+		return !found
+	})
+	return found
 }
 
 // moveToGET records that the request takes the GET stream after all.
@@ -3032,7 +3118,7 @@ func requestClient[T interface {
 	if err := s.pendingRequests.add(pendingKey, pending, s.lifetime, s.ownerBound); err != nil {
 		return samplingResponseItem{}, err
 	}
-	defer s.pendingRequests.requests.Delete(pendingKey)
+	defer s.pendingRequests.remove(pendingKey)
 
 	closed := func(stage string) (samplingResponseItem, error) {
 		select {

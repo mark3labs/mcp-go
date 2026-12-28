@@ -258,6 +258,112 @@ func TestStreamableHTTPServer_GETDisconnectKeepsRequestSentOnPOST(t *testing.T) 
 	}
 }
 
+// The servers here have no idle sweeper and get no DELETE, so only the POST
+// itself can release what was kept for it.
+func TestStreamableHTTPServer_RetainedStateIsReleasedAfterPOST(t *testing.T) {
+	type elicitation struct {
+		ID     int64  `json:"id"`
+		Method string `json:"method"`
+	}
+	for _, tt := range []struct {
+		name       string
+		eventStore bool
+		hangUp     bool
+		reconnect  bool
+	}{
+		{name: "answered"},
+		{name: "answered with event store", eventStore: true},
+		{name: "client hangs up", hangUp: true},
+		{name: "new GET stream", reconnect: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			const owner = "alice"
+			mcpServer := NewMCPServer("test-server", "1.0.0", WithElicitation())
+			mcpServer.AddTool(mcp.NewTool("ask twice"), func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+				for range 2 {
+					if _, err := mcpServer.RequestElicitation(ctx, mcp.ElicitationRequest{
+						Params: mcp.ElicitationParams{Message: "Proceed?", RequestedSchema: map[string]any{"type": "object"}},
+					}); err != nil {
+						return nil, err
+					}
+				}
+				return mcp.NewToolResultText("done"), nil
+			})
+			opts := []StreamableHTTPOption{WithSessionOwner(headerSessionOwner)}
+			if tt.eventStore {
+				opts = append(opts, WithEventStore(NewInMemoryEventStore()))
+			}
+			srv := NewStreamableHTTPServer(mcpServer, opts...)
+			testServer := httptest.NewServer(srv)
+			defer testServer.Close()
+			defer testServer.CloseClientConnections()
+
+			active := func(sessionID string) bool {
+				_, ok := srv.activeSessions.Load(sessionID)
+				return ok
+			}
+			requireReleased := func() {
+				require.Eventually(t, func() bool {
+					streams := 0
+					srv.resumableStreams.Range(func(_, _ any) bool { streams++; return true })
+					return ownerRecordCount(srv.sessionOwners) == 0 && streams == 0
+				}, 5*time.Second, time.Millisecond)
+			}
+
+			_, disconnect := openOwnerGET(t, testServer.URL, "", owner, "")
+			var sessionID string
+			srv.activeSessions.Range(func(key, _ any) bool {
+				sessionID, _ = key.(string)
+				return false
+			})
+			require.NotEmpty(t, sessionID)
+			call := postOwnerJSON(t, testServer.URL, sessionID, owner, map[string]any{
+				"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": map[string]any{"name": "ask twice"},
+			})
+			stream := bufio.NewReader(call.Body)
+			var question elicitation
+			readSSEData(t, stream, &question)
+			disconnect()
+			require.Eventually(t, func() bool { return !active(sessionID) }, 5*time.Second, time.Millisecond)
+
+			if tt.hangUp {
+				require.Equal(t, 1, ownerRecordCount(srv.sessionOwners))
+				require.NoError(t, call.Body.Close())
+				requireReleased()
+				return
+			}
+			if tt.reconnect {
+				_, disconnect = openOwnerGET(t, testServer.URL, sessionID, owner, "")
+				require.True(t, active(sessionID))
+			}
+			for i := range 2 {
+				if i > 0 {
+					question = elicitation{}
+					readSSEData(t, stream, &question)
+				}
+				require.Equal(t, string(mcp.MethodElicitationCreate), question.Method)
+				answer := postOwnerJSON(t, testServer.URL, sessionID, owner, map[string]any{
+					"jsonrpc": "2.0", "id": question.ID, "result": map[string]any{"action": "accept", "content": map[string]any{}},
+				})
+				require.Equal(t, http.StatusAccepted, answer.StatusCode)
+			}
+			var final struct {
+				ID int64 `json:"id"`
+			}
+			readSSEData(t, stream, &final)
+			require.Equal(t, int64(7), final.ID)
+
+			if tt.reconnect {
+				_, err := io.Copy(io.Discard, stream)
+				require.NoError(t, err)
+				require.Never(t, func() bool { return ownerRecordCount(srv.sessionOwners) == 0 }, 50*time.Millisecond, 5*time.Millisecond)
+				disconnect()
+			}
+			requireReleased()
+		})
+	}
+}
+
 func TestPendingRequestTable_DropsUnusedLifetimes(t *testing.T) {
 	table := newPendingRequestTable(nil)
 	for i := range 100 {
