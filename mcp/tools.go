@@ -705,6 +705,21 @@ func (r CallToolRequest) RequireBoolSlice(key string) ([]bool, error) {
 	return nil, fmt.Errorf("required argument %q not found", key)
 }
 
+// structuredContentForMarshal selects the structuredContent value to encode.
+// Non-null raw JSON takes precedence to preserve number precision. An explicit
+// null is kept only when no replacement value was populated, and empty or
+// whitespace-only raw JSON falls back to the decoded value.
+func structuredContentForMarshal(structured any, raw json.RawMessage) (any, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) > 0 && (structured == nil || !bytes.Equal(trimmed, []byte("null"))) {
+		return raw, true
+	}
+	if structured != nil {
+		return structured, true
+	}
+	return nil, false
+}
+
 // MarshalJSON implements custom JSON marshaling for CallToolResult
 func (r CallToolResult) MarshalJSON() ([]byte, error) {
 	m := make(map[string]any)
@@ -728,10 +743,8 @@ func (r CallToolResult) MarshalJSON() ([]byte, error) {
 	m["content"] = content
 
 	// Marshal StructuredContent if present
-	if trimmed := bytes.TrimSpace(r.RawStructuredContent); len(trimmed) > 0 && (r.StructuredContent == nil || !bytes.Equal(trimmed, []byte("null"))) {
-		m["structuredContent"] = json.RawMessage(r.RawStructuredContent)
-	} else if r.StructuredContent != nil {
-		m["structuredContent"] = r.StructuredContent
+	if value, ok := structuredContentForMarshal(r.StructuredContent, r.RawStructuredContent); ok {
+		m["structuredContent"] = value
 	}
 
 	// Marshal IsError if true

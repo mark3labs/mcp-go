@@ -1560,15 +1560,15 @@ type ToolResultContent struct {
 func (ToolResultContent) isContent() {}
 
 // MarshalJSON implements custom JSON marshaling for ToolResultContent.
-// structuredContent is written from RawStructuredContent when it is set.
+// Non-null RawStructuredContent takes precedence to preserve precision.
 func (t ToolResultContent) MarshalJSON() ([]byte, error) {
 	type alias ToolResultContent
 	out := struct {
 		alias
 		StructuredContent any `json:"structuredContent,omitempty"`
-	}{alias: alias(t), StructuredContent: t.StructuredContent}
-	if len(t.RawStructuredContent) > 0 {
-		out.StructuredContent = t.RawStructuredContent
+	}{alias: alias(t)}
+	if value, ok := structuredContentForMarshal(t.StructuredContent, t.RawStructuredContent); ok {
+		out.StructuredContent = value
 	}
 	return json.Marshal(out)
 }
@@ -1976,9 +1976,9 @@ func (r TaskResultResult) MarshalJSON() ([]byte, error) {
 	out := struct {
 		alias
 		StructuredContent any `json:"structuredContent,omitempty"`
-	}{alias: alias(r), StructuredContent: r.StructuredContent}
-	if len(r.RawStructuredContent) > 0 {
-		out.StructuredContent = r.RawStructuredContent
+	}{alias: alias(r)}
+	if value, ok := structuredContentForMarshal(r.StructuredContent, r.RawStructuredContent); ok {
+		out.StructuredContent = value
 	}
 	return json.Marshal(out)
 }
