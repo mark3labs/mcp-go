@@ -92,7 +92,7 @@ func multiRoundTrip[T any](
 			loadShedding = 0
 		}
 
-		if attempt >= c.maxRoundTrips() {
+		if attempt > c.maxRoundTrips() {
 			return nil, fmt.Errorf("%w (%d)", ErrMaxInputRoundTripsExceeded, c.maxRoundTrips())
 		}
 
@@ -166,6 +166,9 @@ func (c *Client) fulfillInputRequest(
 		}
 		if request.Elicitation == nil {
 			return mcp.InputResponse{}, fmt.Errorf("elicitation input request has no params")
+		}
+		if !elicitationModeDeclared(c.requestCapabilities(ctx).Elicitation, request.Elicitation.Mode) {
+			return mcp.InputResponse{}, fmt.Errorf("elicitation mode %q was not declared by the client", request.Elicitation.Mode)
 		}
 		result, err := c.elicitationHandler.Elicit(ctx, mcp.ElicitationRequest{
 			Request: mcp.Request{Method: string(mcp.MethodElicitationCreate)},

@@ -198,6 +198,14 @@ func main() {
 }
 ```
 
+### The stdio hello-tool request path
+
+![The stdio hello-tool request path](docs/diagrams/request-path.svg)
+
+Forward path for the README hello tool over stdio after initialization. Worker queues, middleware, cancellation and the JSON-RPC response path are omitted. Other transports and task-augmented tools are outside this diagram.
+
+[Editable source](docs/diagrams/request-path.yaml) · [Source references and regeneration](docs/diagrams/request-path.md)
+
 ## What is MCP?
 
 The [Model Context Protocol (MCP)](https://modelcontextprotocol.io) lets you build servers that expose data and functionality to LLM applications in a secure, standardized way. Think of it like a web API, but specifically designed for LLM interactions.

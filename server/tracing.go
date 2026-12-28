@@ -8,9 +8,14 @@ import (
 	"github.com/mark3labs/mcp-go/tracing"
 )
 
+// The OpenTelemetry MCP semantic conventions name the method and tool
+// attributes mcp.method.name and gen_ai.tool.name. Spans carry both those and
+// the earlier mcp.method and mcp.tool.name, which are deprecated.
 const (
 	attrMethod          = "mcp.method"
+	attrMethodName      = "mcp.method.name"
 	attrToolName        = "mcp.tool.name"
+	attrGenAIToolName   = "gen_ai.tool.name"
 	attrSessionID       = "mcp.session.id"
 	attrProtocolVersion = "mcp.protocol.version"
 )
@@ -20,8 +25,10 @@ const (
 //   - mcp.<method> (server) around every dispatched JSON-RPC method
 //   - tool.<name> (internal) around every tool handler invocation
 //
-// Span attributes: mcp.method, mcp.tool.name (tools/call), mcp.session.id
-// (when set), mcp.protocol.version (from the Mcp-Protocol-Version header).
+// Span attributes: mcp.method.name, gen_ai.tool.name (tools/call),
+// mcp.session.id (when set), mcp.protocol.version (from the
+// Mcp-Protocol-Version header). The deprecated mcp.method and mcp.tool.name
+// are set alongside them.
 //
 // For end-to-end propagation install a Propagator with WithPropagator as
 // well. Tool-handler panics surface in span status only when paired with
@@ -35,6 +42,20 @@ func WithTracer(tracer tracing.Tracer) ServerOption {
 		s.toolMiddlewareMu.Lock()
 		s.toolHandlerMiddlewares = append(s.toolHandlerMiddlewares, toolTracingMiddleware(tracer))
 		s.toolMiddlewareMu.Unlock()
+	}
+}
+
+// WithSemConvSpanNames names the message spans of [WithTracer] as the
+// OpenTelemetry MCP semantic conventions do: "tools/call get_weather" rather
+// than "mcp.tools/call". The tool.<name> spans keep their name.
+//
+// The span starts as "<method>". The tool or prompt name is added once the
+// server has found that tool or prompt, so names a client makes up do not end
+// up in span names. This needs a span that implements [tracing.NameSetter], as
+// those of the otel module do; other spans stay "<method>".
+func WithSemConvSpanNames() ServerOption {
+	return func(s *MCPServer) {
+		s.semConvSpanNames = true
 	}
 }
 
@@ -83,7 +104,7 @@ func (s *MCPServer) startMessageSpan(
 	}
 	ctx = propagator.Extract(ctx, headers)
 
-	attrs := []tracing.Attribute{tracing.String(attrMethod, method)}
+	attrs := []tracing.Attribute{tracing.String(attrMethodName, method), tracing.String(attrMethod, method)}
 	if session := ClientSessionFromContext(ctx); session != nil {
 		if id := session.SessionID(); id != "" {
 			attrs = append(attrs, tracing.String(attrSessionID, id))
@@ -97,7 +118,12 @@ func (s *MCPServer) startMessageSpan(
 	if tracer == nil {
 		tracer = tracing.NoopTracer()
 	}
-	ctx, span := tracer.Start(ctx, "mcp."+method, tracing.SpanKindServer, attrs...)
+	name := "mcp." + method
+	if s.semConvSpanNames {
+		name = method
+	}
+	ctx, span := tracer.Start(ctx, name, tracing.SpanKindServer, attrs...)
+	ctx = tracing.ContextWithSpan(ctx, span)
 
 	return ctx, func(resp mcp.JSONRPCMessage) {
 		if e, ok := resp.(mcp.JSONRPCError); ok {
@@ -107,16 +133,25 @@ func (s *MCPServer) startMessageSpan(
 	}
 }
 
+// nameMessageSpan adds the target of the request to the name of the message
+// span in ctx. Call it only with the name of a registered tool or prompt.
+func (s *MCPServer) nameMessageSpan(ctx context.Context, method mcp.MCPMethod, target string) {
+	if !s.semConvSpanNames || target == "" {
+		return
+	}
+	if span, ok := tracing.SpanFromContext(ctx).(tracing.NameSetter); ok {
+		span.SetName(string(method) + " " + target)
+	}
+}
+
 func toolTracingMiddleware(tracer tracing.Tracer) ToolHandlerMiddleware {
 	return func(next ToolHandlerFunc) ToolHandlerFunc {
 		return func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 			name := request.Params.Name
 			parent := tracing.SpanFromContext(ctx)
-			parent.SetAttributes(tracing.String(attrToolName, name))
+			toolAttrs := []tracing.Attribute{tracing.String(attrGenAIToolName, name), tracing.String(attrToolName, name)}
 
-			ctx, span := tracer.Start(ctx, "tool."+name, tracing.SpanKindInternal,
-				tracing.String(attrToolName, name),
-			)
+			ctx, span := tracer.Start(ctx, "tool."+name, tracing.SpanKindInternal, toolAttrs...)
 			defer span.End()
 
 			result, err := next(ctx, request)
