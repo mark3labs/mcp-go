@@ -212,6 +212,28 @@ call that needs input the client has not declared. Manual mode covers multi
 round-trip results only: on a connection that negotiated an earlier protocol
 version, the server sends its requests directly and they still need handlers.
 
+### Migrating manual clients
+
+With protocol version 2026-07-28, `tools/call` and `prompts/get` return
+`-32021` instead of `input_required` if the client hasn't declared the
+input it needs to handle. The JSON-RPC response lists the missing capabilities
+in `error.data.requiredCapabilities`.
+
+If you used `WithManualInputRoundTrips()` alone, add `WithClientCapabilities`
+as in the example above. An empty `elicitation` object covers forms.
+To handle both forms and URLs, declare both modes explicitly. For sampling
+with `tools` or `toolChoice`, declare `sampling.tools` too:
+
+```go
+client.WithClientCapabilities(mcp.ClientCapabilities{
+    Elicitation: &mcp.ElicitationCapability{Form: &struct{}{}, URL: &struct{}{}},
+    Sampling:    &mcp.SamplingCapability{Tools: &struct{}{}},
+})
+```
+
+Registering handlers still advertises forms and plain sampling by default.
+Only opt into the additional features your handlers or relay can support.
+
 A relay that serves several callers over one client can declare each caller's
 capabilities per request instead. Capabilities set with
 `client.WithRequestClientCapabilities` on a call's context replace the client's

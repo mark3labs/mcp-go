@@ -14,6 +14,7 @@ import (
 
 	"github.com/mark3labs/mcp-go/client/transport"
 	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/mark3labs/mcp-go/server"
 )
 
 type recordingElicitationHandler struct{ calls atomic.Int32 }
@@ -214,4 +215,75 @@ func TestManualInputRoundTrips(t *testing.T) {
 			})
 		}
 	}
+}
+
+func newManualClient(t *testing.T, srv *server.MCPServer, opts ...ClientOption) *Client {
+	t.Helper()
+	c, err := NewInProcessClientWithOptions(srv, append(opts, WithManualInputRoundTrips())...)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, c.Close()) })
+	require.NoError(t, c.Start(t.Context()))
+	_, err = c.Initialize(t.Context(), mcp.InitializeRequest{})
+	require.NoError(t, err)
+	return c
+}
+
+func TestManualInputCapabilities(t *testing.T) {
+	srv := server.NewMCPServer("test", "1", server.WithToolCapabilities(true))
+	srv.AddTool(mcp.NewTool("ask"), func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return server.NewInputRequestBuilder("state").
+			Elicit("auth", mcp.ElicitationParams{
+				Mode: mcp.ElicitationModeURL, Message: "Authorize access",
+				URL: "https://example.com", ElicitationID: "id",
+			}).
+			Sample("lookup", mcp.CreateMessageParams{
+				Messages:  []mcp.SamplingMessage{{Role: mcp.RoleUser, Content: mcp.NewTextContent("Look this up")}},
+				MaxTokens: 10, Tools: []mcp.Tool{mcp.NewTool("lookup")},
+			}).ToolResult(), nil
+	})
+	c := newManualClient(t, srv, WithElicitationHandler(&MockElicitationHandler{}), WithSamplingHandler(&MockSamplingHandler{}))
+
+	// Handlers alone declare baseline capabilities.
+	req := mcp.CallToolRequest{Params: mcp.CallToolParams{Name: "ask"}}
+	_, err := c.CallTool(t.Context(), req)
+	var missing mcp.MissingRequiredClientCapabilityError
+	require.ErrorAs(t, err, &missing)
+	assert.Equal(t, "elicitation, sampling", missing.Capability)
+
+	ctx := WithRequestClientCapabilities(t.Context(), mcp.ClientCapabilities{
+		Elicitation: &mcp.ElicitationCapability{URL: &struct{}{}},
+		Sampling:    &mcp.SamplingCapability{Tools: &struct{}{}},
+	})
+	result, err := c.CallTool(ctx, req)
+	require.NoError(t, err)
+	require.True(t, result.NeedsInput())
+	assert.Contains(t, result.InputRequests, "auth")
+	assert.Contains(t, result.InputRequests, "lookup")
+}
+
+func TestManualPromptRequiresDeclaredElicitation(t *testing.T) {
+	srv := server.NewMCPServer("test", "1", server.WithPromptCapabilities(true))
+	srv.AddPrompt(mcp.NewPrompt("ask"), func(context.Context, mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+		return server.NewInputRequestBuilder("step1").Elicit("name", mcp.ElicitationParams{
+			Message: "What is your name?",
+			RequestedSchema: map[string]any{
+				"type":       "object",
+				"properties": map[string]any{"name": map[string]any{"type": "string"}},
+			},
+		}).PromptResult(), nil
+	})
+	req := mcp.GetPromptRequest{Params: mcp.GetPromptParams{Name: "ask"}}
+	_, err := newManualClient(t, srv).GetPrompt(t.Context(), req)
+	var missing mcp.MissingRequiredClientCapabilityError
+	require.ErrorAs(t, err, &missing)
+	assert.Equal(t, "elicitation", missing.Capability)
+
+	c := newManualClient(t, srv, WithClientCapabilities(mcp.ClientCapabilities{
+		Elicitation: &mcp.ElicitationCapability{},
+	}))
+	result, err := c.GetPrompt(t.Context(), req)
+	require.NoError(t, err)
+	require.True(t, result.NeedsInput())
+	assert.Equal(t, "step1", result.RequestState)
+	assert.Contains(t, result.InputRequests, "name")
 }
