@@ -2857,6 +2857,40 @@ func TestStreamableHTTP_DeleteNotAllowedOmitsGETWhenStreamingDisabled(t *testing
 	assert.Equal(t, http.MethodPost, delResp.Header.Get("Allow"))
 }
 
+func TestStreamableHTTP_DeleteNotAllowedAllowHeaderMatchesWriter(t *testing.T) {
+	tests := []struct {
+		name  string
+		wrap  func(http.ResponseWriter) http.ResponseWriter
+		allow string
+	}{
+		{
+			name:  "streaming writer",
+			wrap:  func(w http.ResponseWriter) http.ResponseWriter { return w },
+			allow: "GET, POST",
+		},
+		{
+			name:  "non-streaming writer",
+			wrap:  func(w http.ResponseWriter) http.ResponseWriter { return struct{ http.ResponseWriter }{w} },
+			allow: http.MethodPost,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			httpServer := NewStreamableHTTPServer(NewMCPServer("test-server", "1.0.0"))
+			sessionID := (&StatelessGeneratingSessionIdManager{}).Generate()
+
+			req := httptest.NewRequest(http.MethodDelete, "/mcp", nil)
+			req.Header.Set(HeaderKeySessionID, sessionID)
+			rec := httptest.NewRecorder()
+			httpServer.ServeHTTP(tt.wrap(rec), req)
+
+			assert.Equal(t, http.StatusMethodNotAllowed, rec.Code)
+			assert.Equal(t, tt.allow, rec.Header().Get("Allow"))
+		})
+	}
+}
+
 func TestStreamableHTTP_HeadReturns200(t *testing.T) {
 	mcpServer := NewMCPServer("test-mcp-server", "1.0")
 	sseServer := NewStreamableHTTPServer(mcpServer)

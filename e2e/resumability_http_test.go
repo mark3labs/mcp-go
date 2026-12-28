@@ -618,7 +618,8 @@ func TestResumability_UnknownLastEventID(t *testing.T) {
 // Terminating a session purges its recorded events: an event id that resumed
 // fine while the session lived is rejected after DELETE.
 func TestResumability_TerminatedSessionCannotResume(t *testing.T) {
-	mcpServer, ts, _ := startServer(t, server.NewInMemoryEventStore(), server.WithStateful(true))
+	store := server.NewInMemoryEventStore()
+	mcpServer, ts, _ := startServer(t, store, server.WithStateful(true))
 	sid := initSession(t, ts)
 
 	resp, cancelGET := openGET(t, ts, sid, "")
@@ -647,6 +648,10 @@ func TestResumability_TerminatedSessionCannotResume(t *testing.T) {
 
 	rejected, _ := openGET(t, ts, sid, ev.id)
 	assert.Equal(t, http.StatusNotFound, rejected.StatusCode)
+
+	// The 404 comes from session validation, so check the purge on the store.
+	_, err = store.ReplayEventsAfter(t.Context(), sid, ev.id, func(string, json.RawMessage) error { return nil })
+	assert.ErrorIs(t, err, server.ErrUnknownEventID)
 }
 
 // An event id recorded for one session cannot be used to resume from another

@@ -1723,7 +1723,7 @@ func (s *StreamableHTTPServer) handleDelete(w HTTPResponseWriter, r *HTTPRequest
 		// RFC 9110 section 15.5.6 requires an Allow header on 405 responses.
 		// DELETE is refused here, so advertise the methods this endpoint still
 		// accepts on the 2025-11-25 Streamable HTTP flow.
-		w.Header().Set("Allow", s.legacySessionAllowHeader())
+		w.Header().Set("Allow", s.legacySessionAllowHeader(w))
 		writeHTTPError(w, "Session termination not allowed", http.StatusMethodNotAllowed)
 		return
 	}
@@ -1735,9 +1735,10 @@ func (s *StreamableHTTPServer) handleDelete(w HTTPResponseWriter, r *HTTPRequest
 
 // legacySessionAllowHeader lists the methods a 2025-11-25 Streamable HTTP
 // endpoint still accepts when DELETE is refused. GET is omitted when
-// streaming is disabled, because handleGet already answers GET with 405.
-func (s *StreamableHTTPServer) legacySessionAllowHeader() string {
-	if s.disableStreaming {
+// streaming is disabled or w cannot stream, because handleGet answers GET with
+// 405 in both cases.
+func (s *StreamableHTTPServer) legacySessionAllowHeader(w HTTPResponseWriter) string {
+	if s.disableStreaming || !w.CanStream() {
 		return http.MethodPost
 	}
 	return http.MethodGet + ", " + http.MethodPost
