@@ -722,11 +722,16 @@ On protocol versions before `2026-07-28`, notifications arrive on the transport 
 
 `mcp.JSONRPCNotification.Params` is an `mcp.NotificationParams` struct. Marshal it back to JSON before unmarshalling into a typed params value.
 
+A handler registered with `OnNotification` stays registered for the life of the client. The examples below check a context so that handlers do nothing once their scope ends.
+
 ### Basic Notification Handling
 
 ```go
 func handleNotifications(ctx context.Context, c *client.Client) {
     c.OnNotification(func(notification mcp.JSONRPCNotification) {
+        if ctx.Err() != nil {
+            return
+        }
         handleNotification(notification)
     })
 
@@ -801,7 +806,13 @@ func handleToolUpdateNotification(notification mcp.JSONRPCNotification) {
 
 ```go
 func listenForChanges(ctx context.Context, c *client.Client) error {
+    ctx, cancel := context.WithCancel(ctx)
+    defer cancel()
+
     c.OnNotification(func(notification mcp.JSONRPCNotification) {
+        if ctx.Err() != nil {
+            return
+        }
         log.Printf("notification: %s", notification.Method)
     })
 
@@ -889,6 +900,10 @@ func (nm *NotificationManager) AddHandler(method string, handler NotificationHan
 }
 
 func (nm *NotificationManager) processNotification(notification mcp.JSONRPCNotification) {
+    if nm.ctx.Err() != nil {
+        return
+    }
+
     nm.mutex.RLock()
     handlers := append([]NotificationHandler(nil), nm.handlers[notification.Method]...)
     nm.mutex.RUnlock()

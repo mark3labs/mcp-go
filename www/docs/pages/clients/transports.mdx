@@ -623,6 +623,7 @@ type ResilientSSEClient struct {
     ctx         context.Context
     cancel      context.CancelFunc
     reconnectCh chan struct{}
+    handlers    []func(mcp.JSONRPCNotification)
     mutex       sync.RWMutex
 }
 
@@ -660,6 +661,11 @@ func (rsc *ResilientSSEClient) connect() error {
     )
     if err != nil {
         return err
+    }
+
+    // Register the stored handlers on the replacement client
+    for _, handler := range rsc.handlers {
+        client.OnNotification(handler)
     }
 
     if err := client.Initialize(rsc.ctx); err != nil {
@@ -719,17 +725,15 @@ func (rsc *ResilientSSEClient) CallTool(ctx context.Context, req mcp.CallToolReq
     return result, err
 }
 
-func (rsc *ResilientSSEClient) OnNotification(handler func(mcp.JSONRPCNotification)) error {
-    rsc.mutex.RLock()
-    client := rsc.client
-    rsc.mutex.RUnlock()
+// OnNotification registers a handler that is kept across reconnects.
+func (rsc *ResilientSSEClient) OnNotification(handler func(mcp.JSONRPCNotification)) {
+    rsc.mutex.Lock()
+    defer rsc.mutex.Unlock()
 
-    if client == nil {
-        return fmt.Errorf("client not connected")
+    rsc.handlers = append(rsc.handlers, handler)
+    if rsc.client != nil {
+        rsc.client.OnNotification(handler)
     }
-
-    client.OnNotification(handler)
-    return nil
 }
 
 func (rsc *ResilientSSEClient) Close() error {

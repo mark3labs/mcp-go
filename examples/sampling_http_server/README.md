@@ -97,7 +97,7 @@ You can test the server using the `sampling_http_client` example:
    go run examples/sampling_http_client/main.go
    ```
 
-3. The client will connect and be ready to handle sampling requests from the server.
+3. The client will connect, call `ask_llm`, handle the sampling request from the server, and log the result.
 
 ## Production Considerations
 

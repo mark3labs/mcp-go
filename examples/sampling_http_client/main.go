@@ -56,7 +56,7 @@ func main() {
 
 	// Create HTTP transport directly
 	httpTransport, err := transport.NewStreamableHTTP(
-		"http://localhost:8080", // Replace with your MCP server URL
+		"http://localhost:8080/mcp", // Replace with your MCP server URL
 		// You can add HTTP-specific options here like headers, OAuth, etc.
 	)
 	if err != nil {
@@ -80,7 +80,8 @@ func main() {
 	// Initialize the MCP session
 	initRequest := mcp.InitializeRequest{
 		Params: mcp.InitializeParams{
-			ProtocolVersion: mcp.LATEST_PROTOCOL_VERSION,
+			// Server-initiated sampling requires a version before 2026-07-28.
+			ProtocolVersion: mcp.ProtocolVersion20251125,
 			Capabilities:    mcp.ClientCapabilities{
 				// Sampling capability will be automatically added by the client
 			},
@@ -100,8 +101,23 @@ func main() {
 	log.Println("The client is now ready to handle sampling requests from the server.")
 	log.Println("When the server sends a sampling request, the MockSamplingHandler will process it.")
 
-	// In a real application, you would keep the client running to handle sampling requests
-	// For this example, we'll just demonstrate that it's working
+	// Call the server's ask_llm tool, which sends a sampling request back to this client
+	result, err := mcpClient.CallTool(ctx, mcp.CallToolRequest{
+		Params: mcp.CallToolParams{
+			Name: "ask_llm",
+			Arguments: map[string]any{
+				"question": "What is the capital of France?",
+			},
+		},
+	})
+	if err != nil {
+		log.Fatalf("Failed to call ask_llm: %v", err)
+	}
+	for _, content := range result.Content {
+		if textContent, ok := content.(mcp.TextContent); ok {
+			log.Printf("ask_llm result: %s", textContent.Text)
+		}
+	}
 
 	// Keep the client running (in a real app, you'd have your main application logic here)
 	sigChan := make(chan os.Signal, 1)
