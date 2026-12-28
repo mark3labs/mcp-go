@@ -2033,11 +2033,9 @@ func (s *StreamableHTTPServer) cleanupSessionState(ctx context.Context, sessionI
 	if session != nil {
 		session.lifecycleMu.Lock()
 		session.closeDone()
-		if s.eventStore != nil {
-			s.cleanupResumableState(ctx, sessionID)
-		}
 		session.lifecycleMu.Unlock()
-	} else if s.eventStore != nil {
+	}
+	if s.eventStore != nil {
 		s.cleanupResumableState(ctx, sessionID)
 	}
 	// End the session's pending server-initiated requests and drop its
