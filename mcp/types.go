@@ -1530,10 +1530,32 @@ type ToolUseContent struct {
 	// Name is the name of the tool to call.
 	Name string `json:"name"`
 	// Input contains the arguments to pass to the tool, conforming to the tool's input schema.
+	// On wire decoding, integers outside the safe float64 integer range are
+	// kept as json.Number to preserve their exact value.
 	Input any `json:"input"`
 }
 
 func (ToolUseContent) isContent() {}
+
+// UnmarshalJSON keeps wide integer tool arguments intact without changing
+// the float64 representation of ordinary numbers.
+func (t *ToolUseContent) UnmarshalJSON(data []byte) error {
+	type alias ToolUseContent
+	var raw struct {
+		alias
+		Input json.RawMessage `json:"input"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	input, err := decodeToolUseInput(raw.Input)
+	if err != nil {
+		return err
+	}
+	*t = ToolUseContent(raw.alias)
+	t.Input = input
+	return nil
+}
 
 // ToolResultContent represents the result of a tool invocation within a sampling message.
 // It must have Type set to "tool_result".

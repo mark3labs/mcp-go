@@ -843,6 +843,16 @@ func parseWireSamplingContent(value any, raw json.RawMessage) (any, error) {
 		return nil, err
 	}
 	switch blocks := content.(type) {
+	case ToolUseContent:
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &fields); err != nil {
+			return nil, err
+		}
+		blocks.Input, err = decodeToolUseInput(fields["input"])
+		if err != nil {
+			return nil, err
+		}
+		return blocks, nil
 	case ToolResultContent:
 		if blocks.StructuredContent != nil {
 			var fields map[string]json.RawMessage
@@ -855,20 +865,72 @@ func parseWireSamplingContent(value any, raw json.RawMessage) (any, error) {
 	case []Content:
 		var fields []map[string]json.RawMessage
 		for i, block := range blocks {
-			result, ok := block.(ToolResultContent)
-			if !ok || result.StructuredContent == nil {
-				continue
-			}
-			if fields == nil {
-				if err := json.Unmarshal(raw, &fields); err != nil {
+			switch result := block.(type) {
+			case ToolUseContent:
+				if fields == nil {
+					if err := json.Unmarshal(raw, &fields); err != nil {
+						return nil, err
+					}
+				}
+				result.Input, err = decodeToolUseInput(fields[i]["input"])
+				if err != nil {
 					return nil, err
 				}
+				blocks[i] = result
+			case ToolResultContent:
+				if result.StructuredContent == nil {
+					continue
+				}
+				if fields == nil {
+					if err := json.Unmarshal(raw, &fields); err != nil {
+						return nil, err
+					}
+				}
+				result.RawStructuredContent = fields[i]["structuredContent"]
+				blocks[i] = result
 			}
-			result.RawStructuredContent = fields[i]["structuredContent"]
-			blocks[i] = result
 		}
 	}
 	return content, nil
+}
+
+// decodeToolUseInput preserves integers outside the safe float64 range,
+// including numbers nested in objects or arrays.
+func decodeToolUseInput(raw json.RawMessage) (any, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	var input any
+	if err := decoder.Decode(&input); err != nil {
+		return nil, err
+	}
+	return preserveToolUseInputNumbers(input), nil
+}
+
+func preserveToolUseInputNumbers(input any) any {
+	switch value := input.(type) {
+	case json.Number:
+		if integer, ok := integerRequestNumber(value); ok {
+			n, ok := integer.(int64)
+			if !ok || n < minSafeInteger || n > maxSafeInteger {
+				return value
+			}
+		}
+		if f, err := value.Float64(); err == nil {
+			return f
+		}
+	case map[string]any:
+		for key, member := range value {
+			value[key] = preserveToolUseInputNumbers(member)
+		}
+	case []any:
+		for i, member := range value {
+			value[i] = preserveToolUseInputNumbers(member)
+		}
+	}
+	return input
 }
 
 // resultEnvelope holds the fields a result carries outside its payload: the
