@@ -94,3 +94,15 @@ func TestWithTracer_RegistersToolMiddleware(t *testing.T) {
 	assert.Contains(t, tr.spans, "mcp.tools/call")
 	assert.Contains(t, tr.spans, "tool.echo")
 }
+
+func TestWithSemConvSpanNames_SpanWithoutSetName(t *testing.T) {
+	tr := &recordingTracer{}
+	s := NewMCPServer("trace-srv", "1.0", WithTracer(tr), WithSemConvSpanNames())
+	s.AddTool(mcp.Tool{Name: "echo"}, func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return mcp.NewToolResultText("ok"), nil
+	})
+
+	resp := s.HandleMessage(t.Context(), []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo"}}`))
+	require.IsType(t, mcp.JSONRPCResponse{}, resp)
+	assert.Equal(t, []string{"tools/call", "tool.echo"}, tr.spans)
+}

@@ -104,10 +104,12 @@ func (st *resumableStream) deliver(ctx context.Context, message any, last bool) 
 		st.server.logger.Error("Failed to store SSE event", "err", err, "stream", st.id)
 		eventID = ""
 	}
+	conn, postW := st.conn, st.postW
 	if last {
 		st.closed = true
+		st.postW = nil
+		st.retireIfDoneLocked()
 	}
-	conn, postW := st.conn, st.postW
 	st.mu.Unlock()
 
 	switch {
@@ -169,11 +171,21 @@ func (st *resumableStream) clearPostWriterIf(w HTTPResponseWriter) {
 	}
 }
 
+// retireIfDoneLocked removes completed request streams from the live index.
+// Keep an attached GET reachable until it drains the final event or is
+// superseded. Later resumes can replay directly from the event store.
+func (st *resumableStream) retireIfDoneLocked() {
+	if st.closed && st.conn == nil {
+		st.server.resumableStreams.Delete(st.id)
+	}
+}
+
 // detachLocked supersedes whatever is currently attached. Callers must hold mu.
 func (st *resumableStream) detachLocked() {
 	if st.conn != nil {
 		st.conn.closeGone()
 		st.conn = nil
+		st.retireIfDoneLocked()
 	}
 	st.postW = nil
 }
@@ -184,6 +196,7 @@ func (st *resumableStream) detachIf(conn *resumableConn) {
 	defer st.mu.Unlock()
 	if st.conn == conn {
 		st.conn = nil
+		st.retireIfDoneLocked()
 	}
 }
 
@@ -308,6 +321,9 @@ func (s *StreamableHTTPServer) startListeningPump(session *streamableHttpSession
 			case nt := <-session.notificationChannel:
 				st.deliver(ctx, nt, false)
 			case samplingReq := <-session.samplingRequestChan:
+				if !samplingReq.take() {
+					continue
+				}
 				st.deliver(ctx, mcp.JSONRPCRequest{
 					JSONRPC: "2.0",
 					ID:      mcp.NewRequestId(samplingReq.requestID),
@@ -316,7 +332,17 @@ func (s *StreamableHTTPServer) startListeningPump(session *streamableHttpSession
 					},
 					Params: samplingReq.request.CreateMessageParams,
 				}, false)
+				if cancel := samplingReq.wrote(); cancel != nil {
+					// The request's wait ended before its write finished:
+					// deliver the cancellation right behind it, on this
+					// stream, so the client never processes the request
+					// without its cancellation following.
+					st.deliver(ctx, *cancel, false)
+				}
 			case elicitationReq := <-session.elicitationRequestChan:
+				if !elicitationReq.take() {
+					continue
+				}
 				st.deliver(ctx, mcp.JSONRPCRequest{
 					JSONRPC: "2.0",
 					ID:      mcp.NewRequestId(elicitationReq.requestID),
@@ -325,7 +351,17 @@ func (s *StreamableHTTPServer) startListeningPump(session *streamableHttpSession
 					},
 					Params: elicitationReq.request.Params,
 				}, false)
+				if cancel := elicitationReq.wrote(); cancel != nil {
+					// The request's wait ended before its write finished:
+					// deliver the cancellation right behind it, on this
+					// stream, so the client never processes the request
+					// without its cancellation following.
+					st.deliver(ctx, *cancel, false)
+				}
 			case rootsReq := <-session.rootsRequestChan:
+				if !rootsReq.take() {
+					continue
+				}
 				st.deliver(ctx, mcp.JSONRPCRequest{
 					JSONRPC: "2.0",
 					ID:      mcp.NewRequestId(rootsReq.requestID),
@@ -333,6 +369,13 @@ func (s *StreamableHTTPServer) startListeningPump(session *streamableHttpSession
 						Method: string(mcp.MethodListRoots),
 					},
 				}, false)
+				if cancel := rootsReq.wrote(); cancel != nil {
+					// The request's wait ended before its write finished:
+					// deliver the cancellation right behind it, on this
+					// stream, so the client never processes the request
+					// without its cancellation following.
+					st.deliver(ctx, *cancel, false)
+				}
 			case <-stop:
 				return
 			}
