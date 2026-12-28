@@ -454,9 +454,9 @@ func outboundHeader(header http.Header, requestMethod string) http.Header {
 //
 // When the probe fails without identifying a modern server, the server is
 // taken to be legacy, and the classic initialize handshake is performed instead.
-// A successful discovery or an UnsupportedProtocolVersionError with a supported
-// list identifies a modern server; negotiation failures are returned to the
-// caller rather than falling back to the legacy handshake.
+// An initial UnsupportedProtocolVersionError listing only legacy versions
+// permits fallback if a version is shared. A successful discovery, any modern
+// advertisement, or a rejected modern retry rules out legacy fallback.
 func (c *Client) Initialize(
 	ctx context.Context,
 	request mcp.InitializeRequest,
@@ -484,7 +484,16 @@ func (c *Client) Initialize(
 			return nil, err
 		}
 		if fallbackVersion != "" {
-			preferred = fallbackVersion
+			// On reinitialization, the previous connection may still use modern
+			// request metadata and HTTP headers. Switch both before the handshake.
+			previous, capabilities := c.protocolVersion, c.serverCapabilities
+			c.applyNegotiatedVersion(fallbackVersion)
+			result, err := c.initializeLegacy(ctx, request, fallbackVersion)
+			if err != nil {
+				c.applyNegotiatedVersion(previous)
+				c.serverCapabilities = capabilities
+			}
+			return result, err
 		}
 	}
 

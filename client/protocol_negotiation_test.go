@@ -470,3 +470,62 @@ func TestRequestClientCapabilitiesGateMRTRElicitation(t *testing.T) {
 		})
 	}
 }
+
+type reinitializingTransport struct {
+	legacyOnlyDiscoverRejectTransport
+	version     string
+	wireVersion string
+	initParams  string
+	fail        bool
+}
+
+func (tr *reinitializingTransport) SetProtocolVersion(version string) { tr.version = version }
+
+func (tr *reinitializingTransport) SendRequest(ctx context.Context, req transport.JSONRPCRequest) (*transport.JSONRPCResponse, error) {
+	if req.Method == "server/discover" && tr.supportedVersions == nil {
+		return transport.NewJSONRPCResultResponse(req.ID, json.RawMessage(`{"supportedVersions":["2026-07-28"],"capabilities":{}}`)), nil
+	}
+	if req.Method == "initialize" {
+		tr.wireVersion = tr.version
+		params, err := json.Marshal(req.Params)
+		if err != nil {
+			return nil, err
+		}
+		tr.initParams = string(params)
+		if tr.fail {
+			return nil, fmt.Errorf("legacy handshake failed")
+		}
+	}
+	return tr.legacyOnlyDiscoverRejectTransport.SendRequest(ctx, req)
+}
+
+func TestReinitializeLegacyWireVersion(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		t.Run(fmt.Sprintf("fail=%t", fail), func(t *testing.T) {
+			tr := &reinitializingTransport{fail: fail}
+			c := NewClient(tr)
+			req := mcp.InitializeRequest{}
+			if _, err := c.Initialize(t.Context(), req); err != nil {
+				t.Fatal(err)
+			}
+			if tr.version != "2026-07-28" {
+				t.Fatalf("initial version = %q", tr.version)
+			}
+			tr.supportedVersions = []string{"2025-03-26"}
+			_, err := c.Initialize(t.Context(), req)
+			if (err != nil) != fail {
+				t.Fatalf("unexpected reinitialization error: %v", err)
+			}
+			if tr.wireVersion != "2025-03-26" || strings.Contains(tr.initParams, `"_meta"`) {
+				t.Errorf("wire version = %q, params = %s", tr.wireVersion, tr.initParams)
+			}
+			want := "2025-03-26"
+			if fail {
+				want = "2026-07-28"
+			}
+			if c.protocolVersion != want || tr.version != want {
+				t.Errorf("client = %q, transport = %q; want %q", c.protocolVersion, tr.version, want)
+			}
+		})
+	}
+}
