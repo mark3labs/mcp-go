@@ -191,7 +191,8 @@ type StreamableHTTP struct {
 	// closed and cleared when a new connection starts. Meanwhile requests fail
 	// with ErrSessionTerminated rather than go out without a session ID, which
 	// the server would reject or take as the start of another session.
-	sessionEnded chan struct{}
+	sessionEnded   chan struct{}
+	endedSessionID string
 	// listenSession is the session the GET stream is connected on, and
 	// listenCancel ends that connection. listenCancelGen is the listener
 	// generation that recorded them, so a superseded waiter's cleanup
@@ -495,6 +496,36 @@ func (c *StreamableHTTP) publishSessionID(sessionID string) {
 	c.sessionMu.Unlock()
 }
 
+// LegacySessionRollback snapshots the session before a legacy handshake.
+// On failure, call the returned function once before restoring the protocol.
+func (c *StreamableHTTP) LegacySessionRollback() func() {
+	c.sessionMu.Lock()
+	previous, ended := c.sessionID.Load().(string), c.endedSessionID
+	c.sessionMu.Unlock()
+	return func() {
+		c.sessionMu.Lock()
+		// Never reopen a closed transport or revive a rejected prior ID.
+		if c.isClosed() || (previous != "" && previous == c.endedSessionID) {
+			c.sessionMu.Unlock()
+			return
+		}
+		session := c.sessionID.Load().(string)
+		c.sessionID.Store(previous)
+		// A 404 for the temporary session must not block the old connection.
+		if ended == "" && c.sessionEnded != nil {
+			close(c.sessionEnded)
+			c.sessionEnded = nil
+		} else if ended != "" && c.sessionEnded == nil {
+			c.sessionEnded = make(chan struct{})
+		}
+		c.endedSessionID = ended
+		c.sessionMu.Unlock()
+		if session != previous {
+			c.deleteSession(session)
+		}
+	}
+}
+
 // SetProtocolVersion sets the negotiated protocol version for this connection.
 func (c *StreamableHTTP) SetProtocolVersion(version string) {
 	c.protocolVersion.Store(version)
@@ -534,6 +565,7 @@ func (c *StreamableHTTP) endSession(sessionID string) {
 	defer c.sessionMu.Unlock()
 	if c.sessionID.CompareAndSwap(sessionID, "") && c.sessionEnded == nil {
 		c.sessionEnded = make(chan struct{})
+		c.endedSessionID = sessionID
 		if c.handlerCancel != nil && c.handlerSession == sessionID {
 			c.handlerCancel()
 		}
@@ -565,6 +597,7 @@ func (c *StreamableHTTP) markSessionStarted(request JSONRPCRequest, response *JS
 	if c.sessionEnded != nil {
 		close(c.sessionEnded)
 		c.sessionEnded = nil
+		c.endedSessionID = ""
 	}
 	if c.listenCancel != nil && c.listenSession != session {
 		c.listenCancel()

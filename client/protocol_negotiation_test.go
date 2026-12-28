@@ -4,8 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/mark3labs/mcp-go/client/transport"
 	"github.com/mark3labs/mcp-go/mcp"
@@ -526,6 +532,76 @@ func TestReinitializeLegacyWireVersion(t *testing.T) {
 			if c.protocolVersion != want || tr.version != want {
 				t.Errorf("client = %q, transport = %q; want %q", c.protocolVersion, tr.version, want)
 			}
+		})
+	}
+}
+
+func TestLegacyFallbackNotificationFailure(t *testing.T) {
+	for _, status := range []int{http.StatusInternalServerError, http.StatusNotFound} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			var probes, deletes atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				session := r.Header.Get(transport.HeaderKeySessionID)
+				version := r.Header.Get(transport.HeaderKeyProtocolVersion)
+				if r.Method == http.MethodDelete {
+					assert.Equal(t, "legacy", session)
+					assert.Equal(t, "2025-03-26", version)
+					deletes.Add(1)
+					w.WriteHeader(http.StatusNoContent)
+					return
+				}
+				var req struct {
+					ID     json.RawMessage
+					Method string
+				}
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					t.Error(err)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				switch req.Method {
+				case "server/discover":
+					if probes.Add(1) == 1 {
+						fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"supportedVersions":["2026-07-28"],"capabilities":{"tools":{}}}}`, req.ID)
+					} else {
+						fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"error":{"code":%d,"message":"Unsupported protocol version","data":{"supported":["2025-03-26"]}}}`, req.ID, mcp.UNSUPPORTED_PROTOCOL_VERSION)
+					}
+				case "initialize":
+					w.Header().Set(transport.HeaderKeySessionID, "legacy")
+					fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-03-26","capabilities":{}}}`, req.ID)
+				case "notifications/initialized":
+					assert.Equal(t, "legacy", session)
+					w.WriteHeader(status)
+				case "tools/list":
+					assert.Empty(t, session)
+					assert.Equal(t, "2026-07-28", version)
+					fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"tools":[]}}`, req.ID)
+				default:
+					t.Errorf("unexpected method %s", req.Method)
+				}
+			}))
+			defer srv.Close()
+			tr, err := transport.NewStreamableHTTP(srv.URL)
+			require.NoError(t, err)
+			c := NewClient(transport.NewLogging(tr, nil))
+			require.NoError(t, c.Start(t.Context()))
+			defer c.Close()
+			_, err = c.Initialize(t.Context(), mcp.InitializeRequest{})
+			require.NoError(t, err)
+			_, err = c.Initialize(t.Context(), mcp.InitializeRequest{})
+			require.ErrorContains(t, err, "failed to send initialized notification")
+			assert.Equal(t, "2026-07-28", c.protocolVersion)
+			assert.NotNil(t, c.serverCapabilities.Tools)
+			assert.Empty(t, tr.GetSessionId())
+			_, err = c.ListTools(t.Context(), mcp.ListToolsRequest{})
+			assert.NoError(t, err)
+			var want int32 = 1
+			if status == http.StatusNotFound {
+				want = 0
+			}
+			assert.Equal(t, want, deletes.Load())
+			require.NoError(t, c.Close())
+			assert.Equal(t, want, deletes.Load())
 		})
 	}
 }

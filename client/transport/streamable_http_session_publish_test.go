@@ -121,3 +121,32 @@ func TestPublishSessionIDEmptyIsIgnored(t *testing.T) {
 	assert.Equal(t, "", c.sessionID.Load().(string))
 	assert.Empty(t, rec.deletedSessions())
 }
+
+func TestLegacySessionRollback(t *testing.T) {
+	tests := []struct {
+		name, next, want string
+		rejected         bool
+		deleted          []string
+	}{
+		{name: "replacement", next: "new", want: "prior", deleted: []string{"new"}},
+		{name: "unchanged", next: "prior", want: "prior"},
+		{name: "replacement expired", next: "new", rejected: true, want: "prior"},
+		{name: "prior expired", next: "prior", rejected: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c, rec := newSessionPublishTransport(t)
+			c.publishSessionID("prior")
+			rollback := c.LegacySessionRollback()
+			c.publishSessionID(tt.next)
+			if tt.rejected {
+				c.endSession(tt.next)
+			}
+			rollback()
+			id, ended := c.currentSession()
+			assert.Equal(t, tt.want, id)
+			assert.Equal(t, tt.want == "", ended)
+			assert.Equal(t, tt.deleted, rec.deletedSessions())
+		})
+	}
+}

@@ -487,9 +487,17 @@ func (c *Client) Initialize(
 			// On reinitialization, the previous connection may still use modern
 			// request metadata and HTTP headers. Switch both before the handshake.
 			previous, capabilities := c.protocolVersion, c.serverCapabilities
+			var rollback func()
+			if tr, ok := c.transport.(interface{ LegacySessionRollback() func() }); ok {
+				rollback = tr.LegacySessionRollback()
+			}
 			c.applyNegotiatedVersion(fallbackVersion)
 			result, err := c.initializeLegacy(ctx, request, fallbackVersion)
 			if err != nil {
+				// A new HTTP session must be terminated while DELETE is still legal.
+				if rollback != nil {
+					rollback()
+				}
 				c.applyNegotiatedVersion(previous)
 				c.serverCapabilities = capabilities
 			}
