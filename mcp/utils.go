@@ -472,6 +472,9 @@ func NewListResourcesResult(
 	resources []Resource,
 	nextCursor Cursor,
 ) *ListResourcesResult {
+	if resources == nil {
+		resources = []Resource{}
+	}
 	return &ListResourcesResult{
 		PaginatedResult: PaginatedResult{
 			NextCursor: nextCursor,
@@ -485,6 +488,9 @@ func NewListResourceTemplatesResult(
 	templates []ResourceTemplate,
 	nextCursor Cursor,
 ) *ListResourceTemplatesResult {
+	if templates == nil {
+		templates = []ResourceTemplate{}
+	}
 	return &ListResourceTemplatesResult{
 		PaginatedResult: PaginatedResult{
 			NextCursor: nextCursor,
@@ -509,6 +515,9 @@ func NewListPromptsResult(
 	prompts []Prompt,
 	nextCursor Cursor,
 ) *ListPromptsResult {
+	if prompts == nil {
+		prompts = []Prompt{}
+	}
 	return &ListPromptsResult{
 		PaginatedResult: PaginatedResult{
 			NextCursor: nextCursor,
@@ -530,6 +539,9 @@ func NewGetPromptResult(
 
 // NewListToolsResult creates a new ListToolsResult
 func NewListToolsResult(tools []Tool, nextCursor Cursor) *ListToolsResult {
+	if tools == nil {
+		tools = []Tool{}
+	}
 	return &ListToolsResult{
 		PaginatedResult: PaginatedResult{
 			NextCursor: nextCursor,

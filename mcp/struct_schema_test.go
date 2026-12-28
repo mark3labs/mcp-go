@@ -238,3 +238,115 @@ func TestSchemaFor_QuotedInt(t *testing.T) {
 	assert.Equal(t, "string", count["type"])
 	assert.Equal(t, "Number of results", count["description"])
 }
+
+func TestSchemaFor_SliceEnumTag(t *testing.T) {
+	type request struct {
+		Tags    []string   `json:"tags" jsonschema:"Tags to apply,enum=red,enum=green"`
+		Pointer *[]string  `json:"pointer" jsonschema:"enum=red,enum=green"`
+		Pair    [2]string  `json:"pair" jsonschema:"enum=red,enum=green"`
+		Matrix  [][]string `json:"matrix" jsonschema:"enum=red,enum=green"`
+		Free    []string   `json:"free"`
+		Mode    string     `json:"mode" jsonschema:"enum=red,enum=green"`
+	}
+
+	raw, err := SchemaForRaw[request]()
+	require.NoError(t, err)
+
+	var schema struct {
+		Properties map[string]map[string]any `json:"properties"`
+	}
+	require.NoError(t, json.Unmarshal(raw, &schema))
+
+	want := []any{"red", "green"}
+	for _, name := range []string{"tags", "pointer", "pair", "matrix"} {
+		t.Run(name, func(t *testing.T) {
+			prop := schema.Properties[name]
+			for prop["items"] != nil {
+				assert.NotContains(t, prop, "enum", "no array equals one of the strings")
+				prop = prop["items"].(map[string]any)
+			}
+			assert.Equal(t, want, prop["enum"])
+		})
+	}
+	assert.Equal(t, "Tags to apply", schema.Properties["tags"]["description"])
+	assert.NotContains(t, schema.Properties["free"]["items"], "enum")
+	assert.Equal(t, want, schema.Properties["mode"]["enum"])
+}
+
+func TestSchemaFor_NilMaps(t *testing.T) {
+	type embedded struct {
+		Promoted map[string]int `json:"promoted"`
+	}
+	type item struct {
+		Labels map[string]string `json:"labels"`
+	}
+	type result struct {
+		embedded
+		Labels  map[string]string         `json:"labels" jsonschema:"Labels by name"`
+		Any     map[string]any            `json:"any"`
+		Nested  map[string]map[string]int `json:"nested"`
+		Items   []item                    `json:"items"`
+		Pointer *map[string]string        `json:"pointer"`
+	}
+
+	raw, err := SchemaForRaw[result]()
+	require.NoError(t, err)
+	compiled := compileRoundTripSchema(t, raw)
+
+	for name, value := range map[string]result{
+		"nil maps": {},
+		"nested nil maps": {
+			Nested:  map[string]map[string]int{"a": nil},
+			Items:   []item{{}},
+			Pointer: new(map[string]string),
+		},
+		"filled maps": {
+			embedded: embedded{Promoted: map[string]int{"a": 1}},
+			Labels:   map[string]string{"a": "b"},
+			Any:      map[string]any{"a": nil},
+			Nested:   map[string]map[string]int{"a": {"b": 1}},
+			Items:    []item{{Labels: map[string]string{"a": "b"}}},
+			Pointer:  &map[string]string{"a": "b"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			encoded, err := json.Marshal(value)
+			require.NoError(t, err)
+			assert.NoError(t, compiled.Validate(decodeRoundTripJSON(t, string(encoded))))
+		})
+	}
+
+	t.Run("still checks values and descriptions", func(t *testing.T) {
+		var schema struct {
+			Properties map[string]map[string]any `json:"properties"`
+		}
+		require.NoError(t, json.Unmarshal(raw, &schema))
+		assert.Equal(t, map[string]any{
+			"type":                 []any{"null", "object"},
+			"description":          "Labels by name",
+			"additionalProperties": map[string]any{"type": "string"},
+		}, schema.Properties["labels"])
+	})
+
+	t.Run("a root map stays an object", func(t *testing.T) {
+		root, err := SchemaForRaw[map[string]map[string]int]()
+		require.NoError(t, err)
+		assert.JSONEq(t, `{
+			"type": "object",
+			"additionalProperties": {"type": ["null", "object"], "additionalProperties": {"type": "integer"}}
+		}`, string(root))
+	})
+}
+
+func TestSchemaFor_UnsupportedRoot(t *testing.T) {
+	for name, schemaForRaw := range map[string]func() (json.RawMessage, error){
+		"map with integer keys": SchemaForRaw[map[int]int],
+		"func":                  SchemaForRaw[func()],
+	} {
+		t.Run(name, func(t *testing.T) {
+			raw, err := schemaForRaw()
+			require.NoError(t, err)
+			assert.JSONEq(t, "null", string(raw))
+		})
+	}
+}

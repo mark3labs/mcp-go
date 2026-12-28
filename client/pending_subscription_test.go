@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -48,6 +49,30 @@ func TestListenIncludesPendingResourceSubscriptions(t *testing.T) {
 	require.NoError(t, json.Unmarshal(tr.params, &got))
 	require.ElementsMatch(t, []string{"file:///pending", "file:///explicit"}, got.Notifications.ResourceSubscriptions)
 	require.True(t, got.Notifications.ToolsListChanged)
+}
+
+func TestListenAsyncSnapshotsResourceSubscriptions(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tr := &pendingSubscriptionTransport{result: json.RawMessage(`{}`)}
+		c := NewClient(tr)
+		c.initialized.Store(true)
+		c.protocolVersion = mcp.ProtocolVersion20260728
+		uris := []string{"file:///original"}
+
+		// Hold the listener at the subscription lock until the caller reuses the slice.
+		c.subscriptions.mu.Lock()
+		stop, err := c.ListenAsync(t.Context(), mcp.SubscriptionFilter{ResourceSubscriptions: uris}, nil)
+		uris[0] = "file:///replacement"
+		c.subscriptions.mu.Unlock()
+		require.NoError(t, err)
+		defer stop()
+		synctest.Wait()
+
+		var got mcp.SubscriptionsListenParams
+		require.NoError(t, json.Unmarshal(tr.params, &got))
+		require.Equal(t, []string{"file:///original"}, got.Notifications.ResourceSubscriptions)
+		require.Equal(t, got.Notifications, c.PendingSubscriptionFilter())
+	})
 }
 
 func TestListenCanNarrowExplicitSubscriptions(t *testing.T) {
