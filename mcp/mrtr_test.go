@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"encoding/json"
+	"maps"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -118,6 +119,101 @@ func TestInputResponseRoundTrip(t *testing.T) {
 	require.NoError(t, json.Unmarshal(encoded, &decoded))
 	require.NoError(t, decoded.DecodeFor(MethodElicitationCreate))
 	assert.Equal(t, ElicitationResponseActionAccept, decoded.Elicitation.Action)
+}
+
+func TestInputResponsesDecodeForCorrectedToolRetry(t *testing.T) {
+	const wire = `{
+		"method":"tools/call",
+		"params":{
+			"name":"index",
+			"arguments":{"recursive":true},
+			"requestState":"step-2",
+			"inputResponses":{"0":{"roots":[{"uri":"file:///work"}]}}
+		}
+	}`
+	var retry CallToolRequest
+	require.NoError(t, json.Unmarshal([]byte(wire), &retry))
+
+	// A proxy initially uses the previous round's request for the same ID.
+	// Decoding as elicitation succeeds because JSON ignores unknown fields.
+	responses := retry.Params.InputResponses
+	previous := InputRequests{"0": NewElicitationInputRequest(ElicitationParams{Message: "Continue?"})}
+	current := InputRequests{"0": NewRootsInputRequest()}
+	require.NoError(t, responses.DecodeFor(previous))
+	require.NotNil(t, responses["0"].Elicitation)
+	require.NoError(t, responses.DecodeFor(current))
+	assert.Nil(t, responses["0"].Elicitation)
+	require.NotNil(t, responses["0"].Roots)
+
+	encoded, err := json.Marshal(retry)
+	require.NoError(t, err)
+	assert.JSONEq(t, wire, string(encoded))
+}
+
+func TestInputResponseDecodeForSkipsLocalAnswer(t *testing.T) {
+	local := NewRootsInputResponse(ListRootsResult{})
+	roots := local.Roots
+	require.NoError(t, local.DecodeFor(MethodElicitationCreate))
+	assert.Same(t, roots, local.Roots)
+	assert.Nil(t, local.Elicitation)
+}
+
+func TestInputResponseDecodeForPreservesPreviousResultOnError(t *testing.T) {
+	tests := []struct {
+		name          string
+		first, method MCPMethod
+		wire          string
+	}{
+		{"invalid action", MethodListRoots, MethodElicitationCreate, `{"roots":[],"action":42}`},
+		{"invalid model", MethodListRoots, MethodSamplingCreateMessage, `{"roots":[],"model":42}`},
+		{"invalid content", MethodListRoots, MethodSamplingCreateMessage, `{"roots":[],"content":{"type":"unknown"}}`},
+		{"invalid roots", MethodElicitationCreate, MethodListRoots, `{"action":"decline","roots":42}`},
+		{"unsupported method", MethodListRoots, MethodToolsCall, `{"roots":[]}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var response InputResponse
+			require.NoError(t, json.Unmarshal([]byte(tt.wire), &response))
+			require.NoError(t, response.DecodeFor(tt.first))
+			before := response
+			require.Error(t, response.DecodeFor(tt.method))
+			assert.Equal(t, before, response)
+		})
+	}
+}
+
+func TestInputResponsesDecodeForLeavesBatchIntactOnError(t *testing.T) {
+	const wire = `{
+		"sample":{"role":"assistant","model":"m","content":{"type":"text","text":"hi"}},
+		"files":{"roots":[{"uri":"file:///work"}]},
+		"confirm":{"action":"accept","content":{"name":"Ada"}}
+	}`
+	var responses InputResponses
+	require.NoError(t, json.Unmarshal([]byte(wire), &responses))
+	local := NewRootsInputResponse(ListRootsResult{})
+	responses["local"] = local
+	requests := InputRequests{
+		"local":   NewRootsInputRequest(),
+		"confirm": NewSamplingInputRequest(CreateMessageParams{}),
+		"sample":  NewSamplingInputRequest(CreateMessageParams{}),
+		"files":   NewRootsInputRequest(),
+	}
+
+	before := maps.Clone(responses)
+	err := responses.DecodeFor(requests)
+	require.ErrorContains(t, err, `input response "confirm"`)
+	assert.Equal(t, before, responses)
+
+	requests["confirm"] = NewElicitationInputRequest(ElicitationParams{})
+	require.NoError(t, responses.DecodeFor(requests))
+	assert.Same(t, local.Roots, responses["local"].Roots)
+	require.NotNil(t, responses["confirm"].Elicitation)
+	assert.Equal(t, ElicitationResponseActionAccept, responses["confirm"].Elicitation.Action)
+	require.NotNil(t, responses["sample"].Sampling)
+	assert.Equal(t, NewTextContent("hi"), responses["sample"].Sampling.Content)
+	require.NotNil(t, responses["files"].Roots)
+	require.Len(t, responses["files"].Roots.Roots, 1)
+	assert.Equal(t, "file:///work", responses["files"].Roots.Roots[0].URI)
 }
 
 func TestInputResponsesDecodeForIgnoresUnpairedKeys(t *testing.T) {
