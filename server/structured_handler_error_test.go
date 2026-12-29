@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 
@@ -59,4 +60,54 @@ func TestStructuredToolHandlerURLElicitationRequiredErrorForModernClients(t *tes
 	}}`)
 	assert.Equal(t, mcp.INTERNAL_ERROR, errorResponse.Error.Code)
 	assert.Nil(t, errorResponse.Error.Data)
+}
+
+func TestStructuredToolHandlerMarkedError(t *testing.T) {
+	const request = `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"structured_action","arguments":{}}}`
+
+	newServer := func(err error) *MCPServer {
+		srv := newHandlerErrorServer()
+		srv.AddTool(mcp.NewTool("structured_action"), mcp.NewStructuredToolHandler(
+			func(context.Context, mcp.CallToolRequest, struct{}) (struct{}, error) {
+				return struct{}{}, err
+			},
+		))
+		return srv
+	}
+
+	marked := []struct {
+		name string
+		err  error
+	}{
+		{name: "marked", err: NewHandlerError(testHandlerJSONRPCError{})},
+		{name: "wrapped", err: fmt.Errorf("validating request: %w", NewHandlerError(testHandlerJSONRPCError{}))},
+		{name: "joined", err: errors.Join(errors.New("backend unavailable"), NewHandlerError(testHandlerJSONRPCError{}))},
+	}
+	for _, tt := range marked {
+		t.Run(tt.name, func(t *testing.T) {
+			errorResponse := handleForError(t, newServer(tt.err), request)
+			assert.Equal(t, mcp.INVALID_PARAMS, errorResponse.Error.Code)
+			assert.Equal(t, "invalid customer ID", errorResponse.Error.Message)
+			assert.Equal(t, map[string]any{"field": "customer_id"}, errorResponse.Error.Data)
+		})
+	}
+
+	unmarked := []struct {
+		name string
+		err  error
+	}{
+		{name: "plain error", err: errors.New("backend unavailable")},
+		{name: "unmarked JSON-RPC error", err: testHandlerJSONRPCError{}},
+		{name: "upstream protocol error", err: fmt.Errorf("upstream: %w", mcp.UnsupportedProtocolVersionError{Version: "2099-01-01"})},
+	}
+	for _, tt := range unmarked {
+		t.Run(tt.name, func(t *testing.T) {
+			response, ok := newServer(tt.err).HandleMessage(t.Context(), []byte(request)).(mcp.JSONRPCResponse)
+			require.True(t, ok, "expected a tool error result")
+			result, ok := response.Result.(*mcp.CallToolResult)
+			require.True(t, ok, "expected a tool result, got %T", response.Result)
+			assert.True(t, result.IsError)
+			assert.Equal(t, []mcp.Content{mcp.NewTextContent("tool execution failed: " + tt.err.Error())}, result.Content)
+		})
+	}
 }

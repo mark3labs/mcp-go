@@ -28,6 +28,10 @@ func (e *exposedHandlerError) Unwrap() error {
 	return e.provider
 }
 
+// ProtocolHandlerError lets mcp.NewStructuredToolHandler recognize the error
+// and return it to the server.
+func (e *exposedHandlerError) ProtocolHandlerError() {}
+
 // NewHandlerError marks a typed JSON-RPC error as safe to return from a
 // server handler. Errors are not exposed automatically because they may have
 // originated from another server.
