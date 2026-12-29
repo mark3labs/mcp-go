@@ -12,6 +12,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// TestStreamableHTTP_InitializeUpgradedToSSEIncludesSessionID verifies that an
+// initialize response upgraded to SSE includes a session ID accepted on the
+// subsequent notifications/initialized request.
 func TestStreamableHTTP_InitializeUpgradedToSSEIncludesSessionID(t *testing.T) {
 	tests := []struct {
 		name string
