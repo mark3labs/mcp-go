@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"reflect"
 	"strconv"
 
 	"github.com/yosida95/uritemplate/v3"
@@ -1530,10 +1531,38 @@ type ToolUseContent struct {
 	// Name is the name of the tool to call.
 	Name string `json:"name"`
 	// Input contains the arguments to pass to the tool, conforming to the tool's input schema.
+	// On wire decoding, integers outside the safe float64 integer range are
+	// kept as json.Number to preserve their exact value.
 	Input any `json:"input"`
 }
 
 func (ToolUseContent) isContent() {}
+
+// UnmarshalJSON keeps wide integer tool arguments intact without changing
+// the float64 representation of ordinary numbers.
+func (t *ToolUseContent) UnmarshalJSON(data []byte) error {
+	type alias ToolUseContent
+	// Let encoding/json populate a caller-provided input target in place.
+	if v := reflect.ValueOf(t.Input); v.Kind() == reflect.Pointer && !v.IsNil() {
+		return json.Unmarshal(data, (*alias)(t))
+	}
+	raw := struct {
+		*alias
+		Input json.RawMessage `json:"input"`
+	}{alias: (*alias)(t)}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	if raw.Input == nil {
+		return nil
+	}
+	input, err := decodeToolUseInput(raw.Input)
+	if err != nil {
+		return err
+	}
+	t.Input = input
+	return nil
+}
 
 // ToolResultContent represents the result of a tool invocation within a sampling message.
 // It must have Type set to "tool_result".
@@ -1560,15 +1589,15 @@ type ToolResultContent struct {
 func (ToolResultContent) isContent() {}
 
 // MarshalJSON implements custom JSON marshaling for ToolResultContent.
-// structuredContent is written from RawStructuredContent when it is set.
+// Non-null RawStructuredContent takes precedence to preserve precision.
 func (t ToolResultContent) MarshalJSON() ([]byte, error) {
 	type alias ToolResultContent
 	out := struct {
 		alias
 		StructuredContent any `json:"structuredContent,omitempty"`
-	}{alias: alias(t), StructuredContent: t.StructuredContent}
-	if len(t.RawStructuredContent) > 0 {
-		out.StructuredContent = t.RawStructuredContent
+	}{alias: alias(t)}
+	if value, ok := structuredContentForMarshal(t.StructuredContent, t.RawStructuredContent); ok {
+		out.StructuredContent = value
 	}
 	return json.Marshal(out)
 }
@@ -1976,9 +2005,9 @@ func (r TaskResultResult) MarshalJSON() ([]byte, error) {
 	out := struct {
 		alias
 		StructuredContent any `json:"structuredContent,omitempty"`
-	}{alias: alias(r), StructuredContent: r.StructuredContent}
-	if len(r.RawStructuredContent) > 0 {
-		out.StructuredContent = r.RawStructuredContent
+	}{alias: alias(r)}
+	if value, ok := structuredContentForMarshal(r.StructuredContent, r.RawStructuredContent); ok {
+		out.StructuredContent = value
 	}
 	return json.Marshal(out)
 }

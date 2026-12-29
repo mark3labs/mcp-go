@@ -8,6 +8,67 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestInputSchema_NullableObjectRoot(t *testing.T) {
+	type Options struct {
+		Labels map[string]string `json:"labels"`
+	}
+
+	cache := NewSchemaCache()
+	cached := WithCachedInputSchema[*Options](cache)
+	require.NoError(t, WarmFor[*Options](cache, "options"))
+	cache.Warm("precomputed", SchemaFor[*Options]())
+	tests := []struct {
+		name   string
+		option ToolOption
+	}{
+		{"value", WithInputSchema[Options]()},
+		{"pointer", WithInputSchema[*Options]()},
+		{"cold cache", cached},
+		{"warm cache", cached},
+		{"value with pointer cache entry", WithCachedInputSchemaKey[Options](cache, "options")},
+		{"precomputed schema", WithCachedInputSchemaKey[Options](cache, "precomputed")},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			raw, err := NewTool("run", test.option).InputSchemaJSON()
+			require.NoError(t, err)
+			var schema ToolInputSchema
+			require.NoError(t, json.Unmarshal(raw, &schema))
+			assert.Equal(t, "object", schema.Type)
+			assert.ElementsMatch(t, []any{"null", "object"}, schema.Properties["labels"].(map[string]any)["type"])
+		})
+	}
+
+	raw, ok := cache.GetRaw(TypeKey[*Options]())
+	require.True(t, ok)
+	want, err := SchemaForRaw[*Options]()
+	require.NoError(t, err)
+	assert.Equal(t, want, raw)
+	warmed, ok := cache.GetRaw("options")
+	require.True(t, ok)
+	assert.Equal(t, want, warmed)
+}
+
+func TestInputSchema_MapWithEnumTag(t *testing.T) {
+	type Rule struct {
+		Mode string `json:"mode" jsonschema:"enum=fast,enum=safe"`
+	}
+	type Rules map[string]Rule
+
+	cache := NewSchemaCache()
+	require.NoError(t, WarmFor[Rules](cache, "rules"))
+	for _, option := range []ToolOption{WithInputSchema[Rules](), WithCachedInputSchemaKey[Rules](cache, "rules")} {
+		wire, err := json.Marshal(NewTool("run", option))
+		require.NoError(t, err)
+		var tool Tool
+		require.NoError(t, json.Unmarshal(wire, &tool))
+		assert.Equal(t, "object", tool.InputSchema.Type)
+		value := tool.InputSchema.AdditionalProperties.(map[string]any)
+		mode := value["properties"].(map[string]any)["mode"].(map[string]any)
+		assert.Equal(t, []any{"fast", "safe"}, mode["enum"])
+	}
+}
+
 func TestOutputSchema_EmbeddedPointer(t *testing.T) {
 	type Details struct {
 		Summary string `json:"summary" jsonschema:"enum=ok,enum=done"`

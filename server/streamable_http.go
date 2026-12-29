@@ -892,6 +892,10 @@ func (s *StreamableHTTPServer) handlePost(w HTTPResponseWriter, r *HTTPRequest) 
 		if isInitializeRequest {
 			// generate a new one for initialize request
 			sessionID = sessionIdManager.Generate()
+			if sessionID != "" {
+				s.pendingRequests.beginPOST(sessionID)
+				defer s.pendingRequests.endPOST(sessionID)
+			}
 			// Bind the owner before the session ID leaves the server, so no
 			// later request can claim it. A collision with an ID already owned
 			// by another caller is refused rather than handed out.
@@ -921,8 +925,13 @@ func (s *StreamableHTTPServer) handlePost(w HTTPResponseWriter, r *HTTPRequest) 
 			// Stateful servers need the client to carry the session ID.
 			sessionID = r.header().Get(HeaderKeySessionID)
 			// Taken before the checks, so a session that ends between them
-			// and the session's creation is still seen as ended.
+			// and the session's creation is still seen as ended, and a GET
+			// stream that disconnects leaves the state this POST relies on.
 			lifetime = s.pendingRequests.lifetime(sessionID)
+			if sessionID != "" {
+				s.pendingRequests.beginPOST(sessionID)
+				defer s.pendingRequests.endPOST(sessionID)
+			}
 			isTerminated, err := sessionIdManager.Validate(sessionID)
 			if err != nil {
 				// 404 tells the client to start a new session; a request that
@@ -1025,6 +1034,16 @@ func (s *StreamableHTTPServer) handlePost(w HTTPResponseWriter, r *HTTPRequest) 
 	mu := sync.Mutex{}
 	upgradedHeader := false
 	done := make(chan struct{})
+	writeSSEHeaders := func() {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Connection", "keep-alive")
+		w.Header().Set("Cache-Control", "no-cache")
+		if isInitializeRequest && sessionID != "" {
+			w.Header().Set(HeaderKeySessionID, sessionID)
+		}
+		w.WriteHeader(http.StatusOK)
+		upgradedHeader = true
+	}
 
 	ctx = context.WithValue(ctx, requestHeader, r.header())
 
@@ -1055,11 +1074,7 @@ func (s *StreamableHTTPServer) handlePost(w HTTPResponseWriter, r *HTTPRequest) 
 		if ctx.Err() != nil {
 			rst.clearPostWriter()
 		} else if !upgradedHeader {
-			w.Header().Set("Content-Type", "text/event-stream")
-			w.Header().Set("Connection", "keep-alive")
-			w.Header().Set("Cache-Control", "no-cache")
-			w.WriteHeader(http.StatusOK)
-			upgradedHeader = true
+			writeSSEHeaders()
 		}
 		rst.deliver(storeCtx, msg, last)
 	}
@@ -1171,10 +1186,6 @@ func (s *StreamableHTTPServer) handlePost(w HTTPResponseWriter, r *HTTPRequest) 
 		}
 		closeDone = scoped.close
 		ctx = context.WithValue(ctx, requestScopedSSEKey{}, scoped)
-		if sessionID != "" {
-			s.pendingRequests.beginPOST(sessionID)
-			defer s.pendingRequests.endPOST(sessionID)
-		}
 	}
 
 	go func() {
@@ -1214,11 +1225,7 @@ func (s *StreamableHTTPServer) handlePost(w HTTPResponseWriter, r *HTTPRequest) 
 
 			// if there's notifications, upgradedHeader to SSE response
 			if !upgradedHeader {
-				w.Header().Set("Content-Type", "text/event-stream")
-				w.Header().Set("Connection", "keep-alive")
-				w.Header().Set("Cache-Control", "no-cache")
-				w.WriteHeader(http.StatusOK)
-				upgradedHeader = true
+				writeSSEHeaders()
 			}
 			err := writeSSEEvent(w, nt)
 			if err != nil {
@@ -1276,11 +1283,7 @@ func (s *StreamableHTTPServer) handlePost(w HTTPResponseWriter, r *HTTPRequest) 
 						outcome = true
 					} else {
 						if !upgradedHeader {
-							w.Header().Set("Content-Type", "text/event-stream")
-							w.Header().Set("Connection", "keep-alive")
-							w.Header().Set("Cache-Control", "no-cache")
-							w.WriteHeader(http.StatusOK)
-							upgradedHeader = true
+							writeSSEHeaders()
 						}
 						err := writeSSEEvent(w, item.request)
 						if err != nil {
@@ -1331,11 +1334,7 @@ func (s *StreamableHTTPServer) handlePost(w HTTPResponseWriter, r *HTTPRequest) 
 			return
 		}
 		if !upgradedHeader {
-			w.Header().Set("Content-Type", "text/event-stream")
-			w.Header().Set("Connection", "keep-alive")
-			w.Header().Set("Cache-Control", "no-cache")
-			w.WriteHeader(http.StatusOK)
-			upgradedHeader = true
+			writeSSEHeaders()
 		}
 		if err := writeSSEEvent(w, nt); err != nil {
 			s.logger.Error("Failed to write SSE event during drain", "err", err)
@@ -1430,11 +1429,7 @@ drainLoop:
 		mu.Unlock()
 	} else if (session.upgradeToSSE.Load() && canStream) || upgradedHeader {
 		if !upgradedHeader {
-			w.Header().Set("Content-Type", "text/event-stream")
-			w.Header().Set("Connection", "keep-alive")
-			w.Header().Set("Cache-Control", "no-cache")
-			w.WriteHeader(http.StatusOK)
-			upgradedHeader = true
+			writeSSEHeaders()
 		}
 		if err := writeSSEEvent(w, response); err != nil {
 			s.logger.Error("Failed to write final SSE response event", "err", err)
@@ -2187,9 +2182,6 @@ func (s *StreamableHTTPServer) sessionOwnedBy(r *HTTPRequest, mgr SessionIdManag
 // requests, whether or not they are in activeSessions.
 func (s *StreamableHTTPServer) cleanupSessionState(ctx context.Context, sessionID string) {
 	s.pendingRequests.endLifetime(sessionID)
-	if s.eventStore != nil {
-		s.cleanupResumableState(ctx, sessionID)
-	}
 	// End the session's pending server-initiated requests and drop its
 	// ownership record in one critical section. Registration takes the same
 	// lock, so a request cannot be added once this sweep has run, and a
@@ -2200,29 +2192,45 @@ func (s *StreamableHTTPServer) cleanupSessionState(ctx context.Context, sessionI
 	delete(s.pendingRequests.retained, sessionID)
 	s.sessionOwners.delete(sessionID)
 	s.pendingRequests.mu.Unlock()
-	s.sessionLastActive.Delete(sessionID)
+	s.closeGETStream(sessionID)
+	s.removeStreamState(ctx, sessionID)
 	s.unregisterSession(ctx, sessionID)
 }
 
 // disconnectGETStream removes the transport state of a GET stream that
 // disconnected without ending the session: a POST of the same session may
-// still be served and can reach the client on its own stream. While such a
-// POST awaits an answer from the client, the state that the answer and the
-// POST's stream depend on stays, until the session's last POST and its last
-// request are done, or the session is deleted or swept.
+// still be served and can reach the client on its own stream. The state that
+// such a POST, its requests to the client and their answers depend on stays
+// until the session's last POST and its last request are done, or the session
+// is deleted or swept.
 func (s *StreamableHTTPServer) disconnectGETStream(ctx context.Context, sessionID string) {
 	s.pendingRequests.mu.Lock()
-	awaited := s.pendingRequests.cancelGETRequests(sessionID)
-	if awaited {
+	s.pendingRequests.cancelGETRequests(sessionID)
+	retain := s.pendingRequests.inUse(sessionID)
+	if retain {
 		s.pendingRequests.retained[sessionID] = struct{}{}
 	} else {
 		s.sessionOwners.delete(sessionID)
 	}
 	s.pendingRequests.mu.Unlock()
-	if !awaited {
+	s.closeGETStream(sessionID)
+	if !retain {
 		s.removeStreamState(ctx, sessionID)
 	}
 	s.unregisterSession(ctx, sessionID)
+}
+
+// closeGETStream ends a GET stream still attached to the session, which lets
+// a DELETE release a client that is still reading. It must come before
+// removeStreamState, so that no listening stream is set up after the removal.
+func (s *StreamableHTTPServer) closeGETStream(sessionID string) {
+	if v, ok := s.activeSessions.Load(sessionID); ok {
+		if session, ok := v.(*streamableHttpSession); ok {
+			session.lifecycleMu.Lock()
+			session.closeDone()
+			session.lifecycleMu.Unlock()
+		}
+	}
 }
 
 // removeStreamState removes what a disconnected session keeps besides its
@@ -2234,17 +2242,9 @@ func (s *StreamableHTTPServer) removeStreamState(ctx context.Context, sessionID 
 	s.sessionLastActive.Delete(sessionID)
 }
 
-// unregisterSession closes the session's GET stream and removes the session
-// and its per-session data from the server.
+// unregisterSession removes the session and its per-session data from the
+// server.
 func (s *StreamableHTTPServer) unregisterSession(ctx context.Context, sessionID string) {
-	// End a GET stream still attached to the session: once the session is
-	// unregistered it gets no notifications, and closing it lets a DELETE
-	// release a client that is still reading.
-	if v, ok := s.activeSessions.Load(sessionID); ok {
-		if session, ok := v.(*streamableHttpSession); ok {
-			session.closeDone()
-		}
-	}
 	// Unregister first to stop notification routing before deleting data.
 	s.server.UnregisterSession(ctx, sessionID)
 	s.activeSessions.Delete(sessionID)
@@ -2593,9 +2593,9 @@ type pendingRequestTable struct {
 	lifetimes map[string]weak.Pointer[sessionLifetime]
 	// posts counts the POSTs being served per session ID.
 	posts map[string]int
-	// retained holds the sessions whose GET stream disconnected while a
-	// request on a POST was pending. Their state is removed, and onRelease
-	// called, once no POST is served and no request is pending.
+	// retained holds the sessions whose GET stream disconnected while they
+	// were in use. Their state is removed, and onRelease called, once no POST
+	// is served and no request is pending.
 	retained  map[string]struct{}
 	onRelease func(sessionID string)
 }
@@ -2706,7 +2706,7 @@ func (t *pendingRequestTable) unretain(sessionID string) {
 // anymore. The caller must hold the lock, which is released before onRelease
 // calls into the event store.
 func (t *pendingRequestTable) releaseAndUnlock(sessionID string) {
-	if _, ok := t.retained[sessionID]; !ok || t.posts[sessionID] > 0 || t.hasPending(sessionID) {
+	if _, ok := t.retained[sessionID]; !ok || t.inUse(sessionID) {
 		t.mu.Unlock()
 		return
 	}
@@ -2720,7 +2720,12 @@ func (t *pendingRequestTable) releaseAndUnlock(sessionID string) {
 	}
 }
 
-func (t *pendingRequestTable) hasPending(sessionID string) (found bool) {
+// inUse reports whether the session has a POST being served or a pending
+// request. The caller must hold the lock.
+func (t *pendingRequestTable) inUse(sessionID string) (found bool) {
+	if t.posts[sessionID] > 0 {
+		return true
+	}
 	t.requests.Range(func(key, _ any) bool {
 		pendingKey, ok := key.(pendingRequestKey)
 		found = ok && pendingKey.sessionID == sessionID
@@ -2746,14 +2751,9 @@ func (t *pendingRequestTable) cancelSession(sessionID string) {
 }
 
 // cancelGETRequests is cancelSession for the requests that take the GET
-// stream. It reports whether the session has others, which stay pending. The
-// caller must hold the lock.
-func (t *pendingRequestTable) cancelGETRequests(sessionID string) (others bool) {
-	t.cancel(sessionID, func(pending pendingClientRequest) bool {
-		others = others || pending.onPOST
-		return !pending.onPOST
-	})
-	return others
+// stream. The others stay pending. The caller must hold the lock.
+func (t *pendingRequestTable) cancelGETRequests(sessionID string) {
+	t.cancel(sessionID, func(pending pendingClientRequest) bool { return !pending.onPOST })
 }
 
 func (t *pendingRequestTable) cancel(sessionID string, match func(pendingClientRequest) bool) {
@@ -3046,6 +3046,9 @@ type streamableHttpSession struct {
 	subscriptionMu     sync.RWMutex
 	listening          bool
 	subscriptionFilter mcp.SubscriptionFilter
+	// lifecycleMu serializes listening stream registration against session
+	// termination so teardown cannot race ahead of stream/pump setup.
+	lifecycleMu sync.Mutex
 }
 
 func newStreamableHttpSession(sessionID string, toolStore *sessionToolsStore, resourcesStore *sessionResourcesStore, templatesStore *sessionResourceTemplatesStore, levels *sessionLogLevelsStore, requestIDCounter *atomic.Int64) *streamableHttpSession {

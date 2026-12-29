@@ -364,6 +364,119 @@ func TestStreamableHTTPServer_RetainedStateIsReleasedAfterPOST(t *testing.T) {
 	}
 }
 
+func TestStreamableHTTPServer_GETDisconnectBeforeFirstRequestOnPOST(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		ask    func(context.Context, *MCPServer) error
+		result map[string]any // nil when the tool asks nothing
+	}{
+		{
+			name: "sampling",
+			ask: func(ctx context.Context, s *MCPServer) error {
+				_, err := s.RequestSampling(ctx, mcp.CreateMessageRequest{})
+				return err
+			},
+			result: map[string]any{"role": "assistant", "content": map[string]any{"type": "text", "text": "hi"}, "model": "m"},
+		},
+		{
+			name: "elicitation",
+			ask: func(ctx context.Context, s *MCPServer) error {
+				_, err := s.RequestElicitation(ctx, mcp.ElicitationRequest{
+					Params: mcp.ElicitationParams{Message: "Proceed?", RequestedSchema: map[string]any{"type": "object"}},
+				})
+				return err
+			},
+			result: map[string]any{"action": "accept", "content": map[string]any{}},
+		},
+		{
+			name: "roots",
+			ask: func(ctx context.Context, s *MCPServer) error {
+				_, err := s.RequestRoots(ctx, mcp.ListRootsRequest{})
+				return err
+			},
+			result: map[string]any{"roots": []any{}},
+		},
+		{
+			name: "no request",
+			ask:  func(context.Context, *MCPServer) error { return nil },
+		},
+	} {
+		for _, eventStore := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/event store %t", tt.name, eventStore), func(t *testing.T) {
+				const owner = "alice"
+				started, proceed := make(chan struct{}), make(chan struct{})
+				asked := make(chan error, 1)
+				mcpServer := NewMCPServer("test-server", "1.0.0", WithElicitation(), WithRoots())
+				mcpServer.EnableSampling()
+				mcpServer.AddTool(mcp.NewTool("ask"), func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+					close(started)
+					<-proceed
+					asked <- tt.ask(ctx, mcpServer)
+					return mcp.NewToolResultText("done"), nil
+				})
+				opts := []StreamableHTTPOption{WithSessionOwner(headerSessionOwner)}
+				if eventStore {
+					opts = append(opts, WithEventStore(NewInMemoryEventStore()))
+				}
+				srv := NewStreamableHTTPServer(mcpServer, opts...)
+				testServer := httptest.NewServer(srv)
+				defer testServer.Close()
+				defer testServer.CloseClientConnections()
+
+				_, disconnect := openOwnerGET(t, testServer.URL, "", owner, "")
+				var sessionID string
+				srv.activeSessions.Range(func(key, _ any) bool {
+					sessionID, _ = key.(string)
+					return false
+				})
+				require.NotEmpty(t, sessionID)
+
+				calls := make(chan *http.Response, 1)
+				go func() {
+					defer close(calls)
+					calls <- postOwnerJSON(t, testServer.URL, sessionID, owner, map[string]any{
+						"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": map[string]any{"name": "ask"},
+					})
+				}()
+				<-started
+				disconnect()
+				require.Eventually(t, func() bool {
+					_, active := srv.activeSessions.Load(sessionID)
+					return !active
+				}, 5*time.Second, time.Millisecond)
+				close(proceed)
+
+				call := <-calls
+				require.NotNil(t, call)
+				if tt.result != nil {
+					stream := bufio.NewReader(call.Body)
+					var question struct {
+						ID     int64  `json:"id"`
+						Method string `json:"method"`
+					}
+					readSSEData(t, stream, &question)
+					require.NotEmpty(t, question.Method, "the tool call ended without asking")
+					answer := postOwnerJSON(t, testServer.URL, sessionID, owner, map[string]any{
+						"jsonrpc": "2.0", "id": question.ID, "result": tt.result,
+					})
+					require.Equal(t, http.StatusAccepted, answer.StatusCode)
+					var final struct {
+						ID int64 `json:"id"`
+					}
+					readSSEData(t, stream, &final)
+					require.Equal(t, int64(7), final.ID)
+				}
+				require.NoError(t, <-asked)
+				require.Eventually(t, func() bool {
+					streams := 0
+					srv.resumableStreams.Range(func(_, _ any) bool { streams++; return true })
+					return ownerRecordCount(srv.sessionOwners) == 0 && streams == 0
+				}, 5*time.Second, time.Millisecond)
+			})
+		}
+	}
+}
+
 func TestPendingRequestTable_DropsUnusedLifetimes(t *testing.T) {
 	table := newPendingRequestTable(nil)
 	for i := range 100 {

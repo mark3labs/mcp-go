@@ -87,10 +87,13 @@ func WithHTTPHeaderFunc(headerFunc HTTPHeaderFunc) StreamableHTTPCOption {
 	}
 }
 
-// WithHTTPTimeout sets the timeout for a HTTP request and stream.
+// WithHTTPTimeout sets the timeout for a HTTP request and stream. Zero means no
+// timeout. It takes precedence over the Timeout of a client set with
+// [WithHTTPBasicClient], whichever option comes first. It is set on a copy, so
+// that client stays unchanged and later changes to it are not seen.
 func WithHTTPTimeout(timeout time.Duration) StreamableHTTPCOption {
 	return func(sc *StreamableHTTP) {
-		sc.httpClient.Timeout = timeout
+		sc.httpTimeout = &timeout
 	}
 }
 
@@ -165,6 +168,7 @@ func WithHTTPMaxMessageBytes(n int64) StreamableHTTPCOption {
 type StreamableHTTP struct {
 	serverURL           *url.URL
 	httpClient          *http.Client
+	httpTimeout         *time.Duration
 	headers             map[string]string
 	headerFunc          HTTPHeaderFunc
 	host                string
@@ -253,6 +257,13 @@ func NewStreamableHTTP(serverURL string, options ...StreamableHTTPCOption) (*Str
 		if opt != nil {
 			opt(smc)
 		}
+	}
+
+	// Set the timeout on a copy, because the caller may use its client elsewhere.
+	if smc.httpTimeout != nil {
+		httpClient := *smc.httpClient
+		httpClient.Timeout = *smc.httpTimeout
+		smc.httpClient = &httpClient
 	}
 
 	// If OAuth is configured, set the base URL for metadata discovery
