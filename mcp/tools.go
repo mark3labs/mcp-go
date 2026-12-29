@@ -1441,10 +1441,32 @@ func WithInputSchema[T any]() ToolOption {
 			return
 		}
 
-		t.InputSchema.Type = ""
-		t.InputSchema.Types = nil
-		t.RawInputSchema = json.RawMessage(mcpSchema)
+		setInputSchema(t, mcpSchema)
 	}
+}
+
+func setInputSchema(t *Tool, raw json.RawMessage) {
+	// MCP requires an object root. Inspect the schema, since an explicit
+	// cache key may have been warmed with a different Go type.
+	if rest, ok := bytes.CutPrefix(raw, []byte(`{"type":["null","object"]`)); ok && json.Valid(raw) {
+		// Both json.Marshal and GetRaw give us our own copy. Avoid decoding
+		// the generated schema on every cache hit.
+		raw = append(raw[:0], `{"type":"object"`...)
+		raw = append(raw, rest...)
+	} else if !bytes.HasPrefix(raw, []byte(`{"type":"`)) {
+		var schema map[string]json.RawMessage
+		var types []string
+		if json.Unmarshal(raw, &schema) == nil && json.Unmarshal(schema["type"], &types) == nil &&
+			len(types) == 2 && slices.Contains(types, "null") && slices.Contains(types, "object") {
+			schema["type"] = json.RawMessage(`"object"`)
+			if normalized, err := json.Marshal(schema); err == nil {
+				raw = normalized
+			}
+		}
+	}
+	t.InputSchema.Type = ""
+	t.InputSchema.Types = nil
+	t.RawInputSchema = raw
 }
 
 // WithToolIcons adds icons to the Tool.
