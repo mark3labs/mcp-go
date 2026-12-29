@@ -625,6 +625,17 @@ func noteListCursor(seen map[mcp.Cursor]struct{}, next mcp.Cursor) error {
 	return nil
 }
 
+// mergeListCacheHints keeps the shortest advertised lifetime when every page
+// supplies one. A combined list is public only if every page says so.
+func mergeListCacheHints(result, page *mcp.PaginatedResult) {
+	if result.TTLMs != nil && (page.TTLMs == nil || *page.TTLMs < *result.TTLMs) {
+		result.TTLMs = page.TTLMs
+	}
+	if result.CacheScope != page.CacheScope {
+		result.CacheScope = mcp.CacheScopePrivate
+	}
+}
+
 // ListResources lists all resources by following paginated responses.
 func (c *Client) ListResources(
 	ctx context.Context,
@@ -649,6 +660,7 @@ func (c *Client) ListResources(
 				return nil, err
 			}
 			result.Resources = append(result.Resources, newPageRes.Resources...)
+			mergeListCacheHints(&result.PaginatedResult, &newPageRes.PaginatedResult)
 			result.NextCursor = newPageRes.NextCursor
 		}
 	}
@@ -691,6 +703,7 @@ func (c *Client) ListResourceTemplates(
 				return nil, err
 			}
 			result.ResourceTemplates = append(result.ResourceTemplates, newPageRes.ResourceTemplates...)
+			mergeListCacheHints(&result.PaginatedResult, &newPageRes.PaginatedResult)
 			result.NextCursor = newPageRes.NextCursor
 		}
 	}
@@ -748,6 +761,7 @@ func (c *Client) ListPrompts(
 				return nil, err
 			}
 			result.Prompts = append(result.Prompts, newPageRes.Prompts...)
+			mergeListCacheHints(&result.PaginatedResult, &newPageRes.PaginatedResult)
 			result.NextCursor = newPageRes.NextCursor
 		}
 	}
@@ -809,6 +823,7 @@ func (c *Client) ListTools(
 				return nil, err
 			}
 			result.Tools = append(result.Tools, newPageRes.Tools...)
+			mergeListCacheHints(&result.PaginatedResult, &newPageRes.PaginatedResult)
 			result.NextCursor = newPageRes.NextCursor
 		}
 	}
@@ -859,6 +874,7 @@ func (c *Client) ListSkills(
 				return nil, err
 			}
 			result.Skills = append(result.Skills, newPageRes.Skills...)
+			mergeListCacheHints(&result.PaginatedResult, &newPageRes.PaginatedResult)
 			result.NextCursor = newPageRes.NextCursor
 		}
 	}
@@ -1403,6 +1419,7 @@ func (c *Client) ListTasks(
 				return nil, err
 			}
 			result.Tasks = append(result.Tasks, page.Tasks...)
+			mergeListCacheHints(&result.PaginatedResult, &page.PaginatedResult)
 			result.NextCursor = page.NextCursor
 		}
 	}
