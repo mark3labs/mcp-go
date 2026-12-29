@@ -15,6 +15,8 @@ func TestInputSchema_NullableObjectRoot(t *testing.T) {
 
 	cache := NewSchemaCache()
 	cached := WithCachedInputSchema[*Options](cache)
+	require.NoError(t, WarmFor[*Options](cache, "options"))
+	cache.Warm("precomputed", SchemaFor[*Options]())
 	tests := []struct {
 		name   string
 		option ToolOption
@@ -23,6 +25,8 @@ func TestInputSchema_NullableObjectRoot(t *testing.T) {
 		{"pointer", WithInputSchema[*Options]()},
 		{"cold cache", cached},
 		{"warm cache", cached},
+		{"value with pointer cache entry", WithCachedInputSchemaKey[Options](cache, "options")},
+		{"precomputed schema", WithCachedInputSchemaKey[Options](cache, "precomputed")},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -40,6 +44,9 @@ func TestInputSchema_NullableObjectRoot(t *testing.T) {
 	want, err := SchemaForRaw[*Options]()
 	require.NoError(t, err)
 	assert.Equal(t, want, raw)
+	warmed, ok := cache.GetRaw("options")
+	require.True(t, ok)
+	assert.Equal(t, want, warmed)
 }
 
 func TestInputSchema_MapWithEnumTag(t *testing.T) {

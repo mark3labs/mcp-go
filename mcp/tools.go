@@ -1441,14 +1441,19 @@ func WithInputSchema[T any]() ToolOption {
 			return
 		}
 
-		setInputSchema[T](t, mcpSchema)
+		setInputSchema(t, mcpSchema)
 	}
 }
 
-func setInputSchema[T any](t *Tool, raw json.RawMessage) {
-	// A pointer or map may be nil in Go, but MCP requires an object at
-	// the root of inputSchema. Keep nested types and cached bytes intact.
-	if kind := reflect.TypeFor[T]().Kind(); kind == reflect.Pointer || kind == reflect.Map {
+func setInputSchema(t *Tool, raw json.RawMessage) {
+	// MCP requires an object root. Inspect the schema, since an explicit
+	// cache key may have been warmed with a different Go type.
+	if rest, ok := bytes.CutPrefix(raw, []byte(`{"type":["null","object"]`)); ok && json.Valid(raw) {
+		// Both json.Marshal and GetRaw give us our own copy. Avoid decoding
+		// the generated schema on every cache hit.
+		raw = append(raw[:0], `{"type":"object"`...)
+		raw = append(raw, rest...)
+	} else if !bytes.HasPrefix(raw, []byte(`{"type":"`)) {
 		var schema map[string]json.RawMessage
 		var types []string
 		if json.Unmarshal(raw, &schema) == nil && json.Unmarshal(schema["type"], &types) == nil &&
