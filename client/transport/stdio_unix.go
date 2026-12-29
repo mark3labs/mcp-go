@@ -12,8 +12,8 @@ import (
 
 // detachProcessGroup starts cmd in a new process group so Close can signal the
 // server together with grandchildren spawned by a wrapper (sh -c, npx, uvx).
-// A custom CommandFunc is left alone: its SysProcAttr and Cancel stay as the
-// caller set them.
+// It is used only when WithProcessGroup is set. A custom CommandFunc is left
+// alone: its SysProcAttr and Cancel stay as the caller set them.
 //
 // The new group is not the terminal's foreground group, so Ctrl-C does not
 // deliver SIGINT to the server. The MCP shutdown signal is stdin EOF when the

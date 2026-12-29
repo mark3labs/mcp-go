@@ -75,9 +75,73 @@ func waitProcessGone(t *testing.T, pid int, timeout time.Duration) bool {
 	}
 }
 
-func TestStdio_Close_KillsGrandchildOfShellWrapper(t *testing.T) {
+func TestStdio_Default_ChildSharesParentProcessGroup(t *testing.T) {
+	stdio := NewStdio("cat", nil)
+	require.NoError(t, stdio.Start(t.Context()))
+	t.Cleanup(func() {
+		_ = stdio.Close()
+	})
+
+	require.NotNil(t, stdio.cmd)
+	require.NotNil(t, stdio.cmd.Process)
+
+	childPGID, err := syscall.Getpgid(stdio.cmd.Process.Pid)
+	require.NoError(t, err)
+	parentPGID, err := syscall.Getpgid(os.Getpid())
+	require.NoError(t, err)
+	require.Equal(t, parentPGID, childPGID,
+		"default stdio child must stay in the parent process group so Ctrl-C still reaches it")
+	require.NotEqual(t, stdio.cmd.Process.Pid, childPGID,
+		"default stdio child must not lead a new process group")
+}
+
+func TestStdio_Close_DefaultLeavesWrapperGrandchild(t *testing.T) {
 	pidFile := filepath.Join(t.TempDir(), "grandchild.pid")
 	stdio := NewStdio("sh", nil, "-c", stubbornGrandchildScript(pidFile))
+
+	require.NoError(t, stdio.Start(t.Context()))
+	pid := waitForPIDFile(t, pidFile)
+	t.Cleanup(func() {
+		_ = syscall.Kill(pid, syscall.SIGKILL)
+	})
+
+	deadline := gracefulShutdownTimeout + 2*forceKillTimeout + 2*time.Second
+	closeErrCh := make(chan error, 1)
+	go func() { closeErrCh <- stdio.Close() }()
+	select {
+	case <-closeErrCh:
+	case <-time.After(deadline):
+		t.Fatalf("Close() did not return within %s", deadline)
+	}
+
+	// Without a dedicated process group, Close signals only the wrapper pid.
+	// The grandchild ignores SIGTERM and stdin EOF, matching the pre-fix orphan.
+	time.Sleep(200 * time.Millisecond)
+	require.Truef(t, processAlive(pid),
+		"grandchild pid %d was killed; default Close signaled more than the direct child", pid)
+}
+
+func TestStdio_WithProcessGroup_ChildLeadsOwnGroup(t *testing.T) {
+	stdio := NewStdioWithOptions("cat", nil, nil, WithProcessGroup())
+	require.NoError(t, stdio.Start(t.Context()))
+	t.Cleanup(func() {
+		_ = stdio.Close()
+	})
+
+	require.NotNil(t, stdio.cmd)
+	require.NotNil(t, stdio.cmd.Process)
+
+	childPGID, err := syscall.Getpgid(stdio.cmd.Process.Pid)
+	require.NoError(t, err)
+	parentPGID, err := syscall.Getpgid(os.Getpid())
+	require.NoError(t, err)
+	require.Equal(t, stdio.cmd.Process.Pid, childPGID)
+	require.NotEqual(t, parentPGID, childPGID)
+}
+
+func TestStdio_Close_KillsGrandchildOfShellWrapper(t *testing.T) {
+	pidFile := filepath.Join(t.TempDir(), "grandchild.pid")
+	stdio := NewStdioWithOptions("sh", nil, []string{"-c", stubbornGrandchildScript(pidFile)}, WithProcessGroup())
 
 	require.NoError(t, stdio.Start(t.Context()))
 	pid := waitForPIDFile(t, pidFile)
@@ -143,6 +207,7 @@ func TestStdio_Close_CommandFuncWithoutOwnGroupSignalsOnlyChild(t *testing.T) {
 	pidFile := filepath.Join(t.TempDir(), "grandchild.pid")
 	attr := &syscall.SysProcAttr{}
 	stdio := NewStdioWithOptions("sh", nil, []string{"-c", stubbornGrandchildScript(pidFile)},
+		WithProcessGroup(),
 		WithCommandFunc(func(ctx context.Context, command string, env []string, args []string) (*exec.Cmd, error) {
 			cmd := exec.CommandContext(ctx, command, args...)
 			cmd.SysProcAttr = attr
@@ -179,6 +244,7 @@ func TestStdio_Close_CommandFuncOwnGroupKillsGrandchild(t *testing.T) {
 	pidFile := filepath.Join(t.TempDir(), "grandchild.pid")
 	attr := &syscall.SysProcAttr{Setpgid: true}
 	stdio := NewStdioWithOptions("sh", nil, []string{"-c", stubbornGrandchildScript(pidFile)},
+		WithProcessGroup(),
 		WithCommandFunc(func(ctx context.Context, command string, env []string, args []string) (*exec.Cmd, error) {
 			cmd := exec.CommandContext(ctx, command, args...)
 			cmd.SysProcAttr = attr
@@ -214,7 +280,7 @@ func TestStdio_StartContextCancel_KillsProcessGroup(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 
-	stdio := NewStdio("sh", nil, "-c", stubbornGrandchildScript(pidFile))
+	stdio := NewStdioWithOptions("sh", nil, []string{"-c", stubbornGrandchildScript(pidFile)}, WithProcessGroup())
 	require.NoError(t, stdio.Start(ctx))
 	pid := waitForPIDFile(t, pidFile)
 	t.Cleanup(func() {

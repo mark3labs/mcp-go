@@ -8,6 +8,8 @@ import (
 	"syscall"
 )
 
+// detachProcessGroup is a no-op on non-Unix platforms. WithProcessGroup is
+// documented as a no-op on Windows.
 func detachProcessGroup(cmd *exec.Cmd) {}
 
 func leaderProcessGroup(cmd *exec.Cmd) int { return 0 }
