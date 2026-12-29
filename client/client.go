@@ -625,31 +625,41 @@ func noteListCursor(seen map[mcp.Cursor]struct{}, next mcp.Cursor) error {
 	return nil
 }
 
+// startCursors returns the seen-cursor set for a list that begins at first.
+// An empty first cursor is not sent, so it does not count as requested.
+func startCursors(first mcp.Cursor) map[mcp.Cursor]struct{} {
+	seen := map[mcp.Cursor]struct{}{}
+	if first != "" {
+		seen[first] = struct{}{}
+	}
+	return seen
+}
+
 // ListResources lists all resources by following paginated responses.
 func (c *Client) ListResources(
 	ctx context.Context,
 	request mcp.ListResourcesRequest,
 ) (*mcp.ListResourcesResult, error) {
-	seen := map[mcp.Cursor]struct{}{request.Params.Cursor: {}}
-	result, err := c.ListResourcesByPage(ctx, request)
+	seen := startCursors(request.Params.Cursor)
+	result, next, err := listPage[mcp.ListResourcesResult](ctx, c, request.PaginatedRequest, nil, request.Header, string(mcp.MethodResourcesList))
 	if err != nil {
 		return nil, err
 	}
-	for result.NextCursor != "" {
-		if err := noteListCursor(seen, result.NextCursor); err != nil {
+	for next != nil {
+		if err := noteListCursor(seen, *next); err != nil {
 			return nil, err
 		}
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		default:
-			request.Params.Cursor = result.NextCursor
-			newPageRes, err := c.ListResourcesByPage(ctx, request)
+			newPageRes, newNext, err := listPage[mcp.ListResourcesResult](ctx, c, request.PaginatedRequest, next, request.Header, string(mcp.MethodResourcesList))
 			if err != nil {
 				return nil, err
 			}
 			result.Resources = append(result.Resources, newPageRes.Resources...)
 			result.NextCursor = newPageRes.NextCursor
+			next = newNext
 		}
 	}
 	return result, nil
@@ -672,26 +682,26 @@ func (c *Client) ListResourceTemplates(
 	ctx context.Context,
 	request mcp.ListResourceTemplatesRequest,
 ) (*mcp.ListResourceTemplatesResult, error) {
-	seen := map[mcp.Cursor]struct{}{request.Params.Cursor: {}}
-	result, err := c.ListResourceTemplatesByPage(ctx, request)
+	seen := startCursors(request.Params.Cursor)
+	result, next, err := listPage[mcp.ListResourceTemplatesResult](ctx, c, request.PaginatedRequest, nil, request.Header, string(mcp.MethodResourcesTemplatesList))
 	if err != nil {
 		return nil, err
 	}
-	for result.NextCursor != "" {
-		if err := noteListCursor(seen, result.NextCursor); err != nil {
+	for next != nil {
+		if err := noteListCursor(seen, *next); err != nil {
 			return nil, err
 		}
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		default:
-			request.Params.Cursor = result.NextCursor
-			newPageRes, err := c.ListResourceTemplatesByPage(ctx, request)
+			newPageRes, newNext, err := listPage[mcp.ListResourceTemplatesResult](ctx, c, request.PaginatedRequest, next, request.Header, string(mcp.MethodResourcesTemplatesList))
 			if err != nil {
 				return nil, err
 			}
 			result.ResourceTemplates = append(result.ResourceTemplates, newPageRes.ResourceTemplates...)
 			result.NextCursor = newPageRes.NextCursor
+			next = newNext
 		}
 	}
 	return result, nil
@@ -729,26 +739,26 @@ func (c *Client) ListPrompts(
 	ctx context.Context,
 	request mcp.ListPromptsRequest,
 ) (*mcp.ListPromptsResult, error) {
-	seen := map[mcp.Cursor]struct{}{request.Params.Cursor: {}}
-	result, err := c.ListPromptsByPage(ctx, request)
+	seen := startCursors(request.Params.Cursor)
+	result, next, err := listPage[mcp.ListPromptsResult](ctx, c, request.PaginatedRequest, nil, request.Header, string(mcp.MethodPromptsList))
 	if err != nil {
 		return nil, err
 	}
-	for result.NextCursor != "" {
-		if err := noteListCursor(seen, result.NextCursor); err != nil {
+	for next != nil {
+		if err := noteListCursor(seen, *next); err != nil {
 			return nil, err
 		}
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		default:
-			request.Params.Cursor = result.NextCursor
-			newPageRes, err := c.ListPromptsByPage(ctx, request)
+			newPageRes, newNext, err := listPage[mcp.ListPromptsResult](ctx, c, request.PaginatedRequest, next, request.Header, string(mcp.MethodPromptsList))
 			if err != nil {
 				return nil, err
 			}
 			result.Prompts = append(result.Prompts, newPageRes.Prompts...)
 			result.NextCursor = newPageRes.NextCursor
+			next = newNext
 		}
 	}
 	return result, nil
@@ -774,15 +784,25 @@ func (c *Client) ListToolsByPage(
 	ctx context.Context,
 	request mcp.ListToolsRequest,
 ) (*mcp.ListToolsResult, error) {
-	result, err := listByPage[mcp.ListToolsResult](ctx, c, request.PaginatedRequest, request.Header, string(mcp.MethodToolsList))
+	result, _, err := c.listToolsPage(ctx, request, nil)
+	return result, err
+}
+
+// listToolsPage is ListToolsByPage with the cursor handling of [listPage].
+func (c *Client) listToolsPage(
+	ctx context.Context,
+	request mcp.ListToolsRequest,
+	cursor *mcp.Cursor,
+) (*mcp.ListToolsResult, *mcp.Cursor, error) {
+	result, next, err := listPage[mcp.ListToolsResult](ctx, c, request.PaginatedRequest, cursor, request.Header, string(mcp.MethodToolsList))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	result.Tools = c.withoutInvalidHeaderTools(ctx, result.Tools)
 	// Cache the definitions so that tools/call requests can mirror
 	// x-mcp-header annotated parameters into HTTP headers (SEP-2243).
 	c.rememberTools(result.Tools)
-	return result, nil
+	return result, next, nil
 }
 
 // ListTools lists all tools by following paginated responses.
@@ -790,26 +810,26 @@ func (c *Client) ListTools(
 	ctx context.Context,
 	request mcp.ListToolsRequest,
 ) (*mcp.ListToolsResult, error) {
-	seen := map[mcp.Cursor]struct{}{request.Params.Cursor: {}}
-	result, err := c.ListToolsByPage(ctx, request)
+	seen := startCursors(request.Params.Cursor)
+	result, next, err := c.listToolsPage(ctx, request, nil)
 	if err != nil {
 		return nil, err
 	}
-	for result.NextCursor != "" {
-		if err := noteListCursor(seen, result.NextCursor); err != nil {
+	for next != nil {
+		if err := noteListCursor(seen, *next); err != nil {
 			return nil, err
 		}
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		default:
-			request.Params.Cursor = result.NextCursor
-			newPageRes, err := c.ListToolsByPage(ctx, request)
+			newPageRes, newNext, err := c.listToolsPage(ctx, request, next)
 			if err != nil {
 				return nil, err
 			}
 			result.Tools = append(result.Tools, newPageRes.Tools...)
 			result.NextCursor = newPageRes.NextCursor
+			next = newNext
 		}
 	}
 	return result, nil
@@ -1305,15 +1325,51 @@ func listByPage[T any](
 	header http.Header,
 	method string,
 ) (*T, error) {
-	response, err := client.sendRequest(ctx, method, request.Params, outboundHeader(header, request.Method))
+	result, _, err := listPage[T](ctx, client, request, nil, header, method)
+	return result, err
+}
+
+// emptyCursorParams sends an empty cursor, which [mcp.PaginatedParams] omits.
+type emptyCursorParams struct {
+	Cursor mcp.Cursor `json:"cursor"`
+	Meta   *mcp.Meta  `json:"_meta,omitempty"`
+}
+
+// listPage requests one page. A non-nil cursor replaces the one in request.
+// The returned cursor is nil when nextCursor is missing or null; an empty
+// string is a valid cursor and is returned as such.
+func listPage[T any](
+	ctx context.Context,
+	client *Client,
+	request mcp.PaginatedRequest,
+	cursor *mcp.Cursor,
+	header http.Header,
+	method string,
+) (*T, *mcp.Cursor, error) {
+	var params any = request.Params
+	if cursor != nil {
+		if *cursor == "" {
+			params = emptyCursorParams{Meta: request.Params.Meta}
+		} else {
+			request.Params.Cursor = *cursor
+			params = request.Params
+		}
+	}
+	response, err := client.sendRequest(ctx, method, params, outboundHeader(header, request.Method))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var result T
 	if err := json.Unmarshal(*response, &result); err != nil {
-		return nil, fmt.Errorf("failed to unmarshal response: %w", err)
+		return nil, nil, fmt.Errorf("failed to unmarshal response: %w", err)
 	}
-	return &result, nil
+	var page struct {
+		NextCursor *mcp.Cursor `json:"nextCursor"`
+	}
+	if err := json.Unmarshal(*response, &page); err != nil {
+		return nil, nil, fmt.Errorf("failed to unmarshal response: %w", err)
+	}
+	return &result, page.NextCursor, nil
 }
 
 // Helper methods
