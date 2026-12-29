@@ -193,6 +193,8 @@ type StreamableHTTP struct {
 	// the server would reject or take as the start of another session.
 	sessionEnded   chan struct{}
 	endedSessionID string
+	// A snapshot can outlive sessionEnded when a replacement starts.
+	rollbackRejected *bool
 	// listenSession is the session the GET stream is connected on, and
 	// listenCancel ends that connection. listenCancelGen is the listener
 	// generation that recorded them, so a superseded waiter's cleanup
@@ -387,7 +389,8 @@ func (c *StreamableHTTP) releaseListenerSlot(gen int) {
 // Close closes the all the HTTP connections to the server.
 func (c *StreamableHTTP) Close() error {
 	c.closeOnce.Do(func() {
-		// Cancel all in-flight requests
+		// Rollback must not observe Close until the ID and version are captured.
+		c.sessionMu.Lock()
 		close(c.closed)
 
 		// Coordinate with publishSessionID: hold sessionMu while deciding
@@ -396,14 +399,14 @@ func (c *StreamableHTTP) Close() error {
 		// afterwards observes the closed transport and terminates itself,
 		// so a received ID can never stay published on a closed transport
 		// without a cleanup attempt.
-		c.sessionMu.Lock()
 		sessionID := c.sessionID.Load().(string)
 		if sessionID != "" {
 			c.sessionID.Store("")
 		}
+		version := c.negotiatedProtocolVersion()
 		c.sessionMu.Unlock()
 
-		c.deleteSession(sessionID)
+		c.deleteSession(context.Background(), sessionID, version)
 	})
 	return nil
 }
@@ -424,15 +427,15 @@ func (c *StreamableHTTP) isClosed() bool {
 // terminate. DELETE failures are logged, not returned.
 const closeAuthLookupTimeout = 2 * time.Second
 
-func (c *StreamableHTTP) deleteSession(sessionID string) {
+func (c *StreamableHTTP) deleteSession(ctx context.Context, sessionID, version string) {
 	// Protocol version 2026-07-28 removed protocol-level sessions, so
 	// there is nothing to terminate and DELETE is not part of the
 	// transport any more.
-	if sessionID == "" || c.isModern() {
+	if sessionID == "" || mcp.IsModernProtocol(version) {
 		return
 	}
 	// notify server session closed
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, c.serverURL.String(), nil)
 	if err != nil {
@@ -441,10 +444,8 @@ func (c *StreamableHTTP) deleteSession(sessionID string) {
 	}
 	req.Header.Set(HeaderKeySessionID, sessionID)
 	// Set protocol version header if negotiated
-	if v := c.protocolVersion.Load(); v != nil {
-		if version, ok := v.(string); ok && version != "" {
-			req.Header.Set(HeaderKeyProtocolVersion, version)
-		}
+	if version != "" {
+		req.Header.Set(HeaderKeyProtocolVersion, version)
 	}
 	for k, v := range c.headers {
 		req.Header.Set(k, v)
@@ -488,9 +489,13 @@ func (c *StreamableHTTP) publishSessionID(sessionID string) {
 	}
 	c.sessionMu.Lock()
 	if c.isClosed() {
+		version := c.negotiatedProtocolVersion()
 		c.sessionMu.Unlock()
-		c.deleteSession(sessionID)
+		c.deleteSession(context.Background(), sessionID, version)
 		return
+	}
+	if c.sessionID.Load().(string) != sessionID {
+		c.rollbackRejected = nil
 	}
 	c.sessionID.Store(sessionID)
 	c.sessionMu.Unlock()
@@ -498,9 +503,13 @@ func (c *StreamableHTTP) publishSessionID(sessionID string) {
 
 // LegacySessionRollback snapshots the session before a legacy handshake.
 // On failure, call the returned function once before restoring the protocol.
-func (c *StreamableHTTP) LegacySessionRollback() func() {
+func (c *StreamableHTTP) LegacySessionRollback(ctx context.Context) func() {
 	c.sessionMu.Lock()
 	previous, ended := c.sessionID.Load().(string), c.endedSessionID
+	var rejected bool
+	if previous != "" {
+		c.rollbackRejected = &rejected
+	}
 	c.sessionMu.Unlock()
 	return func() {
 		c.sessionMu.Lock()
@@ -510,6 +519,11 @@ func (c *StreamableHTTP) LegacySessionRollback() func() {
 			return
 		}
 		session := c.sessionID.Load().(string)
+		version := c.negotiatedProtocolVersion()
+		if rejected {
+			previous, ended = "", previous
+		}
+		c.rollbackRejected = nil
 		c.sessionID.Store(previous)
 		// A 404 for the temporary session must not block the old connection.
 		if ended == "" && c.sessionEnded != nil {
@@ -521,7 +535,7 @@ func (c *StreamableHTTP) LegacySessionRollback() func() {
 		c.endedSessionID = ended
 		c.sessionMu.Unlock()
 		if session != previous {
-			c.deleteSession(session)
+			c.deleteSession(ctx, session, version)
 		}
 	}
 }
@@ -566,6 +580,10 @@ func (c *StreamableHTTP) endSession(sessionID string) {
 	if c.sessionID.CompareAndSwap(sessionID, "") && c.sessionEnded == nil {
 		c.sessionEnded = make(chan struct{})
 		c.endedSessionID = sessionID
+		if c.rollbackRejected != nil {
+			*c.rollbackRejected = true
+			c.rollbackRejected = nil
+		}
 		if c.handlerCancel != nil && c.handlerSession == sessionID {
 			c.handlerCancel()
 		}

@@ -488,8 +488,10 @@ func (c *Client) Initialize(
 			// request metadata and HTTP headers. Switch both before the handshake.
 			previous, capabilities := c.protocolVersion, c.serverCapabilities
 			var rollback func()
-			if tr, ok := c.transport.(interface{ LegacySessionRollback() func() }); ok {
-				rollback = tr.LegacySessionRollback()
+			if tr, ok := c.transport.(interface {
+				LegacySessionRollback(ctx context.Context) func()
+			}); ok {
+				rollback = tr.LegacySessionRollback(ctx)
 			}
 			c.applyNegotiatedVersion(fallbackVersion)
 			result, err := c.initializeLegacy(ctx, request, fallbackVersion)

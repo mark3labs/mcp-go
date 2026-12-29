@@ -196,9 +196,11 @@ func (l *LoggingTransport) GetSessionId() string {
 }
 
 // LegacySessionRollback forwards session rollback to the underlying transport.
-func (l *LoggingTransport) LegacySessionRollback() func() {
-	if tr, ok := l.inner.(interface{ LegacySessionRollback() func() }); ok {
-		return tr.LegacySessionRollback()
+func (l *LoggingTransport) LegacySessionRollback(ctx context.Context) func() {
+	if tr, ok := l.inner.(interface {
+		LegacySessionRollback(ctx context.Context) func()
+	}); ok {
+		return tr.LegacySessionRollback(ctx)
 	}
 	return nil
 }

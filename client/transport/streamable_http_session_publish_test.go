@@ -1,6 +1,7 @@
 package transport
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -137,7 +138,7 @@ func TestLegacySessionRollback(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			c, rec := newSessionPublishTransport(t)
 			c.publishSessionID("prior")
-			rollback := c.LegacySessionRollback()
+			rollback := c.LegacySessionRollback(t.Context())
 			c.publishSessionID(tt.next)
 			if tt.rejected {
 				c.endSession(tt.next)
@@ -149,4 +150,44 @@ func TestLegacySessionRollback(t *testing.T) {
 			assert.Equal(t, tt.deleted, rec.deletedSessions())
 		})
 	}
+}
+
+func TestRollbackKeepsRejectionAcrossReplacement(t *testing.T) {
+	c, rec := newSessionPublishTransport(t)
+	c.publishSessionID("prior")
+	rollback := c.LegacySessionRollback(t.Context())
+	c.endSession("prior")
+	c.publishSessionID("new")
+	c.markSessionStarted(JSONRPCRequest{Method: "initialize"}, &JSONRPCResponse{}, "new")
+	rollback()
+	id, ended := c.currentSession()
+	assert.Empty(t, id)
+	assert.True(t, ended)
+	assert.Equal(t, []string{"new"}, rec.deletedSessions())
+}
+
+func TestRollbackCancelledRestoresSession(t *testing.T) {
+	c, rec := newSessionPublishTransport(t)
+	c.publishSessionID("prior")
+	ctx, cancel := context.WithCancel(t.Context())
+	rollback := c.LegacySessionRollback(ctx)
+	c.publishSessionID("temporary")
+	cancel()
+	rollback()
+	assert.Equal(t, "prior", c.GetSessionId())
+	assert.Empty(t, rec.deletedSessions())
+}
+
+func TestDeleteSessionUsesCapturedVersion(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, http.MethodDelete, r.Method)
+		assert.Equal(t, "2025-03-26", r.Header.Get(HeaderKeyProtocolVersion))
+		assert.Equal(t, "legacy", r.Header.Get(HeaderKeySessionID))
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer srv.Close()
+	c, err := NewStreamableHTTP(srv.URL)
+	require.NoError(t, err)
+	c.SetProtocolVersion(mcp.ProtocolVersion20260728)
+	c.deleteSession(t.Context(), "legacy", "2025-03-26")
 }
