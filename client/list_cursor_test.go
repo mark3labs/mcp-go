@@ -235,3 +235,72 @@ func TestIter_RejectsRepeatedCursor(t *testing.T) {
 		})
 	}
 }
+
+func TestClient_ListToolsCombinesCacheHints(t *testing.T) {
+	tests := []struct {
+		name      string
+		pages     []json.RawMessage
+		wantTTL   int64
+		wantHint  bool
+		wantScope mcp.CacheScope
+	}{
+		{
+			name: "middle page is immediately stale and private",
+			pages: []json.RawMessage{
+				json.RawMessage(`{"tools":[{"name":"a"}],"ttlMs":60000,"cacheScope":"public","nextCursor":"two"}`),
+				json.RawMessage(`{"tools":[{"name":"b"}],"ttlMs":0,"cacheScope":"private","nextCursor":"three"}`),
+				json.RawMessage(`{"tools":[{"name":"c"}],"ttlMs":30000,"cacheScope":"public"}`),
+			},
+			wantHint:  true,
+			wantScope: mcp.CacheScopePrivate,
+		},
+		{
+			name: "shorter public lifetime",
+			pages: []json.RawMessage{
+				json.RawMessage(`{"tools":[{"name":"a"}],"ttlMs":60000,"cacheScope":"public","nextCursor":"two"}`),
+				json.RawMessage(`{"tools":[{"name":"b"}],"ttlMs":5000,"cacheScope":"public"}`),
+			},
+			wantTTL:   5000,
+			wantHint:  true,
+			wantScope: mcp.CacheScopePublic,
+		},
+		{
+			name: "first page is more restrictive",
+			pages: []json.RawMessage{
+				json.RawMessage(`{"tools":[{"name":"a"}],"ttlMs":1000,"cacheScope":"private","nextCursor":"two"}`),
+				json.RawMessage(`{"tools":[{"name":"b"}],"ttlMs":5000,"cacheScope":"public"}`),
+			},
+			wantTTL:   1000,
+			wantHint:  true,
+			wantScope: mcp.CacheScopePrivate,
+		},
+		{
+			name: "later page omits hints",
+			pages: []json.RawMessage{
+				json.RawMessage(`{"tools":[{"name":"a"}],"ttlMs":60000,"cacheScope":"public","nextCursor":"two"}`),
+				json.RawMessage(`{"tools":[{"name":"b"}]}`),
+			},
+			wantScope: mcp.CacheScopePrivate,
+		},
+		{
+			name: "no cache hints",
+			pages: []json.RawMessage{
+				json.RawMessage(`{"tools":[{"name":"a"}],"nextCursor":"two"}`),
+				json.RawMessage(`{"tools":[{"name":"b"}]}`),
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tr := &scriptedPageTransport{method: "tools/list", pages: tt.pages}
+			c := NewClient(tr, WithSession())
+			got, err := c.ListTools(t.Context(), mcp.ListToolsRequest{})
+			require.NoError(t, err)
+			require.Len(t, got.Tools, len(tt.pages))
+			ttl, ok := got.TTL()
+			assert.Equal(t, tt.wantHint, ok)
+			assert.Equal(t, tt.wantTTL, ttl)
+			assert.Equal(t, tt.wantScope, got.CacheScope)
+		})
+	}
+}
