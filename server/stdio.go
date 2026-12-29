@@ -538,7 +538,8 @@ func (s *StdioServer) SetContextFunc(fn StdioContextFunc) {
 }
 
 // handleNotifications continuously processes notifications from the session's notification channel
-// and writes them to the provided output. It runs until the context is cancelled.
+// and writes them to the provided output. On cancellation it finishes any write or
+// flush already in progress so queued notifications in that flush precede the response.
 // Any errors encountered while writing notifications are logged but do not stop the handler.
 func (s *StdioServer) handleNotifications(ctx context.Context, stdout io.Writer, notifications <-chan mcp.JSONRPCNotification, flusher *notificationFlusher) {
 	defer close(flusher.stopped)
@@ -663,6 +664,10 @@ func (s *StdioServer) readNextLine(ctx context.Context, reader *bufio.Reader) (s
 // is observed. Once closure is observed, ErrStdioServerClosed takes precedence
 // over context cancellation. Tasks started over the listener are cancelled
 // when Listen returns.
+//
+// Listen waits for the notification writer to stop. A flush already in progress
+// can write its queued notifications after cancellation. If stdout blocks, the
+// caller must unblock it before Listen can return.
 func (s *StdioServer) Listen(
 	ctx context.Context,
 	stdin io.Reader,
