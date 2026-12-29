@@ -3,10 +3,12 @@
 package mcp
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"maps"
 	"net/http"
+	"reflect"
 	"strconv"
 
 	"github.com/yosida95/uritemplate/v3"
@@ -74,6 +76,15 @@ const (
 	// MethodToolsCall invokes a specific tool with provided parameters.
 	// https://modelcontextprotocol.io/specification/2024-11-05/server/tools/
 	MethodToolsCall MCPMethod = "tools/call"
+
+	// MethodSkillsList lists skills published by a server that declares the
+	// SEP-2640 skills extension (io.modelcontextprotocol/skills).
+	// https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/seps/2640-skills-extension.md
+	MethodSkillsList MCPMethod = "skills/list"
+
+	// MethodSkillsGet returns one skill entry by its SKILL.md resource URI.
+	// https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/seps/2640-skills-extension.md
+	MethodSkillsGet MCPMethod = "skills/get"
 
 	// MethodSetLogLevel configures the minimum log level for client
 	// https://modelcontextprotocol.io/specification/2025-03-26/server/utilities/logging
@@ -207,6 +218,33 @@ type JSONRPCMessage any
 // ProgressToken is used to associate progress notifications with the original request.
 type ProgressToken any
 
+// decodeProtocolToken preserves integer tokens that cannot be represented
+// exactly as a float64. Strings and small integers keep their existing
+// representations.
+func decodeProtocolToken(data []byte) (any, error) {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	var value any
+	if err := decoder.Decode(&value); err != nil {
+		return nil, err
+	}
+	number, ok := value.(json.Number)
+	if !ok {
+		return value, nil
+	}
+	if integer, ok := integerRequestNumber(number); ok {
+		if value, ok := integer.(int64); ok && value >= minSafeInteger && value <= maxSafeInteger {
+			return float64(value), nil
+		}
+		return number, nil
+	}
+	parsed, err := number.Float64()
+	if err != nil {
+		return number, nil
+	}
+	return parsed, nil
+}
+
 // Cursor is an opaque token used to represent a cursor for pagination.
 type Cursor string
 
@@ -237,13 +275,13 @@ func (m *Meta) MarshalJSON() ([]byte, error) {
 }
 
 func (m *Meta) UnmarshalJSON(data []byte) error {
-	raw := make(map[string]any)
-	if err := json.Unmarshal(data, &raw); err != nil {
+	fields, err := decodeMetadata(data, nil)
+	if err != nil {
 		return err
 	}
-	m.ProgressToken = raw["progressToken"]
-	delete(raw, "progressToken")
-	m.AdditionalFields = raw
+	m.ProgressToken = fields["progressToken"]
+	delete(fields, "progressToken")
+	m.AdditionalFields = fields
 	return nil
 }
 
@@ -323,6 +361,18 @@ func (p *NotificationParams) UnmarshalJSON(data []byte) error {
 	}
 	m := make(map[string]any, len(fields))
 	for name, raw := range fields {
+		if name == "progressToken" {
+			if token, err := decodeProtocolToken(raw); err == nil {
+				m[name] = token
+				continue
+			}
+		}
+		if name == "_meta" {
+			if meta, err := decodeMetadata(raw, nil); err == nil {
+				m[name] = meta
+				continue
+			}
+		}
 		if name == "requestId" {
 			var id RequestId
 			if err := json.Unmarshal(raw, &id); err == nil {
@@ -341,7 +391,7 @@ func (p *NotificationParams) UnmarshalJSON(data []byte) error {
 	}
 
 	meta := make(map[string]any)
-	if v, ok := m["_meta"].(map[string]any); ok {
+	if v, ok := m["_meta"].(map[string]any); ok && v != nil {
 		meta = v
 	}
 	delete(m, "_meta")
@@ -349,6 +399,37 @@ func (p *NotificationParams) UnmarshalJSON(data []byte) error {
 	p.AdditionalFields = m
 
 	return nil
+}
+
+// decodeMetadata preserves large integer progress tokens and subscription IDs
+// while retaining the usual JSON decoding for other metadata fields.
+func decodeMetadata(data []byte, meta map[string]any) (map[string]any, error) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return nil, err
+	}
+	if fields == nil {
+		return nil, nil
+	}
+	if meta == nil {
+		meta = make(map[string]any, len(fields))
+	}
+	for name, raw := range fields {
+		if name == "progressToken" || name == MetaKeySubscriptionID {
+			token, err := decodeProtocolToken(raw)
+			if err != nil {
+				return nil, err
+			}
+			meta[name] = token
+			continue
+		}
+		var value any
+		if err := json.Unmarshal(raw, &value); err != nil {
+			return nil, err
+		}
+		meta[name] = value
+	}
+	return meta, nil
 }
 
 type Result struct {
@@ -782,6 +863,26 @@ type ProgressNotificationParams struct {
 	// Message related to progress. This should provide relevant human-readable
 	// progress information.
 	Message string `json:"message,omitempty"`
+}
+
+// UnmarshalJSON preserves integer progress tokens outside the float64 safe range.
+func (p *ProgressNotificationParams) UnmarshalJSON(data []byte) error {
+	type paramsAlias ProgressNotificationParams
+	aux := struct {
+		ProgressToken json.RawMessage `json:"progressToken"`
+		*paramsAlias
+	}{paramsAlias: (*paramsAlias)(p)}
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	if aux.ProgressToken != nil {
+		token, err := decodeProtocolToken(aux.ProgressToken)
+		if err != nil {
+			return err
+		}
+		p.ProgressToken = token
+	}
+	return nil
 }
 
 /* Pagination */
@@ -1350,6 +1451,8 @@ type ResourceLink struct {
 	// A pointer is used so that an explicit zero size remains distinguishable
 	// from an unset value.
 	Size *int64 `json:"size,omitempty"`
+	// Icons provides visual identifiers for the linked resource.
+	Icons []Icon `json:"icons,omitempty"`
 }
 
 func (ResourceLink) isContent() {}
@@ -1428,10 +1531,38 @@ type ToolUseContent struct {
 	// Name is the name of the tool to call.
 	Name string `json:"name"`
 	// Input contains the arguments to pass to the tool, conforming to the tool's input schema.
+	// On wire decoding, integers outside the safe float64 integer range are
+	// kept as json.Number to preserve their exact value.
 	Input any `json:"input"`
 }
 
 func (ToolUseContent) isContent() {}
+
+// UnmarshalJSON keeps wide integer tool arguments intact without changing
+// the float64 representation of ordinary numbers.
+func (t *ToolUseContent) UnmarshalJSON(data []byte) error {
+	type alias ToolUseContent
+	// Let encoding/json populate a caller-provided input target in place.
+	if v := reflect.ValueOf(t.Input); v.Kind() == reflect.Pointer && !v.IsNil() {
+		return json.Unmarshal(data, (*alias)(t))
+	}
+	raw := struct {
+		*alias
+		Input json.RawMessage `json:"input"`
+	}{alias: (*alias)(t)}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	if raw.Input == nil {
+		return nil
+	}
+	input, err := decodeToolUseInput(raw.Input)
+	if err != nil {
+		return err
+	}
+	t.Input = input
+	return nil
+}
 
 // ToolResultContent represents the result of a tool invocation within a sampling message.
 // It must have Type set to "tool_result".
@@ -1458,15 +1589,15 @@ type ToolResultContent struct {
 func (ToolResultContent) isContent() {}
 
 // MarshalJSON implements custom JSON marshaling for ToolResultContent.
-// structuredContent is written from RawStructuredContent when it is set.
+// Non-null RawStructuredContent takes precedence to preserve precision.
 func (t ToolResultContent) MarshalJSON() ([]byte, error) {
 	type alias ToolResultContent
 	out := struct {
 		alias
 		StructuredContent any `json:"structuredContent,omitempty"`
-	}{alias: alias(t), StructuredContent: t.StructuredContent}
-	if len(t.RawStructuredContent) > 0 {
-		out.StructuredContent = t.RawStructuredContent
+	}{alias: alias(t)}
+	if value, ok := structuredContentForMarshal(t.StructuredContent, t.RawStructuredContent); ok {
+		out.StructuredContent = value
 	}
 	return json.Marshal(out)
 }
@@ -1874,9 +2005,9 @@ func (r TaskResultResult) MarshalJSON() ([]byte, error) {
 	out := struct {
 		alias
 		StructuredContent any `json:"structuredContent,omitempty"`
-	}{alias: alias(r), StructuredContent: r.StructuredContent}
-	if len(r.RawStructuredContent) > 0 {
-		out.StructuredContent = r.RawStructuredContent
+	}{alias: alias(r)}
+	if value, ok := structuredContentForMarshal(r.StructuredContent, r.RawStructuredContent); ok {
+		out.StructuredContent = value
 	}
 	return json.Marshal(out)
 }

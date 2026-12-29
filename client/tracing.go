@@ -29,6 +29,15 @@ func WithTracer(tracer tracing.Tracer) ClientOption {
 	}
 }
 
+// WithSemConvSpanNames names the spans of [WithTracer] as the OpenTelemetry
+// MCP semantic conventions do: "<method> <name>" for a tool call or a prompt
+// request, such as "tools/call get_weather", and "<method>" for the others.
+func WithSemConvSpanNames() ClientOption {
+	return func(c *Client) {
+		c.semConvSpanNames = true
+	}
+}
+
 // WithPropagator installs a propagator that injects trace context into
 // outgoing request headers. A nil propagator is treated as a no-op.
 func WithPropagator(p tracing.Propagator) ClientOption {
@@ -61,11 +70,13 @@ func (c *Client) injectMeta(ctx context.Context, meta *mcp.Meta) *mcp.Meta {
 	return p.InjectMeta(ctx, meta)
 }
 
+// startSendSpan starts the span of an outgoing request. target is the name of
+// the tool or prompt it is for, if any.
 func (c *Client) startSendSpan(
 	ctx context.Context,
 	method string,
 	header http.Header,
-	toolName string,
+	target string,
 ) (context.Context, http.Header, tracing.Span) {
 	tracer := c.tracer
 	if tracer == nil {
@@ -81,9 +92,16 @@ func (c *Client) startSendSpan(
 		tracing.String(attrMethod, method),
 	}
 	if method == string(mcp.MethodToolsCall) {
-		attributes = append(attributes, tracing.String(attrGenAIToolName, toolName))
+		attributes = append(attributes, tracing.String(attrGenAIToolName, target))
 	}
-	ctx, span := tracer.Start(ctx, "mcp."+method, tracing.SpanKindClient, attributes...)
+	name := "mcp." + method
+	if c.semConvSpanNames {
+		name = method
+		if target != "" {
+			name += " " + target
+		}
+	}
+	ctx, span := tracer.Start(ctx, name, tracing.SpanKindClient, attributes...)
 
 	if header == nil {
 		header = make(http.Header)
