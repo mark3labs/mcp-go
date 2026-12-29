@@ -75,3 +75,37 @@ func testToolUseInputNumbers(t *testing.T, block ToolUseContent) {
 	assert.Equal(t, int64(9007199254740993), got.Input.Records[0].ID)
 	assert.Equal(t, int64(-9223372036854775808), got.Input.Records[0].Negative)
 }
+
+// TestToolUseContentUnmarshalExistingReceiver checks that partial updates and
+// caller-supplied input targets retain standard encoding/json behavior.
+func TestToolUseContentUnmarshalExistingReceiver(t *testing.T) {
+	t.Run("partial updates", func(t *testing.T) {
+		block := ToolUseContent{ID: "call", Name: "lookup", Input: map[string]any{"id": float64(1)}}
+		require.NoError(t, json.Unmarshal([]byte(`null`), &block))
+		assert.Equal(t, "lookup", block.Name)
+		require.NoError(t, json.Unmarshal([]byte(`{"name":"next"}`), &block))
+		assert.Equal(t, "call", block.ID)
+		assert.Equal(t, "next", block.Name)
+		assert.Equal(t, map[string]any{"id": float64(1)}, block.Input)
+
+		require.NoError(t, json.Unmarshal([]byte(`{"input":{"id":9007199254740993}}`), &block))
+		assert.Equal(t, map[string]any{"id": json.Number("9007199254740993")}, block.Input)
+		require.NoError(t, json.Unmarshal([]byte(`{"input":null}`), &block))
+		assert.Nil(t, block.Input)
+	})
+
+	t.Run("typed input", func(t *testing.T) {
+		var args struct {
+			ID int64 `json:"id"`
+		}
+		block := ToolUseContent{Input: &args}
+		require.NoError(t, json.Unmarshal([]byte(`{"input":{"id":9007199254740993}}`), &block))
+		assert.Same(t, &args, block.Input)
+		assert.Equal(t, int64(9007199254740993), args.ID)
+
+		var typeErr *json.UnmarshalTypeError
+		require.ErrorAs(t, json.Unmarshal([]byte(`{"input":{"id":"invalid"}}`), &block), &typeErr)
+		require.NoError(t, json.Unmarshal([]byte(`{"input":null}`), &block))
+		assert.Nil(t, block.Input)
+	})
+}

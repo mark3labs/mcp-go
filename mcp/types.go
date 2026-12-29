@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"maps"
 	"net/http"
+	"reflect"
 	"strconv"
 
 	"github.com/yosida95/uritemplate/v3"
@@ -1541,18 +1542,24 @@ func (ToolUseContent) isContent() {}
 // the float64 representation of ordinary numbers.
 func (t *ToolUseContent) UnmarshalJSON(data []byte) error {
 	type alias ToolUseContent
-	var raw struct {
-		alias
-		Input json.RawMessage `json:"input"`
+	// Let encoding/json populate a caller-provided input target in place.
+	if v := reflect.ValueOf(t.Input); v.Kind() == reflect.Pointer && !v.IsNil() {
+		return json.Unmarshal(data, (*alias)(t))
 	}
+	raw := struct {
+		*alias
+		Input json.RawMessage `json:"input"`
+	}{alias: (*alias)(t)}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
+	}
+	if raw.Input == nil {
+		return nil
 	}
 	input, err := decodeToolUseInput(raw.Input)
 	if err != nil {
 		return err
 	}
-	*t = ToolUseContent(raw.alias)
 	t.Input = input
 	return nil
 }
