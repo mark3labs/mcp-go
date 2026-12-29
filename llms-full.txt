@@ -672,6 +672,10 @@ ctx = client.WithRequestClientCapabilities(ctx, mcp.ClientCapabilities{
 result, err := c.CallTool(ctx, req)
 ```
 
+If the server asks for input the request did not declare, the call fails and the
+client's handler for it does not run. In manual mode nothing is checked: the
+result is returned to the caller as it is.
+
 Per-request capabilities apply to protocol version 2026-07-28 and later. An
 earlier connection declares its capabilities once, at initialize.
 
