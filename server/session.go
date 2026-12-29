@@ -175,9 +175,14 @@ func (s *MCPServer) RegisterSession(
 	session ClientSession,
 ) error {
 	sessionID := session.SessionID()
+	s.sessionRegMu.Lock()
 	if _, exists := s.sessions.LoadOrStore(sessionID, session); exists {
+		s.sessionRegMu.Unlock()
 		return ErrSessionExists
 	}
+	s.nextSessionToken++
+	s.sessionTokens[sessionID] = s.nextSessionToken
+	s.sessionRegMu.Unlock()
 	s.hooks.RegisterSession(ctx, session)
 	return nil
 }
@@ -348,7 +353,10 @@ func (s *MCPServer) UnregisterSession(
 	ctx context.Context,
 	sessionID string,
 ) {
+	s.sessionRegMu.Lock()
 	sessionValue, ok := s.sessions.LoadAndDelete(sessionID)
+	delete(s.sessionTokens, sessionID)
+	s.sessionRegMu.Unlock()
 	if !ok {
 		return
 	}

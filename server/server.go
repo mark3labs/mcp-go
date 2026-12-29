@@ -44,16 +44,16 @@ type resourceTemplateEntry struct {
 
 // taskEntry holds task state and associated data
 type taskEntry struct {
-	task       mcp.Task
-	sessionID  string
-	stdioOwner *stdioListener     // The session ID alone is reused across Listen calls.
-	toolName   string             // Name of the tool that created this task
-	createdAt  time.Time          // When the task was created (for metrics)
-	result     any                // The actual result once completed
-	resultErr  error              // Error if task failed
-	cancelFunc context.CancelFunc // Function to cancel the task
-	done       chan struct{}      // Channel to signal task completion
-	completed  bool               // Whether the task has been completed (guards done channel closure)
+	task         mcp.Task
+	sessionID    string
+	sessionToken uint64             // Registration token of sessionID when the task was created.
+	toolName     string             // Name of the tool that created this task
+	createdAt    time.Time          // When the task was created (for metrics)
+	result       any                // The actual result once completed
+	resultErr    error              // Error if task failed
+	cancelFunc   context.CancelFunc // Function to cancel the task
+	done         chan struct{}      // Channel to signal task completion
+	completed    bool               // Whether the task has been completed (guards done channel closure)
 	// createdHookDone, under tasksMu, says the created hook has returned;
 	// until then the hook of a completion or cancellation waits in
 	// pendingHooks, which createTask runs after the created hook. A task's
@@ -308,6 +308,12 @@ type MCPServer struct {
 	requestLogger                *slog.Logger
 	// rateLimit, when set by WithRateLimit, admits tools/call requests.
 	rateLimit *rateLimitStore
+
+	// sessionRegMu pairs mutations to sessions performed through
+	// RegisterSession/UnregisterSession with sessionTokens.
+	sessionRegMu     sync.RWMutex
+	nextSessionToken uint64
+	sessionTokens    map[string]uint64
 }
 
 // WithCacheHints sets the default SEP-2549 caching hints advertised on
@@ -819,6 +825,7 @@ func NewMCPServer(
 		notificationHandlers:       make(map[string]NotificationHandlerFunc),
 		tasks:                      make(map[string]*taskEntry),
 		expiredTasks:               make(map[string]time.Time),
+		sessionTokens:              make(map[string]uint64),
 		promptCompletionProvider:   &DefaultPromptCompletionProvider{},
 		resourceCompletionProvider: &DefaultResourceCompletionProvider{},
 		capabilities: serverCapabilities{
@@ -3154,7 +3161,11 @@ func (s *MCPServer) createTask(ctx context.Context, taskID string, toolName stri
 		createdAt: createdAt,
 		done:      make(chan struct{}),
 	}
-	entry.stdioOwner, _ = ClientSessionFromContext(ctx).(*stdioListener)
+	if entry.sessionID != "" {
+		s.sessionRegMu.RLock()
+		entry.sessionToken = s.sessionTokens[entry.sessionID]
+		s.sessionRegMu.RUnlock()
+	}
 
 	// Single critical section for check + increment + insert
 	s.tasksMu.Lock()
@@ -3441,17 +3452,20 @@ func (s *MCPServer) scheduleTaskCleanup(taskID string, expected *taskEntry, ttlM
 
 // sendTaskStatusNotification sends task status only to its originating session.
 func (s *MCPServer) sendTaskStatusNotification(entry *taskEntry, task mcp.Task) {
-	if entry.sessionID == "" {
+	if entry.sessionID == "" || entry.sessionToken == 0 {
 		return
 	}
-	// Resolve the destination once. Even if Listen returns after this lookup,
-	// the selected queue belongs to the original listener.
-	value, _ := s.sessions.Load(entry.sessionID)
+	// Resolve the destination once while checking the registration token.
+	// Even if UnregisterSession or Listen returns after this lookup, the
+	// selected session belongs to the original registration.
+	s.sessionRegMu.RLock()
+	var value any
+	if s.sessionTokens[entry.sessionID] == entry.sessionToken {
+		value, _ = s.sessions.Load(entry.sessionID)
+	}
+	s.sessionRegMu.RUnlock()
 	session, ok := value.(ClientSession)
 	if !ok || !session.Initialized() {
-		return
-	}
-	if listener, _ := session.(*stdioListener); listener != entry.stdioOwner {
 		return
 	}
 
