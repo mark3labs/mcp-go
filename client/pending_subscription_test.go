@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"sync"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -47,6 +49,30 @@ func TestListenIncludesPendingResourceSubscriptions(t *testing.T) {
 	require.NoError(t, json.Unmarshal(tr.params, &got))
 	require.ElementsMatch(t, []string{"file:///pending", "file:///explicit"}, got.Notifications.ResourceSubscriptions)
 	require.True(t, got.Notifications.ToolsListChanged)
+}
+
+func TestListenAsyncSnapshotsResourceSubscriptions(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tr := &pendingSubscriptionTransport{result: json.RawMessage(`{}`)}
+		c := NewClient(tr)
+		c.initialized.Store(true)
+		c.protocolVersion = mcp.ProtocolVersion20260728
+		uris := []string{"file:///original"}
+
+		// Hold the listener at the subscription lock until the caller reuses the slice.
+		c.subscriptions.mu.Lock()
+		stop, err := c.ListenAsync(t.Context(), mcp.SubscriptionFilter{ResourceSubscriptions: uris}, nil)
+		uris[0] = "file:///replacement"
+		c.subscriptions.mu.Unlock()
+		require.NoError(t, err)
+		defer stop()
+		synctest.Wait()
+
+		var got mcp.SubscriptionsListenParams
+		require.NoError(t, json.Unmarshal(tr.params, &got))
+		require.Equal(t, []string{"file:///original"}, got.Notifications.ResourceSubscriptions)
+		require.Equal(t, got.Notifications, c.PendingSubscriptionFilter())
+	})
 }
 
 func TestListenCanNarrowExplicitSubscriptions(t *testing.T) {
@@ -126,4 +152,46 @@ func TestListenAndUnsubscribeDoNotRaceOnFilter(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+type activeListenTransport struct {
+	pendingSubscriptionTransport
+	started chan context.Context
+}
+
+func (s *activeListenTransport) SendRequest(ctx context.Context, _ transport.JSONRPCRequest) (*transport.JSONRPCResponse, error) {
+	s.started <- ctx
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestListenWithDoneContextKeepsActiveSubscription(t *testing.T) {
+	tr := &activeListenTransport{started: make(chan context.Context, 1)}
+	c := NewClient(tr)
+	c.initialized.Store(true)
+	c.protocolVersion = mcp.ProtocolVersion20260728
+
+	filter := mcp.SubscriptionFilter{ToolsListChanged: true}
+	stop, err := c.ListenAsync(t.Context(), filter, nil)
+	require.NoError(t, err)
+	defer stop()
+	var active context.Context
+	select {
+	case active = <-tr.started:
+	case <-time.After(time.Second):
+		t.Fatal("listener did not start")
+	}
+
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
+	expired, cancelDeadline := context.WithDeadline(t.Context(), time.Time{})
+	defer cancelDeadline()
+	for _, ctx := range []context.Context{cancelled, expired} {
+		err := c.Listen(ctx, mcp.SubscriptionFilter{ResourceSubscriptions: []string{"file:///new"}})
+		require.ErrorIs(t, err, ctx.Err())
+		require.ErrorAs(t, err, new(*transport.Error))
+		require.NoError(t, active.Err(), "a replacement that cannot start must not stop the active stream")
+		require.Equal(t, filter, c.PendingSubscriptionFilter())
+		require.Empty(t, tr.started)
+	}
 }
