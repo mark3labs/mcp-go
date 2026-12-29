@@ -24,14 +24,16 @@ func (w *blockingNotificationWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+// TestStdioServerListenWaitsForNotificationHandler verifies that Listen does
+// not return while a notification is still being written to stdout.
 func TestStdioServerListenWaitsForNotificationHandler(t *testing.T) {
 	mcpServer := NewMCPServer("test", "1.0.0")
 	stdioServer := NewStdioServer(mcpServer)
 	stdioServer.SetErrorLogger(log.New(io.Discard, "", 0))
 
-	ready := make(chan struct{})
+	ready := make(chan ClientSession, 1)
 	stdioServer.SetContextFunc(func(ctx context.Context) context.Context {
-		close(ready)
+		ready <- ClientSessionFromContext(ctx)
 		return ctx
 	})
 
@@ -54,13 +56,15 @@ func TestStdioServerListenWaitsForNotificationHandler(t *testing.T) {
 		listenDone <- stdioServer.Listen(t.Context(), reader, output)
 	}()
 
+	var session ClientSession
 	select {
-	case <-ready:
+	case session = <-ready:
+		require.NotNil(t, session)
 	case <-time.After(2 * time.Second):
 		t.Fatal("Listen did not start")
 	}
 
-	stdioSessionInstance.NotificationChannel() <- mcp.JSONRPCNotification{
+	session.NotificationChannel() <- mcp.JSONRPCNotification{
 		JSONRPC: mcp.JSONRPC_VERSION,
 		Notification: mcp.Notification{
 			Method: "notifications/message",

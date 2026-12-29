@@ -58,6 +58,48 @@ func (c *Client) IterTools(
 	}
 }
 
+// IterSkills returns an iterator that lazily fetches pages of skills from
+// the server. Each iteration starts from the cursor in the original request.
+// Pages are fetched on demand as the iterator is consumed; breaking out of
+// the loop stops further requests. Invalid individual entries are omitted
+// by [Client.ListSkillsByPage].
+//
+// If an error occurs while fetching a page, the iterator yields a single
+// (zero-value, error) pair and then stops.
+func (c *Client) IterSkills(
+	ctx context.Context,
+	request mcp.ListSkillsRequest,
+) iter.Seq2[mcp.Skill, error] {
+	return func(yield func(mcp.Skill, error) bool) {
+		request := request
+		seen := map[mcp.Cursor]struct{}{request.Params.Cursor: {}}
+		for {
+			if err := ctx.Err(); err != nil {
+				yield(mcp.Skill{}, err)
+				return
+			}
+			result, err := c.ListSkillsByPage(ctx, request)
+			if err != nil {
+				yield(mcp.Skill{}, err)
+				return
+			}
+			for _, skill := range result.Skills {
+				if !yield(skill, nil) {
+					return
+				}
+			}
+			if result.NextCursor == "" {
+				return
+			}
+			if err := noteListCursor(seen, result.NextCursor); err != nil {
+				yield(mcp.Skill{}, err)
+				return
+			}
+			request.Params.Cursor = result.NextCursor
+		}
+	}
+}
+
 // IterResources returns an iterator that lazily fetches pages of resources
 // from the server. Each iteration starts from the cursor in the original
 // request. Pages are fetched on demand as the iterator is consumed; breaking

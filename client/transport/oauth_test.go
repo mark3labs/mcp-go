@@ -4,14 +4,18 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
@@ -347,12 +351,32 @@ func TestOAuthHandler_SetExpectedState_CrossRequestScenario(t *testing.T) {
 	// Simulate the scenario where different OAuthHandler instances are used
 	// for initialization and callback steps (different HTTP request handlers)
 
+	// Serve discovery and the token endpoint locally, so the test needs no
+	// network access: GetAuthorizationURL discovers metadata before it
+	// records the expected state.
+	var server *httptest.Server
+	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/token" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"invalid_grant"}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(AuthServerMetadata{
+			Issuer:                server.URL,
+			AuthorizationEndpoint: server.URL + "/authorize",
+			TokenEndpoint:         server.URL + "/token",
+		})
+	}))
+	t.Cleanup(server.Close)
+
 	config := OAuthConfig{
 		ClientID:              "test-client",
 		RedirectURI:           "http://localhost:8085/callback",
 		Scopes:                []string{"mcp.read", "mcp.write"},
 		TokenStore:            NewMemoryTokenStore(),
-		AuthServerMetadataURL: "http://example.com/.well-known/oauth-authorization-server",
+		AuthServerMetadataURL: server.URL + "/.well-known/oauth-authorization-server",
 		PKCEEnabled:           true,
 	}
 
@@ -360,22 +384,10 @@ func TestOAuthHandler_SetExpectedState_CrossRequestScenario(t *testing.T) {
 	// This simulates the handler that generates the authorization URL
 	handler1 := NewOAuthHandler(config)
 
-	// Mock the server metadata for the first handler
-	handler1.serverMetadata = &AuthServerMetadata{
-		Issuer:                "http://example.com",
-		AuthorizationEndpoint: "http://example.com/authorize",
-		TokenEndpoint:         "http://example.com/token",
-	}
-
 	// Generate state and get authorization URL (this would typically be done in the init handler)
 	testState := "generated-state-value-123"
-	_, err := handler1.GetAuthorizationURL(t.Context(), testState, "test-code-challenge")
-	if err != nil {
-		// We expect this to fail since we're not actually connecting to a server,
-		// but it should still store the expected state
-		if !strings.Contains(err.Error(), "connection") && !strings.Contains(err.Error(), "dial") {
-			t.Errorf("Expected connection error, got: %v", err)
-		}
+	if _, err := handler1.GetAuthorizationURL(t.Context(), testState, "test-code-challenge"); err != nil {
+		t.Fatalf("GetAuthorizationURL: %v", err)
 	}
 
 	// Verify the state was stored in the first handler
@@ -387,13 +399,6 @@ func TestOAuthHandler_SetExpectedState_CrossRequestScenario(t *testing.T) {
 	// This simulates a completely separate handler instance that would be created
 	// in a different HTTP request handler for processing the OAuth callback
 	handler2 := NewOAuthHandler(config)
-
-	// Mock the server metadata for the second handler
-	handler2.serverMetadata = &AuthServerMetadata{
-		Issuer:                "http://example.com",
-		AuthorizationEndpoint: "http://example.com/authorize",
-		TokenEndpoint:         "http://example.com/token",
-	}
 
 	// Initially, the second handler has no expected state
 	if handler2.GetExpectedState() != "" {
@@ -414,7 +419,7 @@ func TestOAuthHandler_SetExpectedState_CrossRequestScenario(t *testing.T) {
 
 	// Test with correct state - should pass validation but fail at token exchange
 	// (since we're not actually running a real OAuth server)
-	err = handler2.ProcessAuthorizationResponse(t.Context(), "test-code", testState, "test-code-verifier")
+	err := handler2.ProcessAuthorizationResponse(t.Context(), "test-code", testState, "test-code-verifier")
 	if err == nil {
 		t.Errorf("Expected error due to token exchange failure, got nil")
 	}
@@ -1509,7 +1514,7 @@ func TestOAuthHandler_SetProtectedResourceMetadataURL(t *testing.T) {
 	})
 	handler.SetBaseURL(metadataServer.URL)
 
-	// First fetch caches metadata via sync.Once
+	// First fetch caches metadata
 	meta1, err := handler.GetServerMetadata(t.Context())
 	if err != nil {
 		t.Fatalf("First GetServerMetadata failed: %v", err)
@@ -1518,7 +1523,7 @@ func TestOAuthHandler_SetProtectedResourceMetadataURL(t *testing.T) {
 		t.Fatalf("Expected issuer %q, got %q", serverURL, meta1.Issuer)
 	}
 
-	// Update the URL and verify it resets the once so re-discovery happens
+	// Update the URL and verify it invalidates cached discovery state so re-discovery happens
 	newURL := metadataServer.URL + "/updated/.well-known/oauth-protected-resource"
 	handler.SetProtectedResourceMetadataURL(newURL)
 
@@ -1545,7 +1550,7 @@ func TestOAuthHandler_SetProtectedResourceMetadataURL(t *testing.T) {
 		t.Fatal("Expected non-nil metadata from second GetServerMetadata")
 	}
 
-	// Verify the updated URL was fetched (proves sync.Once was reset)
+	// Verify the updated URL was fetched (proves cached discovery state was reset)
 	if !slices.Contains(requestedPaths, "/updated/.well-known/oauth-protected-resource") {
 		t.Errorf("Expected server to receive request for /updated/.well-known/oauth-protected-resource, got paths: %v", requestedPaths)
 	}
@@ -2606,5 +2611,536 @@ func TestOAuthHandler_MetadataDiscovery_SendsLatestProtocolVersion(t *testing.T)
 			"oauth-authorization-server discovery should advertise the latest protocol version")
 		assert.NotEqual(t, "2025-03-26", authServerVer,
 			"oauth-authorization-server discovery must not hardcode the legacy protocol version")
+	})
+}
+
+// TestOAuthHandler_GetServerMetadata_RootProtectedResourceMetadata covers the
+// second well-known URI the MCP authorization spec has clients try: the root,
+// after the one at the path of the MCP endpoint.
+func TestOAuthHandler_GetServerMetadata_RootProtectedResourceMetadata(t *testing.T) {
+	const (
+		pathPRM = "/.well-known/oauth-protected-resource/mcp"
+		rootPRM = "/.well-known/oauth-protected-resource"
+		hostAS  = "/.well-known/oauth-authorization-server/mcp"
+	)
+
+	authServer := httptest.NewServer(nil)
+	defer authServer.Close()
+	authServer.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/.well-known/oauth-authorization-server" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(AuthServerMetadata{
+			Issuer:                authServer.URL,
+			AuthorizationEndpoint: authServer.URL + "/as-authorize",
+			TokenEndpoint:         authServer.URL + "/as-token",
+		})
+	})
+
+	resourceJSON := func(resource string, authServers ...string) string {
+		b, err := json.Marshal(OAuthProtectedResource{Resource: resource, AuthorizationServers: authServers})
+		require.NoError(t, err)
+		return string(b)
+	}
+
+	tests := []struct {
+		name string
+		// docs returns the body served at each path; other paths answer 404.
+		docs         func(origin string) map[string]string
+		wantEndpoint func(origin string) string
+		wantResource func(origin string) string
+		wantRoot     bool
+	}{
+		{
+			name: "document only at the root is used",
+			docs: func(origin string) map[string]string {
+				return map[string]string{rootPRM: resourceJSON(origin, authServer.URL)}
+			},
+			wantEndpoint: func(string) string { return authServer.URL + "/as-authorize" },
+			wantResource: func(origin string) string { return origin },
+			wantRoot:     true,
+		},
+		{
+			name: "document at the endpoint path wins and the root is not requested",
+			docs: func(origin string) map[string]string {
+				return map[string]string{
+					pathPRM: resourceJSON(origin+"/mcp", authServer.URL),
+					rootPRM: resourceJSON(origin, "https://unused.example.com"),
+				}
+			},
+			wantEndpoint: func(string) string { return authServer.URL + "/as-authorize" },
+			wantResource: func(origin string) string { return origin + "/mcp" },
+		},
+		{
+			name: "root document of another resource is not used",
+			docs: func(origin string) map[string]string {
+				return map[string]string{rootPRM: resourceJSON(origin+"/other", authServer.URL)}
+			},
+			wantEndpoint: func(origin string) string { return origin + "/authorize" },
+			wantRoot:     true,
+		},
+		{
+			name: "root document without authorization servers leaves the host's own metadata in use",
+			docs: func(origin string) map[string]string {
+				return map[string]string{
+					rootPRM: resourceJSON(origin),
+					hostAS:  `{"issuer":"` + origin + `/mcp","authorization_endpoint":"` + origin + `/host-authorize","token_endpoint":"` + origin + `/host-token"}`,
+				}
+			},
+			wantEndpoint: func(origin string) string { return origin + "/host-authorize" },
+			wantRoot:     true,
+		},
+		{
+			name: "root document without a resource leaves the host's own metadata in use",
+			docs: func(origin string) map[string]string {
+				return map[string]string{
+					rootPRM: resourceJSON("", authServer.URL),
+					hostAS:  `{"issuer":"` + origin + `/mcp","authorization_endpoint":"` + origin + `/host-authorize","token_endpoint":"` + origin + `/host-token"}`,
+				}
+			},
+			wantEndpoint: func(origin string) string { return origin + "/host-authorize" },
+			wantRoot:     true,
+		},
+		{
+			name: "root document with an empty authorization server is ignored",
+			docs: func(origin string) map[string]string {
+				return map[string]string{rootPRM: resourceJSON(origin, "")}
+			},
+			wantEndpoint: func(origin string) string { return origin + "/authorize" },
+			wantRoot:     true,
+		},
+		{
+			name: "root document with a relative authorization server is ignored",
+			docs: func(origin string) map[string]string {
+				return map[string]string{rootPRM: resourceJSON(origin, "/login")}
+			},
+			wantEndpoint: func(origin string) string { return origin + "/authorize" },
+			wantRoot:     true,
+		},
+		{
+			name: "root answering with something other than JSON is ignored",
+			docs: func(string) map[string]string {
+				return map[string]string{rootPRM: "<!doctype html><title>app</title>"}
+			},
+			wantEndpoint: func(origin string) string { return origin + "/authorize" },
+			wantRoot:     true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var (
+				mu        sync.Mutex
+				requested []string
+				docs      map[string]string
+			)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				defer mu.Unlock()
+				requested = append(requested, r.URL.Path)
+				body, ok := docs[r.URL.Path]
+				if !ok {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				_, _ = w.Write([]byte(body))
+			}))
+			defer server.Close()
+			mu.Lock()
+			docs = tt.docs(server.URL)
+			mu.Unlock()
+
+			handler := NewOAuthHandler(OAuthConfig{
+				ClientID:    "test-client",
+				RedirectURI: server.URL + "/callback",
+				TokenStore:  NewMemoryTokenStore(),
+				PKCEEnabled: true,
+			})
+			handler.SetBaseURL(server.URL + "/mcp")
+
+			metadata, err := handler.GetServerMetadata(t.Context())
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantEndpoint(server.URL), metadata.AuthorizationEndpoint)
+			if tt.wantResource != nil {
+				assert.Equal(t, tt.wantResource(server.URL), handler.resourceURL)
+			}
+
+			mu.Lock()
+			defer mu.Unlock()
+			require.NotEmpty(t, requested)
+			assert.Equal(t, pathPRM, requested[0], "the endpoint path must be tried first")
+			if tt.wantRoot {
+				require.Greater(t, len(requested), 1)
+				assert.Equal(t, rootPRM, requested[1], "the root must be tried second")
+			} else {
+				assert.NotContains(t, requested, rootPRM)
+			}
+		})
+	}
+}
+
+// TestOAuthHandler_GetServerMetadata_CanceledDiscoveryIsRetried verifies that
+// a caller giving up at any request of the discovery does not leave default
+// endpoints behind for the next caller.
+func TestOAuthHandler_GetServerMetadata_CanceledDiscoveryIsRetried(t *testing.T) {
+	const (
+		rootPRM = "/.well-known/oauth-protected-resource"
+		hostAS  = "/.well-known/oauth-authorization-server/mcp"
+		rootAS  = "/.well-known/oauth-authorization-server"
+	)
+
+	tests := []struct {
+		name         string
+		cancelAt     string
+		rootDocument bool
+		wantEndpoint string
+	}{
+		{name: "root lookup", cancelAt: rootPRM, wantEndpoint: "/host-authorize"},
+		{name: "host's own authorization server metadata", cancelAt: hostAS, wantEndpoint: "/host-authorize"},
+		{name: "metadata of the authorization server the root names", cancelAt: rootAS, rootDocument: true, wantEndpoint: "/as-authorize"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+
+			server := httptest.NewServer(nil)
+			defer server.Close()
+			metadataFor := func(issuer, endpoint string) AuthServerMetadata {
+				return AuthServerMetadata{
+					Issuer:                issuer,
+					AuthorizationEndpoint: server.URL + endpoint,
+					TokenEndpoint:         server.URL + "/token",
+				}
+			}
+			server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == tt.cancelAt && ctx.Err() == nil {
+					cancel()
+					<-r.Context().Done()
+					return
+				}
+				switch {
+				case r.URL.Path == rootPRM && tt.rootDocument:
+					_ = json.NewEncoder(w).Encode(OAuthProtectedResource{
+						Resource:             server.URL,
+						AuthorizationServers: []string{server.URL},
+					})
+				case r.URL.Path == hostAS:
+					_ = json.NewEncoder(w).Encode(metadataFor(server.URL+"/mcp", "/host-authorize"))
+				case r.URL.Path == rootAS:
+					_ = json.NewEncoder(w).Encode(metadataFor(server.URL, "/as-authorize"))
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			})
+
+			handler := NewOAuthHandler(OAuthConfig{
+				ClientID:    "test-client",
+				RedirectURI: server.URL + "/callback",
+				TokenStore:  NewMemoryTokenStore(),
+				PKCEEnabled: true,
+			})
+			handler.SetBaseURL(server.URL + "/mcp")
+
+			_, err := handler.GetServerMetadata(ctx)
+			require.ErrorIs(t, err, context.Canceled)
+
+			metadata, err := handler.GetServerMetadata(t.Context())
+			require.NoError(t, err)
+			assert.Equal(t, server.URL+tt.wantEndpoint, metadata.AuthorizationEndpoint)
+		})
+	}
+}
+
+type metadataRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f metadataRoundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func jsonMetadataResponse(body string) *http.Response {
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": []string{"application/json"}},
+		Body:       io.NopCloser(strings.NewReader(body)),
+	}
+}
+
+func TestOAuthHandler_GetServerMetadata_WaiterRespectsOwnContext(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var hits atomic.Int32
+		release := make(chan struct{})
+		handler := NewOAuthHandler(OAuthConfig{
+			AuthServerMetadataURL: "https://auth.example.test/.well-known/oauth-authorization-server",
+			HTTPClient: &http.Client{
+				Transport: metadataRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+					hits.Add(1)
+					select {
+					case <-release:
+					case <-r.Context().Done():
+						return nil, r.Context().Err()
+					}
+					return jsonMetadataResponse(`{"issuer":"https://auth.example.test","authorization_endpoint":"https://auth.example.test/authorize","token_endpoint":"https://auth.example.test/token"}`), nil
+				}),
+			},
+		})
+
+		type result struct {
+			md  *AuthServerMetadata
+			err error
+		}
+		caller1 := make(chan result, 1)
+		go func() {
+			md, err := handler.GetServerMetadata(t.Context())
+			caller1 <- result{md: md, err: err}
+		}()
+		synctest.Wait()
+		require.Equal(t, int32(1), hits.Load())
+
+		ctx2, cancel2 := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		defer cancel2()
+		caller2 := make(chan error, 1)
+		go func() {
+			_, err := handler.GetServerMetadata(ctx2)
+			caller2 <- err
+		}()
+		synctest.Wait()
+
+		// Caller 2's 50ms deadline must unblock it promptly without waiting for release.
+		time.Sleep(50 * time.Millisecond)
+		synctest.Wait()
+		require.ErrorIs(t, <-caller2, context.DeadlineExceeded)
+
+		close(release)
+		res1 := <-caller1
+		require.NoError(t, res1.err)
+		require.NotNil(t, res1.md)
+		assert.Equal(t, "https://auth.example.test", res1.md.Issuer)
+		assert.Equal(t, int32(1), hits.Load())
+
+		// Subsequent call hits the cache without issuing another HTTP request.
+		cached, err := handler.GetServerMetadata(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, res1.md, cached)
+		assert.Equal(t, int32(1), hits.Load())
+	})
+}
+
+func TestOAuthHandler_GetServerMetadata_FirstCallerCancelDoesNotPoisonPeer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var hits atomic.Int32
+		release := make(chan struct{})
+		handler := NewOAuthHandler(OAuthConfig{
+			AuthServerMetadataURL: "https://auth.example.test/.well-known/oauth-authorization-server",
+			HTTPClient: &http.Client{
+				Transport: metadataRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+					hits.Add(1)
+					select {
+					case <-release:
+					case <-r.Context().Done():
+						return nil, r.Context().Err()
+					}
+					return jsonMetadataResponse(`{"issuer":"https://auth.example.test","authorization_endpoint":"https://auth.example.test/authorize","token_endpoint":"https://auth.example.test/token"}`), nil
+				}),
+			},
+		})
+
+		ctx1, cancel1 := context.WithCancel(t.Context())
+		defer cancel1()
+		caller1 := make(chan error, 1)
+		go func() {
+			_, err := handler.GetServerMetadata(ctx1)
+			caller1 <- err
+		}()
+		synctest.Wait()
+
+		type result struct {
+			md  *AuthServerMetadata
+			err error
+		}
+		caller2 := make(chan result, 1)
+		go func() {
+			md, err := handler.GetServerMetadata(t.Context())
+			caller2 <- result{md: md, err: err}
+		}()
+		synctest.Wait()
+
+		// Cancelling caller 1 must not abort the shared fetch while caller 2 is waiting.
+		cancel1()
+		require.ErrorIs(t, <-caller1, context.Canceled)
+
+		close(release)
+		res2 := <-caller2
+		require.NoError(t, res2.err)
+		require.NotNil(t, res2.md)
+		assert.Equal(t, "https://auth.example.test", res2.md.Issuer)
+		assert.Equal(t, int32(1), hits.Load())
+
+		cached, err := handler.GetServerMetadata(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, res2.md, cached)
+		assert.Equal(t, int32(1), hits.Load())
+	})
+}
+
+func TestOAuthHandler_GetServerMetadata_LastCallerCancelAbortsAndLateResultIgnored(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var hits atomic.Int32
+		releaseStale := make(chan struct{})
+		handler := NewOAuthHandler(OAuthConfig{
+			AuthServerMetadataURL: "https://auth.example.test/.well-known/oauth-authorization-server",
+			HTTPClient: &http.Client{
+				Transport: metadataRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+					if hits.Add(1) == 1 {
+						<-r.Context().Done()
+						<-releaseStale
+						return jsonMetadataResponse(`{"issuer":"https://stale.example.test"}`), nil
+					}
+					return jsonMetadataResponse(`{"issuer":"https://fresh.example.test"}`), nil
+				}),
+			},
+		})
+
+		ctx1, cancel1 := context.WithCancel(t.Context())
+		defer cancel1()
+		caller1 := make(chan error, 1)
+		go func() {
+			_, err := handler.GetServerMetadata(ctx1)
+			caller1 <- err
+		}()
+		synctest.Wait()
+
+		cancel1()
+		require.ErrorIs(t, <-caller1, context.Canceled)
+
+		md, err := handler.GetServerMetadata(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, "https://fresh.example.test", md.Issuer)
+
+		close(releaseStale)
+		synctest.Wait()
+
+		cached, err := handler.GetServerMetadata(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, "https://fresh.example.test", cached.Issuer)
+		assert.Equal(t, int32(2), hits.Load())
+	})
+}
+
+func TestOAuthHandler_GetServerMetadata_MultiHopRespectsPerRequestTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		handler := NewOAuthHandler(OAuthConfig{
+			HTTPClient: &http.Client{
+				Timeout: 30 * time.Second,
+				Transport: metadataRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+					select {
+					case <-r.Context().Done():
+						return nil, r.Context().Err()
+					case <-time.After(16 * time.Second):
+					}
+					if strings.Contains(r.URL.Path, "oauth-protected-resource") {
+						return jsonMetadataResponse(`{"resource":"https://auth.example.test","authorization_servers":["https://auth.example.test"]}`), nil
+					}
+					return jsonMetadataResponse(`{"issuer":"https://auth.example.test","authorization_endpoint":"https://auth.example.test/authorize","token_endpoint":"https://auth.example.test/token"}`), nil
+				}),
+			},
+		})
+		handler.SetBaseURL("https://auth.example.test")
+
+		ctx, cancel := context.WithTimeout(t.Context(), 60*time.Second)
+		defer cancel()
+		md, err := handler.GetServerMetadata(ctx)
+		require.NoError(t, err)
+		require.NotNil(t, md)
+		assert.Equal(t, "https://auth.example.test", md.Issuer)
+	})
+}
+
+func TestOAuthHandler_GetServerMetadata_TransportPanicAndGoexit(t *testing.T) {
+	t.Run("transport panic propagates to caller and leaves handler usable", func(t *testing.T) {
+		var calls atomic.Int32
+		handler := NewOAuthHandler(OAuthConfig{
+			AuthServerMetadataURL: "https://auth.example.test/.well-known/oauth-authorization-server",
+			HTTPClient: &http.Client{
+				Transport: metadataRoundTripFunc(func(*http.Request) (*http.Response, error) {
+					if calls.Add(1) == 1 {
+						panic("transport boom")
+					}
+					return jsonMetadataResponse(`{"issuer":"https://auth.example.test"}`), nil
+				}),
+			},
+		})
+
+		assert.PanicsWithValue(t, "transport boom", func() {
+			_, _ = handler.GetServerMetadata(t.Context())
+		})
+
+		md, err := handler.GetServerMetadata(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, "https://auth.example.test", md.Issuer)
+	})
+
+	t.Run("transport Goexit unblocks waiters without hanging", func(t *testing.T) {
+		var calls atomic.Int32
+		handler := NewOAuthHandler(OAuthConfig{
+			AuthServerMetadataURL: "https://auth.example.test/.well-known/oauth-authorization-server",
+			HTTPClient: &http.Client{
+				Transport: metadataRoundTripFunc(func(*http.Request) (*http.Response, error) {
+					if calls.Add(1) == 1 {
+						runtime.Goexit()
+					}
+					return jsonMetadataResponse(`{"issuer":"https://auth.example.test"}`), nil
+				}),
+			},
+		})
+
+		_, err := handler.GetServerMetadata(t.Context())
+		require.Error(t, err)
+
+		md, err := handler.GetServerMetadata(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, "https://auth.example.test", md.Issuer)
+	})
+}
+
+func TestOAuthHandler_GetServerMetadata_ResetInvalidatesInFlightWithoutLoop(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var hits atomic.Int32
+		handler := NewOAuthHandler(OAuthConfig{
+			HTTPClient: &http.Client{
+				Transport: metadataRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+					hits.Add(1)
+					if r.URL.Path == "/new-prm" {
+						return jsonMetadataResponse(`{"resource":"https://auth.example.test","authorization_servers":["https://auth.example.test"]}`), nil
+					}
+					if r.URL.Path == "/.well-known/oauth-authorization-server" {
+						return jsonMetadataResponse(`{"issuer":"https://auth.example.test"}`), nil
+					}
+					<-r.Context().Done()
+					return nil, r.Context().Err()
+				}),
+			},
+		})
+		handler.SetBaseURL("https://auth.example.test")
+
+		done := make(chan error, 1)
+		go func() {
+			_, err := handler.GetServerMetadata(t.Context())
+			done <- err
+		}()
+		synctest.Wait()
+
+		// Resetting the PRM URL invalidates and cancels the in-flight discovery without restarting in a loop.
+		handler.SetProtectedResourceMetadataURL("https://auth.example.test/new-prm")
+		require.Error(t, <-done)
+		assert.Equal(t, int32(1), hits.Load())
+
+		// The next call discovers cleanly against the updated PRM URL.
+		md, err := handler.GetServerMetadata(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, "https://auth.example.test", md.Issuer)
 	})
 }

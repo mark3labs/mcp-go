@@ -6,7 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"slices"
+	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/google/jsonschema-go/jsonschema"
 )
@@ -27,8 +30,13 @@ func schemaFor[T any]() (*jsonschema.Schema, error) {
 			return nil, err
 		}
 		schema, err = state.schemaForFieldType(reflect.TypeFor[T](), opts, false)
-	} else {
+	} else if schema != nil { // nil if native inference does not support T
+		rootType := schema.Type
 		schema, err = state.reconcileNativeSchema(reflect.TypeFor[T](), schema, opts, false)
+		if err == nil && rootType == "object" {
+			// Only nested maps may be null: a tool schema's root is an object.
+			schema.Type, schema.Types = rootType, nil
+		}
 	}
 	if err != nil {
 		return nil, err
@@ -215,6 +223,8 @@ func (s *schemaFallbackState) schemaForFieldType(
 
 // reconcileNativeSchema preserves native leaf schemas and rebuilds struct
 // properties only when Go-name visibility disagrees with JSON field selection.
+// It also lets maps be null: encoding/json encodes a nil map as null, like a
+// nil slice, but native inference allows null only for slices and pointers.
 func (s *schemaFallbackState) reconcileNativeSchema(
 	t reflect.Type,
 	schema *jsonschema.Schema,
@@ -267,6 +277,9 @@ func (s *schemaFallbackState) reconcileNativeSchema(
 	case reflect.Array, reflect.Slice:
 		schema.Items, err = s.reconcileNativeSchema(t.Elem(), schema.Items, opts, addressable || t.Kind() == reflect.Slice)
 	case reflect.Map:
+		if schema.Type == "object" {
+			schema.Type, schema.Types = "", []string{"null", "object"}
+		}
 		if t.Key().Kind() == reflect.String {
 			schema.AdditionalProperties, err = s.reconcileNativeSchema(t.Elem(), schema.AdditionalProperties, opts, false)
 		}
@@ -287,9 +300,14 @@ func nativeJSONFieldSelection(
 		if field.Anonymous || info.omit {
 			continue
 		}
-		if _, duplicate := native[info.name]; duplicate {
+		// Native inference uses even tag names that encoding/json ignores.
+		name, _, _ := strings.Cut(field.Tag.Get("json"), ",")
+		if name == "" {
+			name = field.Name
+		}
+		if _, duplicate := native[name]; duplicate {
 			matches = false
-			if opts.IgnoreInvalidTypes && properties[info.name] != nil {
+			if opts.IgnoreInvalidTypes && properties[name] != nil {
 				// Ignored fields do not overwrite earlier native properties.
 				candidate, err := jsonschema.ForType(field.Type, opts)
 				if err != nil {
@@ -300,7 +318,7 @@ func nativeJSONFieldSelection(
 				}
 			}
 		}
-		native[info.name] = field
+		native[name] = field
 	}
 	if len(native) != len(fields) {
 		matches = false
@@ -329,49 +347,28 @@ func applyStructFieldTags(t reflect.Type, schema *jsonschema.Schema) {
 		return
 	}
 
-	active := make(map[reflect.Type]bool)
-	var walk func(reflect.Type)
-	walk = func(structType reflect.Type) {
-		if active[structType] {
-			return
+	// Native inference can accept recursive embeddings and selection still returns their visible fields.
+	fields, _ := selectedJSONFields(t)
+	for _, field := range fields {
+		prop := schema.Properties[field.info.name]
+		if prop == nil {
+			continue
 		}
-		active[structType] = true
-		defer delete(active, structType)
-		for i := 0; i < structType.NumField(); i++ {
-			field := structType.Field(i)
-			fieldType := field.Type
-			info := fieldJSONInfo(field)
-			if info.omit {
-				continue
-			}
-			if field.Anonymous && !info.explicitName {
-				anonType := fieldType
-				if anonType.Kind() == reflect.Pointer {
-					anonType = anonType.Elem()
-				}
-				if anonType.Kind() == reflect.Struct {
-					walk(anonType)
-					continue
-				}
-			}
 
-			prop, ok := schema.Properties[info.name]
-			if !ok {
-				continue
-			}
-
-			description, enums := fieldSchemaAnnotations(field)
-			if description != "" {
-				prop.Description = description
-			}
-			if len(enums) > 0 {
-				prop.Enum = enums
-			}
-			applyStructFieldTagsToType(fieldType, prop, applyStructFieldTags)
+		description, enums := fieldSchemaAnnotations(field.field)
+		if description != "" {
+			prop.Description = description
 		}
+		if len(enums) > 0 {
+			// On a slice or array the tag lists the values of its elements.
+			values := prop
+			for values.Items != nil {
+				values = values.Items
+			}
+			values.Enum = enums
+		}
+		applyStructFieldTagsToType(field.field.Type, prop, applyStructFieldTags)
 	}
-
-	walk(t)
 }
 
 type jsonSchemaField struct {
@@ -382,8 +379,8 @@ type jsonSchemaField struct {
 	throughPointer bool
 }
 
-// selectedJSONFields resolves JSON field visibility before either constructing
-// fallback properties or applying the string option to their schemas.
+// selectedJSONFields resolves JSON field visibility before constructing
+// fallback properties or applying schema annotations.
 func selectedJSONFields(t reflect.Type) ([]jsonSchemaField, error) {
 	fields := make(map[string]jsonSchemaField)
 	var names []string
@@ -445,6 +442,80 @@ func selectedJSONFields(t reflect.Type) ([]jsonSchemaField, error) {
 		}
 	}
 	return selected, cycleErr
+}
+
+// Skip JSON field selection on cache hits for types without embedded pointers.
+func hasEmbeddedPointer(t reflect.Type, seen map[reflect.Type]bool) bool {
+	if seen[t] {
+		return false
+	}
+	seen[t] = true
+	switch t.Kind() {
+	case reflect.Pointer, reflect.Array, reflect.Slice, reflect.Map:
+		return hasEmbeddedPointer(t.Elem(), seen)
+	case reflect.Struct:
+		for i := range t.NumField() {
+			f := t.Field(i)
+			if !f.IsExported() && !f.Anonymous {
+				continue
+			}
+			if f.Anonymous && f.Type.Kind() == reflect.Pointer || hasEmbeddedPointer(f.Type, seen) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// optionalOutputFields returns the promoted fields that encoding/json can omit
+// and applies the same rule to nested output properties.
+func optionalOutputFields(t reflect.Type, properties map[string]any, additional any, addressable bool) map[string]bool {
+	for t.Kind() == reflect.Pointer {
+		t, addressable = t.Elem(), true
+	}
+	if hasCustomJSONEncoding(t, addressable) {
+		return nil
+	}
+	if t.Kind() == reflect.Map && t.Key().Kind() == reflect.String {
+		adjustOutputProperty(t.Elem(), additional, false)
+	}
+	if t.Kind() != reflect.Struct || len(properties) == 0 {
+		return nil
+	}
+	fields, _ := selectedJSONFields(t)
+	optional := make(map[string]bool)
+	for _, field := range fields {
+		name := field.info.name
+		if field.throughPointer {
+			optional[name] = true
+		}
+		adjustOutputProperty(field.field.Type, properties[name], addressable || field.throughPointer)
+	}
+	return optional
+}
+
+func adjustOutputProperty(t reflect.Type, property any, addressable bool) {
+	schema, ok := property.(map[string]any)
+	if !ok {
+		return
+	}
+	switch t.Kind() {
+	case reflect.Pointer:
+		adjustOutputProperty(t.Elem(), schema, true)
+	case reflect.Slice, reflect.Array:
+		if !hasCustomJSONEncoding(t, addressable) {
+			adjustOutputProperty(t.Elem(), schema["items"], addressable || t.Kind() == reflect.Slice)
+		}
+	case reflect.Struct, reflect.Map:
+		props, _ := schema["properties"].(map[string]any)
+		optional := optionalOutputFields(t, props, schema["additionalProperties"], addressable)
+		if required, ok := schema["required"].([]any); ok && len(optional) > 0 {
+			schema["required"] = slices.DeleteFunc(required, func(value any) bool {
+				name, ok := value.(string)
+				return ok && optional[name]
+			})
+		}
+	}
 }
 
 func applyQuotedFieldTags(t reflect.Type, schema *jsonschema.Schema, addressable bool) {
@@ -626,8 +697,13 @@ func fieldJSONTagInfo(field reflect.StructField) jsonFieldInfo {
 		return jsonFieldInfo{omit: true}
 	}
 	if name != "" {
-		info.name = name
-		info.explicitName = true
+		if !validJSONTagName(name) {
+			name = runtimeJSONTagName(name)
+		}
+		if name != "" {
+			info.name = name
+			info.explicitName = true
+		}
 	}
 	if rest != "" {
 		info.settings = map[string]bool{}
@@ -636,6 +712,54 @@ func fieldJSONTagInfo(field reflect.StructField) jsonFieldInfo {
 		}
 	}
 	return info
+}
+
+// runtimeJSONTagName asks encoding/json how it interprets a name outside the
+// original tag grammar. The answer also depends on the active JSON experiment.
+func runtimeJSONTagName(name string) string {
+	tag := reflect.StructTag("json:" + strconv.Quote(name))
+	keyFor := func(fieldName string) string {
+		t := reflect.StructOf([]reflect.StructField{
+			{Name: fieldName, Type: reflect.TypeFor[bool](), Tag: tag},
+		})
+		raw, err := json.Marshal(reflect.Zero(t).Interface())
+		if err != nil {
+			return fieldName
+		}
+		var object map[string]bool
+		if err := json.Unmarshal(raw, &object); err != nil {
+			return fieldName
+		}
+		for key := range object {
+			return key
+		}
+		return fieldName
+	}
+
+	const first = "Field"
+	if key := keyFor(first); key != first {
+		return key
+	}
+	// If the tag really resolves to "Field", renaming the probe leaves the key
+	// unchanged. A rejected tag follows the renamed Go field.
+	if keyFor("Alternate") == first {
+		return first
+	}
+	return ""
+}
+
+func validJSONTagName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for _, c := range name {
+		switch {
+		case strings.ContainsRune("!#$%&()*+-./:;<=>?@[]^_{|}~ ", c):
+		case !unicode.IsLetter(c) && !unicode.IsDigit(c):
+			return false
+		}
+	}
+	return true
 }
 
 func schemaForRawMessage[T any]() ([]byte, error) {
