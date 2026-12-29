@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http/httptest"
 	"runtime"
 	"testing"
 	"time"
@@ -777,4 +778,51 @@ func TestInProcessMCPClient_CloseBeforeStart(t *testing.T) {
 		runtime.Gosched()
 		return runtime.NumGoroutine()-before <= 1
 	}, 2*time.Second, 20*time.Millisecond, "notification-forwarding goroutine leaked after Close-before-Start")
+}
+
+// An in-process request carries no HTTP headers of its own, so a call made from inside a Streamable
+// HTTP handler is not checked against the headers of the request that handler is serving.
+func TestInProcessMCPClient_CalledFromAStreamableHTTPHandler(t *testing.T) {
+	for _, version := range []string{mcp.ProtocolVersion20260728, mcp.ProtocolVersion20251125} {
+		t.Run(version, func(t *testing.T) {
+			ctx := t.Context()
+			inner := server.NewMCPServer("inner", "1.0.0", server.WithToolCapabilities(true))
+			inner.AddTool(mcp.NewTool("list"), func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+				return mcp.NewToolResultText("reached"), nil
+			})
+			innerClient, err := NewInProcessClient(inner)
+			require.NoError(t, err)
+			require.NoError(t, innerClient.Start(ctx))
+			t.Cleanup(func() { _ = innerClient.Close() })
+			innerInit := mcp.InitializeRequest{}
+			innerInit.Params.ProtocolVersion = mcp.ProtocolVersion20260728
+			_, err = innerClient.Initialize(ctx, innerInit)
+			require.NoError(t, err)
+
+			outer := server.NewMCPServer("outer", "1.0.0", server.WithToolCapabilities(true))
+			outer.AddTool(mcp.NewTool("inner-list"), func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+				req := mcp.CallToolRequest{}
+				req.Params.Name = "list"
+				return innerClient.CallTool(ctx, req)
+			})
+			ts := httptest.NewServer(server.NewStreamableHTTPServer(outer))
+			t.Cleanup(ts.Close)
+
+			outerClient, err := NewStreamableHttpClient(ts.URL, transport.WithHTTPBasicClient(ts.Client()))
+			require.NoError(t, err)
+			require.NoError(t, outerClient.Start(ctx))
+			t.Cleanup(func() { _ = outerClient.Close() })
+			outerInit := mcp.InitializeRequest{}
+			outerInit.Params.ProtocolVersion = version
+			_, err = outerClient.Initialize(ctx, outerInit)
+			require.NoError(t, err)
+
+			req := mcp.CallToolRequest{}
+			req.Params.Name = "inner-list"
+			result, err := outerClient.CallTool(ctx, req)
+			require.NoError(t, err)
+			require.False(t, result.IsError, "result: %+v", result.Content)
+			require.Equal(t, "reached", result.Content[0].(mcp.TextContent).Text)
+		})
+	}
 }

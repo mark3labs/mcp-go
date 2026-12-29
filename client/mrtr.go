@@ -167,6 +167,9 @@ func (c *Client) fulfillInputRequest(
 		if request.Elicitation == nil {
 			return mcp.InputResponse{}, fmt.Errorf("elicitation input request has no params")
 		}
+		if !elicitationModeDeclared(c.requestCapabilities(ctx).Elicitation, request.Elicitation.Mode) {
+			return mcp.InputResponse{}, fmt.Errorf("elicitation mode %q was not declared by the client", request.Elicitation.Mode)
+		}
 		result, err := c.elicitationHandler.Elicit(ctx, mcp.ElicitationRequest{
 			Request: mcp.Request{Method: string(mcp.MethodElicitationCreate)},
 			Params:  *request.Elicitation,
@@ -186,6 +189,9 @@ func (c *Client) fulfillInputRequest(
 		if request.Sampling == nil {
 			return mcp.InputResponse{}, fmt.Errorf("sampling input request has no params")
 		}
+		if c.requestCapabilities(ctx).Sampling == nil {
+			return mcp.InputResponse{}, fmt.Errorf("sampling was not declared by the client")
+		}
 		result, err := c.samplingHandler.CreateMessage(ctx, mcp.CreateMessageRequest{
 			Request:             mcp.Request{Method: string(mcp.MethodSamplingCreateMessage)},
 			CreateMessageParams: *request.Sampling,
@@ -201,6 +207,9 @@ func (c *Client) fulfillInputRequest(
 	case mcp.MethodListRoots:
 		if c.rootsHandler == nil {
 			return mcp.InputResponse{}, fmt.Errorf("no roots handler configured")
+		}
+		if c.requestCapabilities(ctx).Roots == nil {
+			return mcp.InputResponse{}, fmt.Errorf("roots was not declared by the client")
 		}
 		result, err := c.rootsHandler.ListRoots(ctx, mcp.ListRootsRequest{
 			Request: mcp.Request{Method: string(mcp.MethodListRoots)},

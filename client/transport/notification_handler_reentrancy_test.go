@@ -75,7 +75,7 @@ func TestTransportNotificationHandlerCanReplaceItself(t *testing.T) {
 				c, err := NewStreamableHTTP("http://localhost")
 				require.NoError(t, err)
 				return c, func() (*JSONRPCResponse, error) {
-					return c.handleSSEResponse(t.Context(), io.NopCloser(strings.NewReader(sse.String())), &requestID)
+					return c.handleSSEResponse(t.Context(), t.Context(), io.NopCloser(strings.NewReader(sse.String())), &requestID)
 				}
 			},
 		},

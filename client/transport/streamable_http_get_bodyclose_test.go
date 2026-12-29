@@ -76,7 +76,7 @@ func TestStreamableHTTP_GETCloseCancelBeforeClose(t *testing.T) {
 
 	go func() {
 		defer close(done)
-		_, connectErr = transport.createGETConnectionToServer(t.Context())
+		_, connectErr = transport.createGETConnectionToServer(t.Context(), t.Context())
 	}()
 
 	select {
@@ -107,7 +107,7 @@ func TestStreamableHTTP_GET404CloseCancelBeforeClose(t *testing.T) {
 
 	go func() {
 		defer close(done)
-		_, connectErr = transport.createGETConnectionToServer(t.Context())
+		_, connectErr = transport.createGETConnectionToServer(t.Context(), t.Context())
 	}()
 
 	select {

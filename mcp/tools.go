@@ -705,6 +705,21 @@ func (r CallToolRequest) RequireBoolSlice(key string) ([]bool, error) {
 	return nil, fmt.Errorf("required argument %q not found", key)
 }
 
+// structuredContentForMarshal selects the structuredContent value to encode.
+// Non-null raw JSON takes precedence to preserve number precision. An explicit
+// null is kept only when no replacement value was populated, and empty or
+// whitespace-only raw JSON falls back to the decoded value.
+func structuredContentForMarshal(structured any, raw json.RawMessage) (any, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) > 0 && (structured == nil || !bytes.Equal(trimmed, []byte("null"))) {
+		return raw, true
+	}
+	if structured != nil {
+		return structured, true
+	}
+	return nil, false
+}
+
 // MarshalJSON implements custom JSON marshaling for CallToolResult
 func (r CallToolResult) MarshalJSON() ([]byte, error) {
 	m := make(map[string]any)
@@ -728,10 +743,8 @@ func (r CallToolResult) MarshalJSON() ([]byte, error) {
 	m["content"] = content
 
 	// Marshal StructuredContent if present
-	if trimmed := bytes.TrimSpace(r.RawStructuredContent); len(trimmed) > 0 && (r.StructuredContent == nil || !bytes.Equal(trimmed, []byte("null"))) {
-		m["structuredContent"] = json.RawMessage(r.RawStructuredContent)
-	} else if r.StructuredContent != nil {
-		m["structuredContent"] = r.StructuredContent
+	if value, ok := structuredContentForMarshal(r.StructuredContent, r.RawStructuredContent); ok {
+		m["structuredContent"] = value
 	}
 
 	// Marshal IsError if true
@@ -889,7 +902,7 @@ func (t Tool) MarshalJSON() ([]byte, error) {
 			return nil, fmt.Errorf("tool %s has both OutputSchema and RawOutputSchema set: %w", t.Name, errToolSchemaConflict)
 		}
 		m["outputSchema"] = t.RawOutputSchema
-	} else if t.OutputSchema.Type != "" || t.OutputSchema.Types != nil {
+	} else if ToolArgumentsSchema(t.OutputSchema).hasStructuredKeywords() {
 		m["outputSchema"] = t.OutputSchema
 	}
 
@@ -941,7 +954,7 @@ func (t Tool) OutputSchemaJSON() (json.RawMessage, error) {
 		}
 		return slices.Clone(t.RawOutputSchema), nil
 	}
-	if t.OutputSchema.Type == "" && t.OutputSchema.Types == nil {
+	if !ToolArgumentsSchema(t.OutputSchema).hasStructuredKeywords() {
 		return nil, nil
 	}
 	return json.Marshal(t.OutputSchema)
@@ -1030,9 +1043,16 @@ func toolArgumentsSchemaMarshalJSON(tis ToolArgumentsSchema) ([]byte, error) {
 			m[key] = value
 		}
 	}
-	m["type"] = tis.Type
-	if tis.Type == "" && tis.Types != nil {
+	switch {
+	case tis.Type != "":
+		m["type"] = tis.Type
+	case tis.Types != nil:
 		m["type"] = tis.Types
+	case !tis.hasStructuredKeywords():
+		// Empty schemas historically marshal with "type":"". Keep that
+		// for the zero value. A typeless schema that still carries other
+		// keywords omits type so the wire form stays valid JSON Schema.
+		m["type"] = ""
 	}
 
 	if tis.Defs != nil {
@@ -1161,6 +1181,14 @@ func propertyOrder(raw json.RawMessage) []string {
 // It preserves declared dialects and only normalizes legacy definitions to
 // Defs when no dialect or $defs is provided.
 func toolArgumentsSchemaUnmarshalJSON(data []byte, tis *ToolArgumentsSchema) error {
+	// JSON null leaves the receiver unchanged, matching encoding/json.
+	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+		return nil
+	}
+	// encoding/json keeps omitted fields on a reused receiver. Clear modeled
+	// state first so a later decode cannot inherit the previous schema.
+	*tis = ToolArgumentsSchema{}
+
 	// Use a temporary type to avoid infinite recursion
 	type Alias ToolArgumentsSchema
 	aux := &struct {
@@ -1413,10 +1441,32 @@ func WithInputSchema[T any]() ToolOption {
 			return
 		}
 
-		t.InputSchema.Type = ""
-		t.InputSchema.Types = nil
-		t.RawInputSchema = json.RawMessage(mcpSchema)
+		setInputSchema(t, mcpSchema)
 	}
+}
+
+func setInputSchema(t *Tool, raw json.RawMessage) {
+	// MCP requires an object root. Inspect the schema, since an explicit
+	// cache key may have been warmed with a different Go type.
+	if rest, ok := bytes.CutPrefix(raw, []byte(`{"type":["null","object"]`)); ok && json.Valid(raw) {
+		// Both json.Marshal and GetRaw give us our own copy. Avoid decoding
+		// the generated schema on every cache hit.
+		raw = append(raw[:0], `{"type":"object"`...)
+		raw = append(raw, rest...)
+	} else if !bytes.HasPrefix(raw, []byte(`{"type":"`)) {
+		var schema map[string]json.RawMessage
+		var types []string
+		if json.Unmarshal(raw, &schema) == nil && json.Unmarshal(schema["type"], &types) == nil &&
+			len(types) == 2 && slices.Contains(types, "null") && slices.Contains(types, "object") {
+			schema["type"] = json.RawMessage(`"object"`)
+			if normalized, err := json.Marshal(schema); err == nil {
+				raw = normalized
+			}
+		}
+	}
+	t.InputSchema.Type = ""
+	t.InputSchema.Types = nil
+	t.RawInputSchema = raw
 }
 
 // WithToolIcons adds icons to the Tool.
@@ -1456,6 +1506,8 @@ func WithRawInputSchema(schema json.RawMessage) ToolOption {
 
 // WithOutputSchema creates a ToolOption that sets the output schema for a tool.
 // It accepts any Go type, usually a struct, and automatically generates a JSON schema from it.
+// Fields promoted through embedded pointers are optional because encoding/json
+// omits them when the pointer is nil.
 func WithOutputSchema[T any]() ToolOption {
 	return func(t *Tool) {
 		schema, err := schemaFor[T]()
@@ -1469,19 +1521,27 @@ func WithOutputSchema[T any]() ToolOption {
 			return
 		}
 
-		var outputSchema ToolOutputSchema
-		if err := json.Unmarshal(mcpSchema, &outputSchema); err != nil {
-			return
-		}
-		t.OutputSchema = outputSchema
-
-		// Always set the type to "object" as of the current MCP spec
-		// https://modelcontextprotocol.io/specification/2025-06-18/server/tools#output-schema
-		t.OutputSchema.Type = "object"
-		// Decoding the generated schema recorded struct field order. Clear it
-		// so these tools keep emitting properties sorted by name.
-		t.OutputSchema.PropertyOrder = nil
+		setOutputSchema[T](t, mcpSchema)
 	}
+}
+
+func setOutputSchema[T any](t *Tool, raw json.RawMessage) {
+	var output ToolOutputSchema
+	if err := json.Unmarshal(raw, &output); err != nil {
+		return
+	}
+
+	// Only adjust the decoded output. The same cached bytes can back an input schema.
+	if typ := reflect.TypeFor[T](); hasEmbeddedPointer(typ, make(map[reflect.Type]bool)) {
+		optional := optionalOutputFields(typ, output.Properties, output.AdditionalProperties, false)
+		output.Required = slices.DeleteFunc(output.Required, func(name string) bool { return optional[name] })
+	}
+	// Always set the type to "object" as of the current MCP spec.
+	// https://modelcontextprotocol.io/specification/2025-06-18/server/tools#output-schema
+	output.Type = "object"
+	// Keep emitting properties sorted by name instead of struct field order.
+	output.PropertyOrder = nil
+	t.OutputSchema = output
 }
 
 // WithRawOutputSchema sets a raw JSON schema for the tool's output.

@@ -45,6 +45,20 @@ func WithTracer(tracer tracing.Tracer) ServerOption {
 	}
 }
 
+// WithSemConvSpanNames names the message spans of [WithTracer] as the
+// OpenTelemetry MCP semantic conventions do: "tools/call get_weather" rather
+// than "mcp.tools/call". The tool.<name> spans keep their name.
+//
+// The span starts as "<method>". The tool or prompt name is added once the
+// server has found that tool or prompt, so names a client makes up do not end
+// up in span names. This needs a span that implements [tracing.NameSetter], as
+// those of the otel module do; other spans stay "<method>".
+func WithSemConvSpanNames() ServerOption {
+	return func(s *MCPServer) {
+		s.semConvSpanNames = true
+	}
+}
+
 // WithPropagator installs a propagator that extracts trace context from
 // inbound request headers. A nil propagator is treated as a no-op.
 func WithPropagator(p tracing.Propagator) ServerOption {
@@ -104,7 +118,11 @@ func (s *MCPServer) startMessageSpan(
 	if tracer == nil {
 		tracer = tracing.NoopTracer()
 	}
-	ctx, span := tracer.Start(ctx, "mcp."+method, tracing.SpanKindServer, attrs...)
+	name := "mcp." + method
+	if s.semConvSpanNames {
+		name = method
+	}
+	ctx, span := tracer.Start(ctx, name, tracing.SpanKindServer, attrs...)
 	ctx = tracing.ContextWithSpan(ctx, span)
 
 	return ctx, func(resp mcp.JSONRPCMessage) {
@@ -112,6 +130,17 @@ func (s *MCPServer) startMessageSpan(
 			span.SetStatus(tracing.StatusError, e.Error.Message)
 		}
 		span.End()
+	}
+}
+
+// nameMessageSpan adds the target of the request to the name of the message
+// span in ctx. Call it only with the name of a registered tool or prompt.
+func (s *MCPServer) nameMessageSpan(ctx context.Context, method mcp.MCPMethod, target string) {
+	if !s.semConvSpanNames || target == "" {
+		return
+	}
+	if span, ok := tracing.SpanFromContext(ctx).(tracing.NameSetter); ok {
+		span.SetName(string(method) + " " + target)
 	}
 }
 
