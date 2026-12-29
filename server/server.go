@@ -2,6 +2,7 @@
 package server
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/base64"
@@ -308,6 +309,7 @@ type MCPServer struct {
 	outputValidator              *outputSchemaValidator
 	strictInputSchemaDefault     bool
 	tracer                       tracing.Tracer
+	semConvSpanNames             bool
 	propagator                   tracing.Propagator
 	metaPropagator               tracing.MetaPropagator
 	requestLogger                *slog.Logger
@@ -882,7 +884,7 @@ func (s *MCPServer) AddResources(resources ...ServerResource) {
 	s.resourcesMu.Unlock()
 
 	// When the list of available resources changes, servers that declared the listChanged capability SHOULD send a notification
-	if s.capabilities.resources.listChanged {
+	if s.resourcesListChanged() {
 		// Send notification to all initialized sessions
 		s.SendNotificationToAllClients(mcp.MethodNotificationResourcesListChanged, nil)
 	}
@@ -897,7 +899,7 @@ func (s *MCPServer) SetResources(resources ...ServerResource) {
 		s.resources[item.Resource.URI] = resourceEntry{resource: item.Resource, handler: item.Handler}
 	}
 	s.resourcesMu.Unlock()
-	if s.capabilities.resources.listChanged {
+	if s.resourcesListChanged() {
 		s.SendNotificationToAllClients(mcp.MethodNotificationResourcesListChanged, nil)
 	}
 }
@@ -923,7 +925,7 @@ func (s *MCPServer) DeleteResources(uris ...string) {
 	s.resourcesMu.Unlock()
 
 	// Send notification to all initialized sessions if listChanged capability is enabled and we actually remove a resource
-	if exists && s.capabilities.resources != nil && s.capabilities.resources.listChanged {
+	if exists && s.resourcesListChanged() {
 		s.SendNotificationToAllClients(mcp.MethodNotificationResourcesListChanged, nil)
 	}
 }
@@ -955,7 +957,7 @@ func (s *MCPServer) RemoveResource(uri string) {
 	s.resourcesMu.Unlock()
 
 	// Send notification to all initialized sessions if listChanged capability is enabled and we actually remove a resource
-	if exists && s.capabilities.resources != nil && s.capabilities.resources.listChanged {
+	if exists && s.resourcesListChanged() {
 		s.SendNotificationToAllClients(mcp.MethodNotificationResourcesListChanged, nil)
 	}
 }
@@ -983,7 +985,7 @@ func (s *MCPServer) AddResourceTemplates(resourceTemplates ...ServerResourceTemp
 	s.resourcesMu.Unlock()
 
 	// When the list of available resources changes, servers that declared the listChanged capability SHOULD send a notification
-	if s.capabilities.resources.listChanged {
+	if s.resourcesListChanged() {
 		// Send notification to all initialized sessions
 		s.SendNotificationToAllClients(mcp.MethodNotificationResourcesListChanged, nil)
 	}
@@ -1007,7 +1009,7 @@ func (s *MCPServer) SetResourceTemplates(templates ...ServerResourceTemplate) {
 		s.nextResourceTemplateOrder++
 	}
 	s.resourcesMu.Unlock()
-	if s.capabilities.resources.listChanged {
+	if s.resourcesListChanged() {
 		s.SendNotificationToAllClients(mcp.MethodNotificationResourcesListChanged, nil)
 	}
 }
@@ -1032,7 +1034,7 @@ func (s *MCPServer) AddPrompts(prompts ...ServerPrompt) {
 	s.promptsMu.Unlock()
 
 	// When the list of available prompts changes, servers that declared the listChanged capability SHOULD send a notification.
-	if s.capabilities.prompts.listChanged {
+	if s.promptsListChanged() {
 		// Send notification to all initialized sessions
 		s.SendNotificationToAllClients(mcp.MethodNotificationPromptsListChanged, nil)
 	}
@@ -1054,7 +1056,7 @@ func (s *MCPServer) SetPrompts(prompts ...ServerPrompt) {
 		s.promptHandlers[item.Prompt.Name] = item.Handler
 	}
 	s.promptsMu.Unlock()
-	if s.capabilities.prompts.listChanged {
+	if s.promptsListChanged() {
 		s.SendNotificationToAllClients(mcp.MethodNotificationPromptsListChanged, nil)
 	}
 }
@@ -1073,7 +1075,7 @@ func (s *MCPServer) DeletePrompts(names ...string) {
 	s.promptsMu.Unlock()
 
 	// Send notification to all initialized sessions if listChanged capability is enabled, and we actually remove a prompt
-	if exists && s.capabilities.prompts != nil && s.capabilities.prompts.listChanged {
+	if exists && s.promptsListChanged() {
 		// Send notification to all initialized sessions
 		s.SendNotificationToAllClients(mcp.MethodNotificationPromptsListChanged, nil)
 	}
@@ -1176,6 +1178,30 @@ func (s *MCPServer) implicitlyRegisterCapabilities(check func() bool, register f
 	s.capabilitiesMu.Unlock()
 }
 
+func (s *MCPServer) toolsListChanged() bool {
+	s.capabilitiesMu.RLock()
+	defer s.capabilitiesMu.RUnlock()
+	return s.capabilities.tools != nil && s.capabilities.tools.listChanged
+}
+
+func (s *MCPServer) resourcesListChanged() bool {
+	s.capabilitiesMu.RLock()
+	defer s.capabilitiesMu.RUnlock()
+	return s.capabilities.resources != nil && s.capabilities.resources.listChanged
+}
+
+func (s *MCPServer) resourcesSubscribeEnabled() bool {
+	s.capabilitiesMu.RLock()
+	defer s.capabilitiesMu.RUnlock()
+	return s.capabilities.resources != nil && s.capabilities.resources.subscribe
+}
+
+func (s *MCPServer) promptsListChanged() bool {
+	s.capabilitiesMu.RLock()
+	defer s.capabilitiesMu.RUnlock()
+	return s.capabilities.prompts != nil && s.capabilities.prompts.listChanged
+}
+
 // AddTools registers multiple tools at once
 func (s *MCPServer) AddTools(tools ...ServerTool) {
 	s.implicitlyRegisterToolCapabilities()
@@ -1206,7 +1232,7 @@ func (s *MCPServer) AddTools(tools ...ServerTool) {
 	s.toolsMu.Unlock()
 
 	// When the list of available tools changes, servers that declared the listChanged capability SHOULD send a notification.
-	if s.capabilities.tools.listChanged {
+	if s.toolsListChanged() {
 		// Send notification to all initialized sessions
 		s.SendNotificationToAllClients(mcp.MethodNotificationToolsListChanged, nil)
 	}
@@ -1240,7 +1266,7 @@ func (s *MCPServer) AddTaskTools(taskTools ...ServerTaskTool) {
 	s.toolsMu.Unlock()
 
 	// When the list of available tools changes, servers that declared the listChanged capability SHOULD send a notification.
-	if s.capabilities.tools.listChanged {
+	if s.toolsListChanged() {
 		// Send notification to all initialized sessions
 		s.SendNotificationToAllClients(mcp.MethodNotificationToolsListChanged, nil)
 	}
@@ -1279,7 +1305,7 @@ func (s *MCPServer) SetTools(tools ...ServerTool) {
 	s.outputValidator.invalidateAll()
 
 	// When the list of available tools changes, servers that declared the listChanged capability SHOULD send a notification.
-	if s.capabilities.tools.listChanged {
+	if s.toolsListChanged() {
 		// Send notification to all initialized sessions
 		s.SendNotificationToAllClients(mcp.MethodNotificationToolsListChanged, nil)
 	}
@@ -1333,7 +1359,7 @@ func (s *MCPServer) DeleteTools(names ...string) {
 	s.outputValidator.invalidate(names...)
 
 	// When the list of available tools changes, servers that declared the listChanged capability SHOULD send a notification.
-	if exists && s.capabilities.tools != nil && s.capabilities.tools.listChanged {
+	if exists && s.toolsListChanged() {
 		// Send notification to all initialized sessions
 		s.SendNotificationToAllClients(mcp.MethodNotificationToolsListChanged, nil)
 	}
@@ -1519,7 +1545,7 @@ func (s *MCPServer) handleSubscribe(
 	id any,
 	request mcp.SubscribeRequest,
 ) (*mcp.EmptyResult, *requestError) {
-	if s.capabilities.resources == nil || !s.capabilities.resources.subscribe {
+	if !s.resourcesSubscribeEnabled() {
 		return nil, &requestError{
 			id:   id,
 			code: mcp.METHOD_NOT_FOUND,
@@ -1562,7 +1588,7 @@ func (s *MCPServer) handleUnsubscribe(
 	id any,
 	request mcp.UnsubscribeRequest,
 ) (*mcp.EmptyResult, *requestError) {
-	if s.capabilities.resources == nil || !s.capabilities.resources.subscribe {
+	if !s.resourcesSubscribeEnabled() {
 		return nil, &requestError{
 			id:   id,
 			code: mcp.METHOD_NOT_FOUND,
@@ -2125,6 +2151,7 @@ func (s *MCPServer) handleGetPrompt(
 			err:  fmt.Errorf("prompt '%s' not found: %w", request.Params.Name, ErrPromptNotFound),
 		}
 	}
+	s.nameMessageSpan(ctx, mcp.MethodPromptsGet, request.Params.Name)
 
 	finalHandler := handler
 
@@ -2334,7 +2361,7 @@ func (s *MCPServer) handleToolCall(
 	// First check session-specific tools
 	var tool ServerTool
 	var ok bool
-	var taskToolOnly bool
+	var taskTool *ServerTaskTool
 
 	session := ClientSessionFromContext(ctx)
 	if session != nil {
@@ -2355,15 +2382,10 @@ func (s *MCPServer) handleToolCall(
 		tool, ok = s.tools[request.Params.Name]
 		// If not in regular tools, check task tools
 		if !ok {
-			if taskTool, taskOk := s.taskTools[request.Params.Name]; taskOk {
-				// Convert ServerTaskTool to ServerTool for validation
-				// The tool metadata is the same, we just need it for checking task support
-				tool = ServerTool{
-					Tool:    taskTool.Tool,
-					Handler: nil, // Handler will be used from taskTool in handleTaskAugmentedToolCall
-				}
+			if resolved, found := s.taskTools[request.Params.Name]; found {
+				taskTool = &resolved
+				tool.Tool = resolved.Tool
 				ok = true
-				taskToolOnly = true
 			}
 		}
 		s.toolsMu.RUnlock()
@@ -2387,6 +2409,7 @@ func (s *MCPServer) handleToolCall(
 			err:  fmt.Errorf("tool '%s' not found: %w", request.Params.Name, ErrToolNotFound),
 		}
 	}
+	s.nameMessageSpan(ctx, mcp.MethodToolsCall, request.Params.Name)
 
 	// Validate task support requirements
 	if tool.Tool.Execution != nil && tool.Tool.Execution.TaskSupport == mcp.TaskSupportRequired {
@@ -2407,11 +2430,19 @@ func (s *MCPServer) handleToolCall(
 			tool.Tool.Execution.TaskSupport == mcp.TaskSupportRequired)
 
 	if shouldExecuteAsTask {
+		// Validate before creating a task so invalid arguments never start
+		// the handler. The synchronous path does the same after this branch,
+		// and the rate limiter already admits the call before task creation.
+		if s.inputValidator != nil {
+			if _, err := s.inputValidator.validate(tool.Tool, request.GetRawArguments()); err != nil {
+				return validationToolResult(err), nil
+			}
+		}
 		// Route to task-augmented execution handler
-		return s.handleTaskAugmentedToolCall(ctx, id, request)
+		return s.handleTaskAugmentedToolCall(ctx, id, request, tool, taskTool)
 	}
 
-	if taskToolOnly {
+	if taskTool != nil {
 		return nil, &requestError{
 			id:   id,
 			code: mcp.METHOD_NOT_FOUND,
@@ -2506,59 +2537,18 @@ func (s *MCPServer) handleTaskAugmentedToolCall(
 	ctx context.Context,
 	id any,
 	request mcp.CallToolRequest,
+	regularTool ServerTool,
+	taskTool *ServerTaskTool,
 ) (*mcp.CreateTaskResult, *requestError) {
-	// Look up the tool - check both taskTools and regular tools
-	s.toolsMu.RLock()
-	taskTool, isTaskTool := s.taskTools[request.Params.Name]
-	regularTool, isRegularTool := s.tools[request.Params.Name]
-	s.toolsMu.RUnlock()
-
-	// A session's own tool takes precedence over the server's, as it does in
-	// handleToolCall, which routed this call here after finding it there.
-	if session := ClientSessionFromContext(ctx); session != nil {
-		if sessionWithTools, ok := session.(SessionWithTools); ok {
-			if sessionTool, ok := sessionWithTools.GetSessionTools()[request.Params.Name]; ok {
-				regularTool, isRegularTool = sessionTool, true
-				isTaskTool = false
-			}
-		}
-	}
-
-	// Determine which tool to use and validate task support
-	var toolToUse ServerTaskTool
-	var hasTaskHandler bool
-
-	if isTaskTool {
-		// Tool is registered as a task tool
-		toolToUse = taskTool
-		hasTaskHandler = true
-	} else if isRegularTool {
-		// Tool is a regular tool with task support
-		// Validate that it actually supports task augmentation
-		if regularTool.Tool.Execution == nil ||
-			(regularTool.Tool.Execution.TaskSupport != mcp.TaskSupportOptional &&
-				regularTool.Tool.Execution.TaskSupport != mcp.TaskSupportRequired) {
-			return nil, &requestError{
-				id:   id,
-				code: mcp.METHOD_NOT_FOUND,
-				err:  fmt.Errorf("tool '%s' does not support task augmentation", request.Params.Name),
-			}
-		}
-
-		hasTaskHandler = false
-	} else {
-		// Tool not found in either map
+	if taskTool == nil && (regularTool.Tool.Execution == nil ||
+		(regularTool.Tool.Execution.TaskSupport != mcp.TaskSupportOptional &&
+			regularTool.Tool.Execution.TaskSupport != mcp.TaskSupportRequired)) {
 		return nil, &requestError{
 			id:   id,
-			code: mcp.INVALID_PARAMS,
-			err:  fmt.Errorf("tool '%s' not found", request.Params.Name),
+			code: mcp.METHOD_NOT_FOUND,
+			err:  fmt.Errorf("tool '%s' does not support task augmentation", request.Params.Name),
 		}
 	}
-
-	// Note: input schema validation (WithInputSchemaValidation) is currently
-	// only applied on the synchronous tool call path. The task-augmented path
-	// would need to surface validation failures through tasks/result rather
-	// than the create-task response; that's deferred to a follow-up.
 
 	// Generate task ID (UUID v4)
 	taskID := uuid.New().String()
@@ -2588,9 +2578,8 @@ func (s *MCPServer) handleTaskAugmentedToolCall(
 	s.tasksMu.RUnlock()
 
 	// Execute tool asynchronously
-	// For regular tools being used as tasks, we need different execution logic
-	if hasTaskHandler {
-		go s.executeTaskTool(ctx, entry, toolToUse, request)
+	if taskTool != nil {
+		go s.executeTaskTool(ctx, entry, *taskTool, request)
 	} else {
 		// Execute regular tool wrapped as a task
 		go s.executeRegularToolAsTask(ctx, entry, regularTool, request)
@@ -3025,7 +3014,9 @@ func (s *MCPServer) handleTaskResult(
 	case *mcp.CallToolResult:
 		result.Content = taskResult.Content
 		result.StructuredContent = taskResult.StructuredContent
-		if len(taskResult.RawStructuredContent) > 0 {
+		// Match CallToolResult.MarshalJSON when a handler fills in a decoded null.
+		raw := bytes.TrimSpace(taskResult.RawStructuredContent)
+		if len(raw) > 0 && (taskResult.StructuredContent == nil || !bytes.Equal(raw, []byte("null"))) {
 			result.StructuredContent = append(json.RawMessage(nil), taskResult.RawStructuredContent...)
 		}
 		result.IsError = taskResult.IsError
@@ -3559,6 +3550,7 @@ func (s *MCPServer) sendTaskStatusNotification(entry *taskEntry, task mcp.Task) 
 		"status":        task.Status,
 		"createdAt":     task.CreatedAt,
 		"lastUpdatedAt": task.LastUpdatedAt,
+		"ttl":           nil, // required by the spec, null means unlimited
 	}
 
 	if task.StatusMessage != "" {

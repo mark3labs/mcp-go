@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -118,6 +119,27 @@ func TestNewToolResultErrorf(t *testing.T) {
 	textContent, ok := result.Content[0].(TextContent)
 	require.True(t, ok)
 	assert.Equal(t, "error code: 404, message: not found", textContent.Text)
+}
+
+// TestNewListResultsNilSlices checks that empty pages encode as arrays.
+func TestNewListResultsNilSlices(t *testing.T) {
+	tests := []struct {
+		name   string
+		result any
+		want   string
+	}{
+		{"resources", NewListResourcesResult(nil, "next"), `{"resources":[],"nextCursor":"next"}`},
+		{"resource templates", NewListResourceTemplatesResult(nil, "next"), `{"resourceTemplates":[],"nextCursor":"next"}`},
+		{"prompts", NewListPromptsResult(nil, "next"), `{"prompts":[],"nextCursor":"next"}`},
+		{"tools", NewListToolsResult(nil, "next"), `{"tools":[],"nextCursor":"next"}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			data, err := json.Marshal(tt.result)
+			require.NoError(t, err)
+			assert.JSONEq(t, tt.want, string(data))
+		})
+	}
 }
 
 func TestNewListResourcesResult(t *testing.T) {

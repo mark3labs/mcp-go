@@ -60,6 +60,9 @@ func (s otelSpan) SetAttributes(attrs ...tracing.Attribute) {
 	s.span.SetAttributes(toOTelAttrs(attrs)...)
 }
 
+// SetName implements tracing.NameSetter.
+func (s otelSpan) SetName(name string) { s.span.SetName(name) }
+
 func (s otelSpan) RecordError(err error) { s.span.RecordError(err) }
 
 func (s otelSpan) SetStatus(code tracing.StatusCode, description string) {

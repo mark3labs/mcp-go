@@ -53,6 +53,12 @@ type Span interface {
 	End()
 }
 
+// NameSetter is implemented by a Span that can be renamed after it started.
+// It is separate from Span so that existing implementations keep working.
+type NameSetter interface {
+	SetName(name string)
+}
+
 // Propagator carries tracing context across HTTP requests.
 type Propagator interface {
 	Inject(ctx context.Context, headers http.Header)

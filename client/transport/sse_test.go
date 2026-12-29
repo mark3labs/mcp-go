@@ -1065,6 +1065,38 @@ func TestSSE_Start_CustomEndpointTimeout(t *testing.T) {
 	require.LessOrEqual(t, elapsed, customTimeout*2)
 }
 
+func TestSSE_Start_StreamEndsBeforeEndpoint(t *testing.T) {
+	tests := []struct {
+		name    string
+		body    string
+		wantErr error
+	}{
+		{name: "empty stream", body: "", wantErr: ErrSSEStreamClosed},
+		{name: "not an SSE server", body: "<html>hello</html>\n", wantErr: ErrSSEStreamClosed},
+		{name: "endpoint sent before the end", body: "event: endpoint\ndata: /message\n\n"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.WriteString(w, tt.body)
+			}))
+			defer server.Close()
+
+			endpointTimeout := 5 * time.Second
+			transport, err := NewSSE(server.URL, WithEndpointTimeout(endpointTimeout))
+			require.NoError(t, err)
+			defer transport.Close()
+
+			start := time.Now()
+			err = transport.Start(t.Context())
+
+			require.ErrorIs(t, err, tt.wantErr)
+			require.Less(t, time.Since(start), endpointTimeout)
+		})
+	}
+}
+
 func TestSSE_NonPositiveTimeoutsKeepDefaults(t *testing.T) {
 	sse, err := NewSSE("http://localhost:8080")
 	require.NoError(t, err)

@@ -7,6 +7,7 @@ import (
 	"slices"
 	"sync"
 
+	"github.com/mark3labs/mcp-go/client/transport"
 	"github.com/mark3labs/mcp-go/mcp"
 )
 
@@ -50,15 +51,26 @@ func (c *Client) Listen(ctx context.Context, filter mcp.SubscriptionFilter) erro
 			mcp.ProtocolVersion20260728)
 	}
 
+	filter.ResourceSubscriptions = slices.Clone(filter.ResourceSubscriptions)
+	return c.listen(ctx, filter)
+}
+
+// listen takes ownership of the filter's resource slice.
+func (c *Client) listen(ctx context.Context, filter mcp.SubscriptionFilter) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
 	c.subscriptions.mu.Lock()
-	filter.ResourceSubscriptions = slices.Clone(filter.ResourceSubscriptions)
 	for _, uri := range c.subscriptions.resourceSubscriptions {
 		if !slices.Contains(filter.ResourceSubscriptions, uri) {
 			filter.ResourceSubscriptions = append(filter.ResourceSubscriptions, uri)
 		}
+	}
+	// A replacement that expired before taking ownership must leave the
+	// current stream and its filter intact.
+	if err := ctx.Err(); err != nil {
+		c.subscriptions.mu.Unlock()
+		return transport.NewError(err)
 	}
 	// Retain a filter of our own. The request below is serialized by the
 	// transport after the mutex is released, so the outgoing slice must not
@@ -99,7 +111,8 @@ func (c *Client) Listen(ctx context.Context, filter mcp.SubscriptionFilter) erro
 }
 
 // ListenAsync opens a subscriptions/listen stream in the background and
-// returns a function that closes it.
+// returns a function that closes it. The caller may reuse the filter's
+// resource slice as soon as ListenAsync returns.
 //
 // It is the convenient form of [Client.Listen] for callers that only want the
 // notifications to start flowing. Errors from the stream are reported to
@@ -115,11 +128,12 @@ func (c *Client) ListenAsync(
 			mcp.ProtocolVersion20260728)
 	}
 
+	filter.ResourceSubscriptions = slices.Clone(filter.ResourceSubscriptions)
 	ctx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 
 	go func() {
-		err := c.Listen(ctx, filter)
+		err := c.listen(ctx, filter)
 		// The stream has stopped before reporting its error. Closing done first
 		// also allows the error handler to call the returned stop function.
 		close(done)
