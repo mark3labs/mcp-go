@@ -286,7 +286,7 @@ StreamableHTTP clients communicate with servers using traditional HTTP requests.
 
 ### Automatic Fallback to Legacy SSE
 
-When connecting to a server that only supports the legacy SSE transport, the StreamableHTTP client will receive a 4xx error during initialization. Use the `ErrLegacySSEServer` sentinel error to detect this and fall back automatically:
+When connecting to a server that only supports the legacy SSE transport, the StreamableHTTP client will receive a 400, 404 or 405 error during initialization. Use the `ErrLegacySSEServer` sentinel error to detect this and fall back automatically:
 
 ```go
 import "github.com/mark3labs/mcp-go/client/transport"
