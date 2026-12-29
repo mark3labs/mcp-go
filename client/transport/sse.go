@@ -378,6 +378,17 @@ func (c *SSE) start(ctx context.Context) error {
 		// Endpoint received, proceed
 	case <-ctx.Done():
 		return fmt.Errorf("context cancelled while waiting for endpoint: %w", ctx.Err())
+	case <-streamCtx.Done():
+		// Cancelling ctx also ends the stream.
+		if ctx.Err() != nil {
+			return fmt.Errorf("context cancelled while waiting for endpoint: %w", ctx.Err())
+		}
+		// The endpoint may have arrived just before the stream ended.
+		select {
+		case <-endpointChan:
+		default:
+			return fmt.Errorf("failed to receive endpoint: %w", streamEndErr(streamCtx))
+		}
 	case <-timer.C:
 		cancel()
 		return fmt.Errorf("timeout waiting for endpoint after %v", endpointTimeout)

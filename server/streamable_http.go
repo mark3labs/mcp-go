@@ -418,7 +418,7 @@ type StreamableHTTPServer struct {
 	tlsKeyFile  string
 
 	sessionIdleTTL    time.Duration
-	sessionLastActive sync.Map // sessionID → *atomic.Int64 (unix nanos)
+	sessionLastActive sync.Map // sessionID → *atomic.Int64 (unix nanos, zero during initialize)
 	sweeperCancel     context.CancelFunc
 
 	// sessionOwner, when non-nil, binds a stateful session to the principal
@@ -900,6 +900,16 @@ func (s *StreamableHTTPServer) handlePost(w HTTPResponseWriter, r *HTTPRequest) 
 				ownerBound = !loaded
 				sessionOwnerBound = true
 			}
+			if sessionID != "" && s.sessionIdleTTL > 0 {
+				// A new session isn't idle until initialize returns. Arm the
+				// original entry even on disconnect, without undoing a DELETE.
+				var lastActive atomic.Int64
+				if _, loaded := s.sessionLastActive.LoadOrStore(sessionID, &lastActive); loaded {
+					s.touchSession(sessionID)
+				} else {
+					defer func() { lastActive.Store(time.Now().UnixNano()) }()
+				}
+			}
 		} else {
 			// Get session ID from header.
 			// Stateful servers need the client to carry the session ID.
@@ -930,9 +940,8 @@ func (s *StreamableHTTPServer) handlePost(w HTTPResponseWriter, r *HTTPRequest) 
 				writeHTTPError(w, "Session terminated", http.StatusNotFound)
 				return
 			}
+			s.touchSession(sessionID)
 		}
-
-		s.touchSession(sessionID)
 	}
 
 	if ownerBound {
@@ -1004,6 +1013,16 @@ func (s *StreamableHTTPServer) handlePost(w HTTPResponseWriter, r *HTTPRequest) 
 	mu := sync.Mutex{}
 	upgradedHeader := false
 	done := make(chan struct{})
+	writeSSEHeaders := func() {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Connection", "keep-alive")
+		w.Header().Set("Cache-Control", "no-cache")
+		if isInitializeRequest && sessionID != "" {
+			w.Header().Set(HeaderKeySessionID, sessionID)
+		}
+		w.WriteHeader(http.StatusOK)
+		upgradedHeader = true
+	}
 
 	ctx = context.WithValue(ctx, requestHeader, r.header())
 
@@ -1034,11 +1053,7 @@ func (s *StreamableHTTPServer) handlePost(w HTTPResponseWriter, r *HTTPRequest) 
 		if ctx.Err() != nil {
 			rst.clearPostWriter()
 		} else if !upgradedHeader {
-			w.Header().Set("Content-Type", "text/event-stream")
-			w.Header().Set("Connection", "keep-alive")
-			w.Header().Set("Cache-Control", "no-cache")
-			w.WriteHeader(http.StatusOK)
-			upgradedHeader = true
+			writeSSEHeaders()
 		}
 		rst.deliver(storeCtx, msg, last)
 	}
@@ -1189,11 +1204,7 @@ func (s *StreamableHTTPServer) handlePost(w HTTPResponseWriter, r *HTTPRequest) 
 
 			// if there's notifications, upgradedHeader to SSE response
 			if !upgradedHeader {
-				w.Header().Set("Content-Type", "text/event-stream")
-				w.Header().Set("Connection", "keep-alive")
-				w.Header().Set("Cache-Control", "no-cache")
-				w.WriteHeader(http.StatusOK)
-				upgradedHeader = true
+				writeSSEHeaders()
 			}
 			err := writeSSEEvent(w, nt)
 			if err != nil {
@@ -1251,11 +1262,7 @@ func (s *StreamableHTTPServer) handlePost(w HTTPResponseWriter, r *HTTPRequest) 
 						outcome = true
 					} else {
 						if !upgradedHeader {
-							w.Header().Set("Content-Type", "text/event-stream")
-							w.Header().Set("Connection", "keep-alive")
-							w.Header().Set("Cache-Control", "no-cache")
-							w.WriteHeader(http.StatusOK)
-							upgradedHeader = true
+							writeSSEHeaders()
 						}
 						err := writeSSEEvent(w, item.request)
 						if err != nil {
@@ -1306,11 +1313,7 @@ func (s *StreamableHTTPServer) handlePost(w HTTPResponseWriter, r *HTTPRequest) 
 			return
 		}
 		if !upgradedHeader {
-			w.Header().Set("Content-Type", "text/event-stream")
-			w.Header().Set("Connection", "keep-alive")
-			w.Header().Set("Cache-Control", "no-cache")
-			w.WriteHeader(http.StatusOK)
-			upgradedHeader = true
+			writeSSEHeaders()
 		}
 		if err := writeSSEEvent(w, nt); err != nil {
 			s.logger.Error("Failed to write SSE event during drain", "err", err)
@@ -1405,11 +1408,7 @@ drainLoop:
 		mu.Unlock()
 	} else if (session.upgradeToSSE.Load() && canStream) || upgradedHeader {
 		if !upgradedHeader {
-			w.Header().Set("Content-Type", "text/event-stream")
-			w.Header().Set("Connection", "keep-alive")
-			w.Header().Set("Cache-Control", "no-cache")
-			w.WriteHeader(http.StatusOK)
-			upgradedHeader = true
+			writeSSEHeaders()
 		}
 		if err := writeSSEEvent(w, response); err != nil {
 			s.logger.Error("Failed to write final SSE response event", "err", err)
@@ -2047,9 +2046,17 @@ func (s *StreamableHTTPServer) touchSession(sessionID string) {
 	now := time.Now().UnixNano()
 	actual, ok := s.sessionLastActive.Load(sessionID)
 	if !ok {
-		actual, _ = s.sessionLastActive.LoadOrStore(sessionID, new(atomic.Int64))
+		var first atomic.Int64
+		first.Store(now)
+		actual, ok = s.sessionLastActive.LoadOrStore(sessionID, &first)
+		if !ok {
+			return
+		}
 	}
-	actual.(*atomic.Int64).Store(now)
+	// Only the initializing POST can start the idle clock.
+	if lastActive := actual.(*atomic.Int64); lastActive.Load() != 0 {
+		lastActive.Store(now)
+	}
 }
 
 // sessionOwnerStore maps a session ID to the principal that created it. The
@@ -2150,6 +2157,15 @@ func (s *StreamableHTTPServer) sessionOwnedBy(r *HTTPRequest, mgr SessionIdManag
 
 // cleanupSessionState removes all per-session transport state for the given session ID.
 func (s *StreamableHTTPServer) cleanupSessionState(ctx context.Context, sessionID string) {
+	var session *streamableHttpSession
+	if v, ok := s.activeSessions.Load(sessionID); ok {
+		session, _ = v.(*streamableHttpSession)
+	}
+	if session != nil {
+		session.lifecycleMu.Lock()
+		session.closeDone()
+		session.lifecycleMu.Unlock()
+	}
 	if s.eventStore != nil {
 		s.cleanupResumableState(ctx, sessionID)
 	}
@@ -2224,7 +2240,7 @@ func (s *StreamableHTTPServer) sweepExpiredSessions() {
 		}
 
 		capturedLastActive := lastActive.Load()
-		if now-capturedLastActive < ttlNanos {
+		if capturedLastActive == 0 || now-capturedLastActive < ttlNanos {
 			return true
 		}
 
@@ -2819,6 +2835,9 @@ type streamableHttpSession struct {
 	subscriptionMu     sync.RWMutex
 	listening          bool
 	subscriptionFilter mcp.SubscriptionFilter
+	// lifecycleMu serializes listening stream registration against session
+	// termination so teardown cannot race ahead of stream/pump setup.
+	lifecycleMu sync.Mutex
 }
 
 func newStreamableHttpSession(sessionID string, toolStore *sessionToolsStore, resourcesStore *sessionResourcesStore, templatesStore *sessionResourceTemplatesStore, levels *sessionLogLevelsStore, requestIDCounter *atomic.Int64) *streamableHttpSession {

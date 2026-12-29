@@ -705,6 +705,21 @@ func (r CallToolRequest) RequireBoolSlice(key string) ([]bool, error) {
 	return nil, fmt.Errorf("required argument %q not found", key)
 }
 
+// structuredContentForMarshal selects the structuredContent value to encode.
+// Non-null raw JSON takes precedence to preserve number precision. An explicit
+// null is kept only when no replacement value was populated, and empty or
+// whitespace-only raw JSON falls back to the decoded value.
+func structuredContentForMarshal(structured any, raw json.RawMessage) (any, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) > 0 && (structured == nil || !bytes.Equal(trimmed, []byte("null"))) {
+		return raw, true
+	}
+	if structured != nil {
+		return structured, true
+	}
+	return nil, false
+}
+
 // MarshalJSON implements custom JSON marshaling for CallToolResult
 func (r CallToolResult) MarshalJSON() ([]byte, error) {
 	m := make(map[string]any)
@@ -728,10 +743,8 @@ func (r CallToolResult) MarshalJSON() ([]byte, error) {
 	m["content"] = content
 
 	// Marshal StructuredContent if present
-	if trimmed := bytes.TrimSpace(r.RawStructuredContent); len(trimmed) > 0 && (r.StructuredContent == nil || !bytes.Equal(trimmed, []byte("null"))) {
-		m["structuredContent"] = json.RawMessage(r.RawStructuredContent)
-	} else if r.StructuredContent != nil {
-		m["structuredContent"] = r.StructuredContent
+	if value, ok := structuredContentForMarshal(r.StructuredContent, r.RawStructuredContent); ok {
+		m["structuredContent"] = value
 	}
 
 	// Marshal IsError if true
@@ -1428,10 +1441,32 @@ func WithInputSchema[T any]() ToolOption {
 			return
 		}
 
-		t.InputSchema.Type = ""
-		t.InputSchema.Types = nil
-		t.RawInputSchema = json.RawMessage(mcpSchema)
+		setInputSchema(t, mcpSchema)
 	}
+}
+
+func setInputSchema(t *Tool, raw json.RawMessage) {
+	// MCP requires an object root. Inspect the schema, since an explicit
+	// cache key may have been warmed with a different Go type.
+	if rest, ok := bytes.CutPrefix(raw, []byte(`{"type":["null","object"]`)); ok && json.Valid(raw) {
+		// Both json.Marshal and GetRaw give us our own copy. Avoid decoding
+		// the generated schema on every cache hit.
+		raw = append(raw[:0], `{"type":"object"`...)
+		raw = append(raw, rest...)
+	} else if !bytes.HasPrefix(raw, []byte(`{"type":"`)) {
+		var schema map[string]json.RawMessage
+		var types []string
+		if json.Unmarshal(raw, &schema) == nil && json.Unmarshal(schema["type"], &types) == nil &&
+			len(types) == 2 && slices.Contains(types, "null") && slices.Contains(types, "object") {
+			schema["type"] = json.RawMessage(`"object"`)
+			if normalized, err := json.Marshal(schema); err == nil {
+				raw = normalized
+			}
+		}
+	}
+	t.InputSchema.Type = ""
+	t.InputSchema.Types = nil
+	t.RawInputSchema = raw
 }
 
 // WithToolIcons adds icons to the Tool.

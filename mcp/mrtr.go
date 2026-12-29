@@ -173,7 +173,8 @@ func (r *InputResponse) UnmarshalJSON(data []byte) error {
 }
 
 // DecodeFor resolves the response against the method of the request it
-// answers, populating the matching variant.
+// answers. For a wire response it replaces the previous variant on success
+// and leaves the response unchanged on error.
 func (r *InputResponse) DecodeFor(method MCPMethod) error {
 	if len(r.raw) == 0 {
 		return nil
@@ -184,7 +185,7 @@ func (r *InputResponse) DecodeFor(method MCPMethod) error {
 		if err := json.Unmarshal(r.raw, &result); err != nil {
 			return fmt.Errorf("input response %s: %w", method, err)
 		}
-		r.Elicitation = &result
+		*r = InputResponse{Elicitation: &result, raw: r.raw}
 	case MethodSamplingCreateMessage:
 		var result CreateMessageResult
 		if err := json.Unmarshal(r.raw, &result); err != nil {
@@ -201,13 +202,13 @@ func (r *InputResponse) DecodeFor(method MCPMethod) error {
 			return fmt.Errorf("input response %s: %w", method, err)
 		}
 		result.Content = content
-		r.Sampling = &result
+		*r = InputResponse{Sampling: &result, raw: r.raw}
 	case MethodListRoots:
 		var result ListRootsResult
 		if err := json.Unmarshal(r.raw, &result); err != nil {
 			return fmt.Errorf("input response %s: %w", method, err)
 		}
-		r.Roots = &result
+		*r = InputResponse{Roots: &result, raw: r.raw}
 	default:
 		return fmt.Errorf("unsupported input response method %q", method)
 	}
@@ -223,17 +224,28 @@ type InputRequests map[string]InputRequest
 type InputResponses map[string]InputResponse
 
 // DecodeFor resolves every response in the map against the methods of the
-// corresponding requests.
+// corresponding requests. If any response fails to decode, the original
+// responses remain unchanged.
 func (r InputResponses) DecodeFor(requests InputRequests) error {
+	// Stage only matched wire responses. A small initial buffer keeps
+	// common batches on the stack without sizing it for unpaired entries.
+	type update struct {
+		id       string
+		response InputResponse
+	}
+	updates := make([]update, 0, 8)
 	for id, response := range r {
 		request, ok := requests[id]
-		if !ok {
+		if !ok || len(response.raw) == 0 {
 			continue
 		}
 		if err := response.DecodeFor(request.Method); err != nil {
 			return fmt.Errorf("input response %q: %w", id, err)
 		}
-		r[id] = response
+		updates = append(updates, update{id, response})
+	}
+	for _, u := range updates {
+		r[u.id] = u.response
 	}
 	return nil
 }

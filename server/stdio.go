@@ -538,7 +538,8 @@ func (s *StdioServer) SetContextFunc(fn StdioContextFunc) {
 }
 
 // handleNotifications continuously processes notifications from the session's notification channel
-// and writes them to the provided output. It runs until the context is cancelled.
+// and writes them to the provided output. On cancellation it finishes any write or
+// flush already in progress so queued notifications in that flush precede the response.
 // Any errors encountered while writing notifications are logged but do not stop the handler.
 func (s *StdioServer) handleNotifications(ctx context.Context, stdout io.Writer, notifications <-chan mcp.JSONRPCNotification, flusher *notificationFlusher) {
 	defer close(flusher.stopped)
@@ -548,6 +549,9 @@ func (s *StdioServer) handleNotifications(ctx context.Context, stdout io.Writer,
 		}
 	}
 	for {
+		if ctx.Err() != nil {
+			return
+		}
 		select {
 		case notification := <-notifications:
 			write(notification)
@@ -660,6 +664,10 @@ func (s *StdioServer) readNextLine(ctx context.Context, reader *bufio.Reader) (s
 // is observed. Once closure is observed, ErrStdioServerClosed takes precedence
 // over context cancellation. Tasks started over the listener are cancelled
 // when Listen returns.
+//
+// Listen waits for the notification writer to stop. A flush already in progress
+// can write its queued notifications after cancellation. If stdout blocks, the
+// caller must unblock it before Listen can return.
 func (s *StdioServer) Listen(
 	ctx context.Context,
 	stdin io.Reader,
@@ -751,6 +759,8 @@ func (s *StdioServer) Listen(
 	close(s.toolCallQueue)
 	s.workerWg.Wait()
 	s.requestWg.Wait()
+	// A notification write may still be using the caller's stdout.
+	<-flusher.stopped
 
 	return err
 }
@@ -1136,7 +1146,7 @@ func (lw *lockedWriter) Write(p []byte) (int, error) {
 }
 
 // ServeStdio is a convenience function that creates and starts a StdioServer with os.Stdin and os.Stdout.
-// It sets up signal handling for graceful shutdown on SIGTERM and SIGINT.
+// It sets up signal handling for graceful shutdown on SIGTERM and SIGINT, and removes it before returning.
 // Returns an error if the server encounters any issues during operation.
 func ServeStdio(server *MCPServer, opts ...StdioOption) error {
 	s := NewStdioServer(server)
@@ -1145,17 +1155,10 @@ func ServeStdio(server *MCPServer, opts ...StdioOption) error {
 		opt(s)
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	// Set up signal handling
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, syscall.SIGTERM, syscall.SIGINT)
-
-	go func() {
-		<-sigChan
-		cancel()
-	}()
+	// stop restores the previous signal behavior, so once ServeStdio has
+	// returned, SIGTERM and SIGINT reach the program as they did before.
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
 
 	return s.Listen(ctx, os.Stdin, os.Stdout)
 }

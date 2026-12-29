@@ -72,6 +72,19 @@ func (c *Client) effectiveCapabilities() mcp.ClientCapabilities {
 	return capabilities
 }
 
+// requestCapabilities returns the client capabilities declared for a request
+// made with ctx. On protocol version 2026-07-28 and later a per-request
+// override replaces the client's own; earlier versions declare capabilities
+// once, at initialize, so their effective capabilities are returned.
+func (c *Client) requestCapabilities(ctx context.Context) mcp.ClientCapabilities {
+	if c.isModern() {
+		if override, ok := ctx.Value(requestCapabilitiesKey{}).(mcp.ClientCapabilities); ok {
+			return override
+		}
+	}
+	return c.effectiveCapabilities()
+}
+
 // requestCapabilitiesKey carries per-request client capabilities on a context.
 type requestCapabilitiesKey struct{}
 
@@ -118,11 +131,7 @@ func (c *Client) applyRequestMeta(ctx context.Context, params any) any {
 		meta[key] = value
 	}
 	meta[mcp.MetaKeyProtocolVersion] = c.protocolVersion
-	capabilities := c.effectiveCapabilities()
-	if override, ok := ctx.Value(requestCapabilitiesKey{}).(mcp.ClientCapabilities); ok {
-		capabilities = override
-	}
-	meta[mcp.MetaKeyClientCapabilities] = capabilities
+	meta[mcp.MetaKeyClientCapabilities] = c.requestCapabilities(ctx)
 	if c.clientInfo.Name != "" {
 		meta[mcp.MetaKeyClientInfo] = c.clientInfo
 	}

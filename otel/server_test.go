@@ -29,7 +29,11 @@ const (
 func newTestTracer(t *testing.T) (trace.Tracer, *tracetest.SpanRecorder) {
 	t.Helper()
 	rec := tracetest.NewSpanRecorder()
-	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(rec))
+	// Keep the SDK's default parent-based behavior regardless of the host sampler.
+	tp := sdktrace.NewTracerProvider(
+		sdktrace.WithSampler(sdktrace.ParentBased(sdktrace.AlwaysSample())),
+		sdktrace.WithSpanProcessor(rec),
+	)
 	t.Cleanup(func() { _ = tp.Shutdown(t.Context()) })
 	return tp.Tracer("test"), rec
 }
@@ -308,4 +312,41 @@ func TestServerTracing_UnknownMethodMarksParentErrored(t *testing.T) {
 	require.Len(t, spans, 1)
 	assert.Equal(t, "mcp.does/not/exist", spans[0].Name())
 	assert.Equal(t, codes.Error, spans[0].Status().Code)
+}
+
+func TestNewTestTracer_IgnoresHostSamplerEnv(t *testing.T) {
+	tests := []struct {
+		name       string
+		sampler    string
+		samplerArg string
+	}{
+		{name: "always_off", sampler: "always_off"},
+		{name: "traceidratio_zero", sampler: "traceidratio", samplerArg: "0"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("OTEL_TRACES_SAMPLER", tt.sampler)
+			t.Setenv("OTEL_TRACES_SAMPLER_ARG", tt.samplerArg)
+
+			tracer, rec := newTestTracer(t)
+
+			// Root span must be recorded regardless of host OTEL_TRACES_SAMPLER.
+			_, root := tracer.Start(t.Context(), "root")
+			root.End()
+			require.Len(t, rec.Ended(), 1)
+			assert.Equal(t, "root", rec.Ended()[0].Name())
+
+			// Parent-based behavior is retained for an unsampled remote parent.
+			unsampledParent := trace.NewSpanContext(trace.SpanContextConfig{
+				TraceID: trace.TraceID{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
+				SpanID:  trace.SpanID{1, 2, 3, 4, 5, 6, 7, 8},
+				Remote:  true,
+			})
+			ctx := trace.ContextWithRemoteSpanContext(t.Context(), unsampledParent)
+			_, child := tracer.Start(ctx, "unsampled-child")
+			child.End()
+			require.Len(t, rec.Ended(), 1)
+		})
+	}
 }
