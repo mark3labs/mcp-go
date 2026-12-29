@@ -1441,10 +1441,27 @@ func WithInputSchema[T any]() ToolOption {
 			return
 		}
 
-		t.InputSchema.Type = ""
-		t.InputSchema.Types = nil
-		t.RawInputSchema = json.RawMessage(mcpSchema)
+		setInputSchema[T](t, mcpSchema)
 	}
+}
+
+func setInputSchema[T any](t *Tool, raw json.RawMessage) {
+	// A pointer or map may be nil in Go, but MCP requires an object at
+	// the root of inputSchema. Keep nested types and cached bytes intact.
+	if kind := reflect.TypeFor[T]().Kind(); kind == reflect.Pointer || kind == reflect.Map {
+		var schema map[string]json.RawMessage
+		var types []string
+		if json.Unmarshal(raw, &schema) == nil && json.Unmarshal(schema["type"], &types) == nil &&
+			len(types) == 2 && slices.Contains(types, "null") && slices.Contains(types, "object") {
+			schema["type"] = json.RawMessage(`"object"`)
+			if normalized, err := json.Marshal(schema); err == nil {
+				raw = normalized
+			}
+		}
+	}
+	t.InputSchema.Type = ""
+	t.InputSchema.Types = nil
+	t.RawInputSchema = raw
 }
 
 // WithToolIcons adds icons to the Tool.
