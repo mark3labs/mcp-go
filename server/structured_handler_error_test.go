@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/stretchr/testify/assert"
@@ -119,6 +120,88 @@ func TestStructuredToolHandlerMarkedError(t *testing.T) {
 			require.True(t, ok, "expected a tool result, got %T", response.Result)
 			assert.True(t, result.IsError)
 			assert.Equal(t, []mcp.Content{mcp.NewTextContent(fmt.Sprintf("tool execution failed: %v", tt.err))}, result.Content)
+		})
+	}
+}
+
+// valueError has a value receiver, so Error panics on a nil *valueError.
+type valueError struct{ message string }
+
+// Error returns the message.
+func (e valueError) Error() string { return e.message }
+
+func TestMarkedErrorJoinedWithNilPointer(t *testing.T) {
+	marked := NewHandlerError(testHandlerJSONRPCError{})
+	nilErrors := []struct {
+		name string
+		err  error
+		// structured is false for the pointer that NewStructuredToolHandler
+		// keeps as a tool error result.
+		structured bool
+	}{
+		{name: "URL elicitation", err: (*mcp.URLElicitationRequiredError)(nil)},
+		{name: "other type", err: (*valueError)(nil), structured: true},
+	}
+	for _, tt := range nilErrors {
+		err := errors.Join(marked, tt.err)
+		handlers := map[string]ToolHandlerFunc{
+			"plain": func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) { return nil, err },
+			"typed": mcp.NewTypedToolHandler(func(context.Context, mcp.CallToolRequest, struct{}) (*mcp.CallToolResult, error) {
+				return nil, err
+			}),
+		}
+		if tt.structured {
+			handlers["structured"] = mcp.NewStructuredToolHandler(func(context.Context, mcp.CallToolRequest, struct{}) (struct{}, error) {
+				return struct{}{}, err
+			})
+		}
+		for kind, handler := range handlers {
+			t.Run(tt.name+" "+kind, func(t *testing.T) {
+				srv := newHandlerErrorServer()
+				srv.AddTool(mcp.NewTool("nil_pointer_action"), handler)
+				errorResponse := handleForError(t, srv, `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"nil_pointer_action","arguments":{}}}`)
+				assert.Equal(t, mcp.INVALID_PARAMS, errorResponse.Error.Code)
+				assert.Equal(t, "invalid customer ID", errorResponse.Error.Message)
+			})
+		}
+	}
+}
+
+// A task whose error cannot be read must fail without keeping the task lock.
+func TestTaskFailsWhenErrorPanics(t *testing.T) {
+	err := errors.Join(NewHandlerError(testHandlerJSONRPCError{}), (*valueError)(nil))
+	tests := []struct {
+		name    string
+		execute func(*MCPServer, *taskEntry)
+	}{
+		{name: "regular tool", execute: func(srv *MCPServer, entry *taskEntry) {
+			srv.executeRegularToolAsTask(t.Context(), entry, ServerTool{Handler: func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+				return nil, err
+			}}, mcp.CallToolRequest{})
+		}},
+		{name: "task tool", execute: func(srv *MCPServer, entry *taskEntry) {
+			srv.executeTaskTool(t.Context(), entry, ServerTaskTool{Handler: func(context.Context, mcp.CallToolRequest) (*mcp.CreateTaskResult, error) {
+				return nil, err
+			}}, mcp.CallToolRequest{})
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := NewMCPServer("test", "1", WithTaskCapabilities(true, true, true))
+			entry, createErr := srv.createTask(t.Context(), "task", "tool", nil, nil)
+			require.NoError(t, createErr)
+
+			go tt.execute(srv, entry)
+			select {
+			case <-entry.done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("task did not finish")
+			}
+
+			task, _, getErr := srv.getTask(t.Context(), "task")
+			require.NoError(t, getErr)
+			assert.Equal(t, mcp.TaskStatusFailed, task.Status)
+			assert.Contains(t, task.StatusMessage, "panic in ")
 		})
 	}
 }

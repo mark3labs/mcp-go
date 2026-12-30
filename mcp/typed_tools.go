@@ -51,7 +51,7 @@ func NewStructuredToolHandler[TArgs any, TResult any](handler StructuredToolHand
 			var pointer *URLElicitationRequiredError
 			var marked protocolHandlerError
 			if errors.As(err, &required) || (errors.As(err, &pointer) && pointer != nil) ||
-				// The server would panic on the message of a nil pointer.
+				// Reading the message of a nil pointer panics, for example in tracing.
 				(errors.As(err, &marked) && !errors.As(err, &pointer)) {
 				return nil, err
 			}
