@@ -264,7 +264,8 @@ type Meta struct {
 	AdditionalFields map[string]any
 }
 
-func (m *Meta) MarshalJSON() ([]byte, error) {
+// MarshalJSON keeps progressToken and extension fields at the top level of _meta.
+func (m Meta) MarshalJSON() ([]byte, error) {
 	raw := make(map[string]any)
 	if m.ProgressToken != nil {
 		raw["progressToken"] = m.ProgressToken
