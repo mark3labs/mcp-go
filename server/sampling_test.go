@@ -2,7 +2,12 @@ package server
 
 import (
 	"context"
+	"encoding/json"
+	"sync/atomic"
 	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
 
 	"github.com/mark3labs/mcp-go/mcp"
 )
@@ -150,5 +155,53 @@ func TestMCPServer_EnableSampling_SetsCapability(t *testing.T) {
 
 	if result.Capabilities.Sampling == nil {
 		t.Error("sampling capability should be set after EnableSampling() is called")
+	}
+}
+
+func TestSamplingResponsePreservesStructuredContent(t *testing.T) {
+	const toolResult = `{"type":"tool_result","toolUseId":"lookup","content":[],"structuredContent":{"recordId":9007199254740993}}`
+	tests := []struct {
+		name    string
+		content string
+	}{
+		{"single", toolResult},
+		{"array", `[{"type":"text","text":"found"},` + toolResult + `]`},
+	}
+	for _, tt := range tests {
+		result := `{"role":"user","model":"m","content":` + tt.content + `}`
+		check := func(t *testing.T, response *mcp.CreateMessageResult) {
+			t.Helper()
+			require.NotNil(t, response)
+			encoded, err := json.Marshal(response.Content)
+			require.NoError(t, err)
+			require.Contains(t, string(encoded), `"recordId":9007199254740993`)
+		}
+
+		t.Run("stdio/"+tt.name, func(t *testing.T) {
+			ch := make(chan *samplingResponse, 1)
+			session := &stdioSession{pendingRequests: map[int64]chan *samplingResponse{1: ch}}
+			wire := `{"jsonrpc":"2.0","id":1,"result":` + result + `}`
+			require.True(t, session.handleSamplingResponse(json.RawMessage(wire)))
+			require.Len(t, ch, 1)
+			response := <-ch
+			require.NoError(t, response.err)
+			check(t, response.result)
+		})
+
+		t.Run("http/"+tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			session := newStreamableHttpSession("test", nil, nil, nil, nil, new(atomic.Int64))
+			go func() {
+				select {
+				case item := <-session.samplingRequestChan:
+					item.response <- samplingResponseItem{requestID: item.requestID, result: json.RawMessage(result)}
+				case <-ctx.Done():
+				}
+			}()
+			response, err := session.RequestSampling(ctx, mcp.CreateMessageRequest{})
+			require.NoError(t, err)
+			check(t, response)
+		})
 	}
 }

@@ -837,6 +837,27 @@ func ParseCreateMessageParams(data json.RawMessage) (CreateMessageParams, error)
 	return params, nil
 }
 
+// ParseCreateMessageResult decodes a sampling response from the wire, keeping
+// the original structured tool results alongside the decoded values.
+func ParseCreateMessageResult(data json.RawMessage) (*CreateMessageResult, error) {
+	var result CreateMessageResult
+	if err := json.Unmarshal(data, &result); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal sampling response: %w", err)
+	}
+	var wire struct {
+		Content json.RawMessage `json:"content"`
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return nil, err
+	}
+	content, err := parseWireSamplingContent(result.Content, wire.Content)
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse sampling response content: %w", err)
+	}
+	result.Content = content
+	return &result, nil
+}
+
 func parseWireSamplingContent(value any, raw json.RawMessage) (any, error) {
 	content, err := ParseSamplingContent(value)
 	if err != nil {
