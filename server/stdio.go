@@ -275,26 +275,14 @@ func (s *stdioSession) RequestSampling(ctx context.Context, request mcp.CreateMe
 		return nil, fmt.Errorf("failed to write sampling request: %w", err)
 	}
 
-	// Wait for the response or context cancellation
-	select {
-	case <-done:
-		return nil, ErrStdioServerClosed
-	case <-ctx.Done():
-		select {
-		case <-done:
-			return nil, ErrStdioServerClosed
-		default:
-		}
-		if len(responseChan) == 0 {
-			s.cancelRequest(ctx, id)
-		}
-		return nil, ctx.Err()
-	case response := <-responseChan:
-		if response.err != nil {
-			return nil, response.err
-		}
-		return response.result, nil
+	response, err := waitForResponse(ctx, s, id, done, responseChan)
+	if err != nil {
+		return nil, err
 	}
+	if response.err != nil {
+		return nil, response.err
+	}
+	return response.result, nil
 }
 
 // ListRoots sends an list roots request to the client and waits for the response.
@@ -343,26 +331,14 @@ func (s *stdioSession) ListRoots(ctx context.Context, request mcp.ListRootsReque
 		return nil, fmt.Errorf("failed to write list roots request: %w", err)
 	}
 
-	// Wait for the response or context cancellation
-	select {
-	case <-done:
-		return nil, ErrStdioServerClosed
-	case <-ctx.Done():
-		select {
-		case <-done:
-			return nil, ErrStdioServerClosed
-		default:
-		}
-		if len(responseChan) == 0 {
-			s.cancelRequest(ctx, id)
-		}
-		return nil, ctx.Err()
-	case response := <-responseChan:
-		if response.err != nil {
-			return nil, response.err
-		}
-		return response.result, nil
+	response, err := waitForResponse(ctx, s, id, done, responseChan)
+	if err != nil {
+		return nil, err
 	}
+	if response.err != nil {
+		return nil, response.err
+	}
+	return response.result, nil
 }
 
 // RequestElicitation sends an elicitation request to the client and waits for the response.
@@ -413,25 +389,38 @@ func (s *stdioSession) RequestElicitation(ctx context.Context, request mcp.Elici
 		return nil, fmt.Errorf("failed to write elicitation request: %w", err)
 	}
 
-	// Wait for the response or context cancellation
+	response, err := waitForResponse(ctx, s, id, done, responseChan)
+	if err != nil {
+		return nil, err
+	}
+	if response.err != nil {
+		return nil, response.err
+	}
+	return response.result, nil
+}
+
+// waitForResponse waits for the client's response to request id, until ctx ends
+// or the input does. A response that was read before the input ended counts.
+func waitForResponse[T any](ctx context.Context, s *stdioSession, id int64, done <-chan struct{}, responses <-chan *T) (*T, error) {
 	select {
+	case response := <-responses:
+		return response, nil
 	case <-done:
-		return nil, ErrStdioServerClosed
 	case <-ctx.Done():
 		select {
 		case <-done:
-			return nil, ErrStdioServerClosed
 		default:
+			if len(responses) == 0 {
+				s.cancelRequest(ctx, id)
+			}
+			return nil, ctx.Err()
 		}
-		if len(responseChan) == 0 {
-			s.cancelRequest(ctx, id)
-		}
-		return nil, ctx.Err()
-	case response := <-responseChan:
-		if response.err != nil {
-			return nil, response.err
-		}
-		return response.result, nil
+	}
+	select {
+	case response := <-responses:
+		return response, nil
+	default:
+		return nil, ErrStdioServerClosed
 	}
 }
 

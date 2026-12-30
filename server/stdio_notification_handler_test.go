@@ -363,3 +363,34 @@ func TestStdioServer_CancelledMethodWithIDIsHandledOnce(t *testing.T) {
 	require.NoError(t, NewStdioServer(server).Listen(t.Context(), strings.NewReader(input), io.Discard))
 	assert.EqualValues(t, 1, calls.Load())
 }
+
+type writerFunc func([]byte) (int, error)
+
+func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
+
+// The client may answer and close its input before the handler starts to wait.
+func TestStdioServer_ResponseBeforeInputEndIsKept(t *testing.T) {
+	for range 20 { // The wrong case is picked at random.
+		server := NewMCPServer("test", "1.0.0", WithRoots())
+		var err error
+		server.AddNotificationHandler(mcp.MethodNotificationRootsListChanged, func(ctx context.Context, _ mcp.JSONRPCNotification) {
+			_, err = server.RequestRoots(ctx, mcp.ListRootsRequest{})
+		})
+		input, client := io.Pipe()
+		output := writerFunc(func(p []byte) (int, error) {
+			var request struct {
+				ID int64 `json:"id"`
+			}
+			if err := json.Unmarshal(p, &request); err != nil {
+				return 0, err
+			}
+			fmt.Fprintf(client, `{"jsonrpc":"2.0","id":%d,"result":{"roots":[]}}`+"\n", request.ID)
+			client.Close()
+			time.Sleep(5 * time.Millisecond) // Let the server see the end.
+			return len(p), nil
+		})
+		go fmt.Fprintln(client, `{"jsonrpc":"2.0","method":"notifications/roots/list_changed"}`)
+		require.NoError(t, NewStdioServer(server).Listen(t.Context(), input, output))
+		require.NoError(t, err)
+	}
+}
