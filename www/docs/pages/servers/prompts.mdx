@@ -12,13 +12,12 @@ Prompts in MCP serve as templates that can be invoked by LLMs to generate struct
 // Create a simple prompt
 prompt := mcp.NewPrompt("code_review",
     mcp.WithPromptDescription("Review code for best practices and issues"),
-    mcp.WithPromptArgument("code",
-        mcp.Required(),
-        mcp.Description("The code to review"),
+    mcp.WithArgument("code",
+        mcp.RequiredArgument(),
+        mcp.ArgumentDescription("The code to review"),
     ),
-    mcp.WithPromptArgument("language",
-        mcp.Description("Programming language"),
-        mcp.Default("auto-detect"),
+    mcp.WithArgument("language",
+        mcp.ArgumentDescription("Programming language"),
     ),
 )
 ```
@@ -79,17 +78,15 @@ func main() {
     // Code review prompt
     codeReviewPrompt := mcp.NewPrompt("code_review",
         mcp.WithPromptDescription("Review code for best practices, bugs, and improvements"),
-        mcp.WithPromptArgument("code",
-            mcp.Required(),
-            mcp.Description("The code to review"),
+        mcp.WithArgument("code",
+            mcp.RequiredArgument(),
+            mcp.ArgumentDescription("The code to review"),
         ),
-        mcp.WithPromptArgument("language",
-            mcp.Description("Programming language (auto-detected if not specified)"),
+        mcp.WithArgument("language",
+            mcp.ArgumentDescription("Programming language (auto-detected if not specified)"),
         ),
-        mcp.WithPromptArgument("focus",
-            mcp.Description("Specific areas to focus on"),
-            mcp.Enum("security", "performance", "readability", "best-practices", "all"),
-            mcp.Default("all"),
+        mcp.WithArgument("focus",
+            mcp.ArgumentDescription("Specific areas to focus on"),
         ),
     )
 

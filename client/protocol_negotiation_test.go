@@ -282,3 +282,54 @@ func TestWithRequestClientCapabilities(t *testing.T) {
 		})
 	}
 }
+
+// TestRequestClientCapabilitiesGateMRTRElicitation verifies that a
+// per-request capability override gates multi round-trip elicitation the same
+// way it is declared in the request's _meta: a caller that omits elicitation
+// does not have the client's handler invoked for a URL request, while a caller
+// that declares URL elicitation does.
+func TestRequestClientCapabilitiesGateMRTRElicitation(t *testing.T) {
+	urlRequest := mcp.NewElicitationInputRequest(mcp.ElicitationParams{
+		Mode:          mcp.ElicitationModeURL,
+		Message:       "Sign in",
+		ElicitationID: "e1",
+		URL:           "https://example.com/login",
+	})
+	callerURL := WithRequestClientCapabilities(t.Context(), mcp.ClientCapabilities{
+		Elicitation: &mcp.ElicitationCapability{URL: &struct{}{}},
+	})
+	callerNone := WithRequestClientCapabilities(t.Context(), mcp.ClientCapabilities{})
+
+	tests := []struct {
+		name    string
+		ctx     context.Context
+		wantErr bool
+	}{
+		{"caller omitted elicitation", callerNone, true},
+		{"caller declared url elicitation", callerURL, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			handler := &mockElicitationHandler{result: &mcp.ElicitationResult{}}
+			c := &Client{
+				protocolVersion: mcp.ProtocolVersion20260728,
+				// The client itself declared URL elicitation; the
+				// per-request override is what must decide.
+				clientCapabilities: mcp.ClientCapabilities{
+					Elicitation: &mcp.ElicitationCapability{URL: &struct{}{}},
+				},
+				elicitationHandler: handler,
+			}
+			_, err := c.fulfillInputRequest(tt.ctx, urlRequest)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatal("expected an error for a caller that declared no elicitation")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		})
+	}
+}

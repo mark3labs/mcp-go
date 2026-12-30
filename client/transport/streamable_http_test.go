@@ -1882,6 +1882,74 @@ func TestNextReconnectDelay(t *testing.T) {
 	}
 }
 
+// TestWithHTTPTimeoutOption checks that the timeout applies to a custom client
+// in either option order and that the caller's client stays as it is.
+func TestWithHTTPTimeoutOption(t *testing.T) {
+	const timeout = 50 * time.Millisecond
+
+	tests := []struct {
+		name       string
+		options    func(custom *http.Client) []StreamableHTTPCOption
+		wantCustom bool
+	}{
+		{name: "default client", options: func(*http.Client) []StreamableHTTPCOption {
+			return []StreamableHTTPCOption{WithHTTPTimeout(timeout)}
+		}},
+		{name: "before the custom client", wantCustom: true, options: func(custom *http.Client) []StreamableHTTPCOption {
+			return []StreamableHTTPCOption{WithHTTPTimeout(timeout), WithHTTPBasicClient(custom)}
+		}},
+		{name: "after the custom client", wantCustom: true, options: func(custom *http.Client) []StreamableHTTPCOption {
+			return []StreamableHTTPCOption{WithHTTPBasicClient(custom), WithHTTPTimeout(timeout)}
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// A server that does not answer until the test is over.
+			release := make(chan struct{})
+			server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+				<-release
+			}))
+			t.Cleanup(server.Close)
+			t.Cleanup(func() { close(release) })
+
+			var customUsed atomic.Bool
+			custom := &http.Client{
+				Timeout: 5 * time.Second,
+				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					customUsed.Store(true)
+					return http.DefaultTransport.RoundTrip(req)
+				}),
+			}
+			trans, err := NewStreamableHTTP(server.URL, tt.options(custom)...)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = trans.Close() })
+
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			start := time.Now()
+			_, err = trans.SendRequest(ctx, redirectTestRequest())
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			require.Less(t, time.Since(start), 2*time.Second)
+			require.Equal(t, tt.wantCustom, customUsed.Load())
+			require.Equal(t, 5*time.Second, custom.Timeout, "the caller's client must not change")
+		})
+	}
+}
+
+// TestWithHTTPTimeoutOptionTakesPrecedence checks that no timeout and a longer
+// timeout replace the custom client's own.
+func TestWithHTTPTimeoutOptionTakesPrecedence(t *testing.T) {
+	custom := &http.Client{Timeout: time.Second}
+	for _, timeout := range []time.Duration{0, time.Minute} {
+		trans, err := NewStreamableHTTP("http://example.com/mcp",
+			WithHTTPTimeout(timeout),
+			WithHTTPBasicClient(custom),
+		)
+		require.NoError(t, err)
+		require.Equal(t, timeout, trans.httpClient.Timeout)
+	}
+}
+
 func TestWithContinuousListeningBackoffOption(t *testing.T) {
 	trans, err := NewStreamableHTTP("http://example.com/mcp",
 		WithContinuousListening(),
