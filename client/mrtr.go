@@ -41,6 +41,10 @@ const (
 // more input past the configured limit.
 var ErrMaxInputRoundTripsExceeded = errors.New("multi round-trip: exceeded maximum retries")
 
+// ErrUnexpectedTask is returned when a server creates a task for a tool call
+// that did not request one.
+var ErrUnexpectedTask = errors.New("tools/call: unexpected task in response to a synchronous call")
+
 // maxRoundTrips returns the configured retry bound.
 func (c *Client) maxRoundTrips() int {
 	if c.maxInputRoundTrips > 0 {
@@ -246,7 +250,7 @@ func (c *Client) callToolOnce(
 		return nil, err
 	}
 	if result.Task != nil && params.Task == nil {
-		return nil, fmt.Errorf("tools/call: unexpected task in response to a synchronous call")
+		return nil, ErrUnexpectedTask
 	}
 	return result, nil
 }

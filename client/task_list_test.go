@@ -77,7 +77,7 @@ func TestCallToolRejectsUnrequestedTask(t *testing.T) {
 	tr := &staticResultTransport{method: "tools/call", body: `{"task":{"taskId":"job-1","status":"working"}}`}
 	c := NewClient(tr, WithSession())
 	_, err := c.CallTool(t.Context(), mcp.CallToolRequest{Params: mcp.CallToolParams{Name: "noop"}})
-	require.ErrorContains(t, err, "unexpected task")
+	require.ErrorIs(t, err, ErrUnexpectedTask)
 }
 
 func TestClient_ListTasksRejectsRepeatedCursor(t *testing.T) {
