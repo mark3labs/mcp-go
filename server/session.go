@@ -161,7 +161,6 @@ func ClientSessionFromContext(ctx context.Context) ClientSession {
 	return nil
 }
 
-// WithContext sets the current client session and returns the provided context
 type sessionRegistrationTokenKey struct{}
 
 type sessionTokenBinding struct {
@@ -177,6 +176,7 @@ func sessionTokenFromContext(ctx context.Context, sessionID string) (uint64, boo
 	return 0, false
 }
 
+// WithContext sets the current client session and returns the provided context
 func (s *MCPServer) WithContext(
 	ctx context.Context,
 	session ClientSession,

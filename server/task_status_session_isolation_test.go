@@ -229,7 +229,10 @@ func TestTaskStatusNotification_SessionRegistrationIsolation(t *testing.T) {
 	t.Run("nested HandleMessage from expired stdio context does not notify replacement listener", func(t *testing.T) {
 		srv := NewMCPServer("test", "1.0.0", WithTaskCapabilities(true, true, true))
 		srv.AddTaskTool(
-			mcp.NewTool("nested_slow", mcp.WithDescription("slow task")),
+			mcp.NewTool("nested_slow",
+				mcp.WithDescription("slow task"),
+				mcp.WithTaskSupport(mcp.TaskSupportRequired),
+			),
 			func(_ context.Context, _ mcp.CallToolRequest) (*mcp.CreateTaskResult, error) {
 				t.Error("expired nested task handler should not execute")
 				return &mcp.CreateTaskResult{}, nil
@@ -241,7 +244,7 @@ func TestTaskStatusNotification_SessionRegistrationIsolation(t *testing.T) {
 		oldSession.Initialize()
 		require.NoError(t, srv.RegisterSession(t.Context(), oldSession))
 
-		lifetimeCtx, cancelLifetime := context.WithCancel(context.Background())
+		lifetimeCtx, cancelLifetime := context.WithCancel(t.Context())
 		oldCtx := withTaskLifetime(srv.WithContext(t.Context(), oldSession), lifetimeCtx)
 
 		// End the old listener and register a replacement session under the same ID.
@@ -262,7 +265,34 @@ func TestTaskStatusNotification_SessionRegistrationIsolation(t *testing.T) {
 				"task": {}
 			}
 		}`)
-		_ = srv.HandleMessage(oldCtx, nestedReq)
+		response := srv.HandleMessage(oldCtx, nestedReq)
+		created, ok := response.(mcp.JSONRPCResponse)
+		require.True(t, ok, "expected a result response, got %T", response)
+		taskRes, ok := created.Result.(*mcp.CreateTaskResult)
+		require.True(t, ok, "task creation result: %T", created.Result)
+		require.NotEmpty(t, taskRes.Task.TaskId)
+
+		// Wait until the nested task finishes cancelling before checking replacement notifications.
+		require.Eventually(t, func() bool {
+			srv.tasksMu.RLock()
+			entry, exists := srv.tasks[taskRes.Task.TaskId]
+			if !exists {
+				srv.tasksMu.RUnlock()
+				return false
+			}
+			done := entry.done
+			status := entry.task.Status
+			srv.tasksMu.RUnlock()
+			if status != mcp.TaskStatusCancelled {
+				return false
+			}
+			select {
+			case <-done:
+				return true
+			default:
+				return false
+			}
+		}, 2*time.Second, 5*time.Millisecond, "nested task %q did not cancel within timeout", taskRes.Task.TaskId)
 
 		select {
 		case notif := <-newSession.ClientNotifications():
