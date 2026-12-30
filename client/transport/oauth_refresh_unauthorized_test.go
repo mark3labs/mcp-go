@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -131,7 +132,8 @@ func TestOAuth_UnauthorizedResponseKeepsRefreshedToken(t *testing.T) {
 	}
 }
 
-// The code exchange of a login keeps its token in the same way.
+// TestOAuth_DiscoveryResetKeepsExchangedToken covers the code exchange of a
+// login, which keeps its token in the same way.
 func TestOAuth_DiscoveryResetKeepsExchangedToken(t *testing.T) {
 	server := newBindingServer(t, "a", "")
 	prm, _ := bindingResource(t, server, server)
@@ -141,6 +143,8 @@ func TestOAuth_DiscoveryResetKeepsExchangedToken(t *testing.T) {
 	require.NoError(t, err)
 
 	gate := make(chan struct{})
+	release := sync.OnceFunc(func() { close(gate) })
+	t.Cleanup(release)
 	server.tokenGate, server.entered = gate, make(chan struct{}, 1)
 	done := make(chan error, 1)
 	go func() { done <- h.ProcessAuthorizationResponse(t.Context(), "code", "state", "") }()
@@ -150,7 +154,7 @@ func TestOAuth_DiscoveryResetKeepsExchangedToken(t *testing.T) {
 		t.Fatal("code exchange was not sent")
 	}
 	h.SetProtectedResourceMetadataURL(prm)
-	close(gate)
+	release()
 
 	require.NoError(t, <-done)
 	header, err := h.GetAuthorizationHeader(t.Context())
@@ -158,8 +162,8 @@ func TestOAuth_DiscoveryResetKeepsExchangedToken(t *testing.T) {
 	assert.Equal(t, "Bearer a-access", header)
 }
 
-// A login that finishes while a refresh is in flight keeps its token when
-// discovery was reset meanwhile.
+// TestOAuth_DiscoveryResetKeepsNewerLogin covers a login that finishes while a
+// refresh is in flight. It keeps its token when discovery was reset meanwhile.
 func TestOAuth_DiscoveryResetKeepsNewerLogin(t *testing.T) {
 	server := newBindingServer(t, "a", "")
 	prm, _ := bindingResource(t, server, server)
@@ -167,6 +171,8 @@ func TestOAuth_DiscoveryResetKeepsNewerLogin(t *testing.T) {
 	require.NoError(t, h.config.TokenStore.SaveToken(t.Context(), &Token{Issuer: server.URL, RefreshToken: "old"}))
 
 	gate := make(chan struct{})
+	release := sync.OnceFunc(func() { close(gate) })
+	t.Cleanup(release)
 	server.tokenGate, server.entered = gate, make(chan struct{}, 1)
 	done := make(chan error, 1)
 	go func() { _, err := h.RefreshToken(t.Context(), "old"); done <- err }()
@@ -181,7 +187,7 @@ func TestOAuth_DiscoveryResetKeepsNewerLogin(t *testing.T) {
 	credentials, err := h.boundCredentials(metadata)
 	require.NoError(t, err)
 	require.NoError(t, h.saveBoundToken(t.Context(), metadata, credentials, &Token{AccessToken: "login"}))
-	close(gate)
+	release()
 
 	require.ErrorIs(t, <-done, ErrAuthorizationServerChanged)
 	token, err := h.config.TokenStore.GetToken(t.Context())
@@ -189,8 +195,9 @@ func TestOAuth_DiscoveryResetKeepsNewerLogin(t *testing.T) {
 	assert.Equal(t, "login", token.AccessToken)
 }
 
-// A reset clears the resource URL. A token request about to be sent must not
-// lose its resource parameter, since its token is now kept.
+// TestOAuth_DiscoveryResetKeepsBoundResource covers a reset, which clears the
+// resource URL, just before a token request is sent. The request must not lose
+// its resource parameter, since its token is now kept.
 func TestOAuth_DiscoveryResetKeepsBoundResource(t *testing.T) {
 	server := newBindingServer(t, "a", "")
 	prm, _ := bindingResource(t, server, server)
