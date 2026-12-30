@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"strings"
@@ -372,7 +373,7 @@ func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
 func TestStdioServer_ResponseBeforeInputEndIsKept(t *testing.T) {
 	for range 20 { // The wrong case is picked at random.
 		server := NewMCPServer("test", "1.0.0", WithRoots())
-		var err error
+		err := errors.New("the handler did not finish")
 		server.AddNotificationHandler(mcp.MethodNotificationRootsListChanged, func(ctx context.Context, _ mcp.JSONRPCNotification) {
 			_, err = server.RequestRoots(ctx, mcp.ListRootsRequest{})
 		})
