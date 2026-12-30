@@ -61,12 +61,29 @@ func TestMetaMarshalling(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, tc.json, string(data))
 
+			data, err = json.Marshal(*tc.meta)
+			require.NoError(t, err)
+			assert.Equal(t, tc.json, string(data))
+
 			meta := &Meta{}
 			err = json.Unmarshal([]byte(tc.json), meta)
 			require.NoError(t, err)
 			assert.Equal(t, tc.expMeta, meta)
 		})
 	}
+}
+
+func TestMetaValueInToolParams(t *testing.T) {
+	meta := Meta{ProgressToken: "job-1"}
+	meta.SetMetaField("example.com/trace", "trace-1")
+	data, err := json.Marshal(Params{"name": "export", "_meta": meta})
+	require.NoError(t, err)
+
+	var params CallToolParams
+	require.NoError(t, json.Unmarshal(data, &params))
+	require.NotNil(t, params.Meta)
+	assert.Equal(t, meta.ProgressToken, params.Meta.ProgressToken)
+	assert.Equal(t, meta.AdditionalFields, params.Meta.AdditionalFields)
 }
 
 func TestResourceLinkSerialization(t *testing.T) {
