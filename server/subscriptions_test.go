@@ -23,6 +23,7 @@ import (
 // SessionWithSubscriptionFilter requires.
 type listenSession struct {
 	clientInfoStore
+	id     string
 	notify chan mcp.JSONRPCNotification
 
 	mu         sync.RWMutex
@@ -39,7 +40,7 @@ type listenSession struct {
 }
 
 func newListenSession() *listenSession {
-	return &listenSession{notify: make(chan mcp.JSONRPCNotification, 32)}
+	return &listenSession{id: "listen", notify: make(chan mcp.JSONRPCNotification, 32)}
 }
 
 func (s *listenSession) SessionID() string {
@@ -47,7 +48,7 @@ func (s *listenSession) SessionID() string {
 		s.beforeID = nil
 		f()
 	}
-	return "listen"
+	return s.id
 }
 
 func (s *listenSession) NotificationChannel() chan<- mcp.JSONRPCNotification {
@@ -397,6 +398,44 @@ func (s closureSession) Initialize()       {}
 func (s closureSession) Initialized() bool { return true }
 func (s closureSession) NotificationChannel() chan<- mcp.JSONRPCNotification {
 	return s().NotificationChannel()
+}
+
+func TestSubscriptionsListen_PendingClosureDoesNotBlockAnotherSession(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		srv := NewMCPServer("listen-test", "1.0.0", WithResourceCapabilities(true, true))
+		first, second := newListenSession(), newListenSession()
+		second.id = "other"
+		var clients [2]closureSession
+		for i, session := range []*listenSession{first, second} {
+			clients[i] = func() *listenSession { return session }
+			require.NoError(t, srv.RegisterSession(t.Context(), clients[i]))
+		}
+
+		const uri = "file:///watched"
+		first.beforeID = func() {
+			params := map[string]any{"uri": uri}
+			srv.SendNotificationToAllClients(mcp.MethodNotificationResourceUpdated, params)
+			assert.NoError(t, srv.SendNotificationToSpecificClient(second.id, mcp.MethodNotificationResourceUpdated, params))
+			assert.Empty(t, first.notify)
+			assert.Len(t, second.notify, 2)
+		}
+		ctx, cancel := context.WithCancel(srv.WithContext(t.Context(), clients[0]))
+		defer cancel()
+		req := mcp.SubscriptionsListenRequest{}
+		req.Params.Notifications.ResourceSubscriptions = []string{uri}
+		go func() {
+			_, err := srv.handleSubscriptionsListen(ctx, 7, req)
+			assert.Nil(t, err)
+		}()
+		synctest.Wait()
+		require.Len(t, first.notify, 1)
+		assert.Equal(t, mcp.MethodNotificationSubscriptionsAcknowledged, (<-first.notify).Method)
+		for len(second.notify) > 0 {
+			update := <-second.notify
+			assert.Equal(t, mcp.MethodNotificationResourceUpdated, update.Method)
+			assert.NotContains(t, update.Params.Meta, mcp.MetaKeySubscriptionID)
+		}
+	})
 }
 
 func TestSubscriptionsListen_ValueSessionWaitsForAcknowledgement(t *testing.T) {

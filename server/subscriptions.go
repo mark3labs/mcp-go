@@ -308,8 +308,13 @@ func sameSessionValue(a, b reflect.Value) bool {
 	case reflect.Map:
 		return a.Pointer() == b.Pointer()
 	case reflect.Func:
-		// A code pointer cannot distinguish closures with different captures.
-		return a.IsNil() == b.IsNil()
+		// Unexported fields cannot be extracted from a copied session.
+		if !a.CanInterface() || !b.CanInterface() {
+			return a.IsNil() == b.IsNil()
+		}
+		// Compare the closures, not their shared code pointer or the
+		// addresses of fields in separate copies of a value session.
+		return reflect.ValueOf(a.Interface()) == reflect.ValueOf(b.Interface())
 	case reflect.Float32, reflect.Float64:
 		return cmp.Compare(a.Float(), b.Float()) == 0
 	case reflect.Complex64, reflect.Complex128:
