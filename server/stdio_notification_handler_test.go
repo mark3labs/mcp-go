@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -212,7 +213,7 @@ func TestStdioServer_CancellationPassesBlockedNotificationHandler(t *testing.T) 
 // Handlers run one at a time in arrival order, and a request sees the effects
 // of every notification sent before it.
 func TestStdioServer_NotificationOrder(t *testing.T) {
-	const count = 3 * incomingNotificationQueueSize
+	const count = 3 * inputQueueSize
 	for _, method := range []string{"tools/call", "prompts/get"} {
 		t.Run(method, func(t *testing.T) {
 			server := NewMCPServer("test", "1.0.0")
@@ -259,4 +260,91 @@ func TestStdioServer_InputEndWaitsForQueuedNotifications(t *testing.T) {
 	input := strings.Repeat(`{"jsonrpc":"2.0","method":"notifications/slow"}`+"\n", 3)
 	require.NoError(t, NewStdioServer(server).Listen(t.Context(), strings.NewReader(input), io.Discard))
 	assert.Equal(t, []error{nil, nil, nil}, errs)
+}
+
+// Responses are read while many messages wait behind the handler that needs
+// one, and calls that wait behind it are not rejected as a full tool queue.
+func TestStdioServer_ResponsePassesBacklog(t *testing.T) {
+	tests := []struct {
+		name    string
+		count   int
+		message string
+		replies bool
+	}{
+		{name: "notifications", count: 500, message: `{"jsonrpc":"2.0","method":"notifications/other","params":{"n":%d}}`},
+		{name: "tool calls", count: 150, message: `{"jsonrpc":"2.0","id":"call-%d","method":"tools/call","params":{"name":"x"}}`, replies: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := NewMCPServer("test", "1.0.0", WithRoots())
+			answered, release := make(chan error, 1), make(chan struct{})
+			server.AddNotificationHandler(mcp.MethodNotificationRootsListChanged, func(ctx context.Context, _ mcp.JSONRPCNotification) {
+				_, err := server.RequestRoots(ctx, mcp.ListRootsRequest{})
+				answered <- err
+				<-release
+			})
+			server.AddTool(mcp.NewTool("x"), func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+				return mcp.NewToolResultText("ok"), nil
+			})
+			peer := startStdioPeer(t, server)
+			unblock := sync.OnceFunc(func() { close(release) })
+			defer unblock()
+
+			peer.send(`{"jsonrpc":"2.0","method":"notifications/roots/list_changed"}`)
+			request := peer.receive()
+			var batch strings.Builder
+			for i := range tt.count {
+				fmt.Fprintf(&batch, tt.message+"\n", i)
+			}
+			peer.send(batch.String() + fmt.Sprintf(`{"jsonrpc":"2.0","id":%v,"result":{"roots":[]}}`, request.ID))
+			require.NoError(t, receiveOrFail(t, answered, "the response to the handler"))
+			select {
+			case line := <-peer.lines:
+				require.FailNow(t, "a call was answered before the notification was handled", line)
+			case <-time.After(50 * time.Millisecond):
+			}
+			unblock()
+			if tt.replies {
+				for range tt.count {
+					peer.receive()
+				}
+			}
+			peer.closeInput()
+		})
+	}
+}
+
+// A request cancelled behind a notification still waits for it, and then sees
+// the cancellation.
+func TestStdioServer_CancelledRequestWaitsForNotification(t *testing.T) {
+	server := NewMCPServer("test", "1.0.0")
+	blocked, release := make(chan struct{}), make(chan struct{})
+	server.AddNotificationHandler("notifications/block", func(context.Context, mcp.JSONRPCNotification) {
+		close(blocked)
+		<-release
+	})
+	called, cancelled := make(chan struct{}), make(chan error, 1)
+	server.AddTool(mcp.NewTool("wait"), func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		close(called)
+		<-ctx.Done()
+		cancelled <- ctx.Err()
+		return nil, ctx.Err()
+	})
+	peer := startStdioPeer(t, server)
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+
+	peer.send(`{"jsonrpc":"2.0","method":"notifications/block"}`)
+	receiveOrFail(t, blocked, "the notification handler")
+	peer.send(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"wait"}}`)
+	peer.send(`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}`)
+	select {
+	case <-called:
+		require.FailNow(t, "the call ran before the notification was handled")
+	case <-time.After(50 * time.Millisecond):
+	}
+	unblock()
+	require.ErrorIs(t, receiveOrFail(t, cancelled, "the cancellation"), context.Canceled)
+	assert.EqualValues(t, 1, peer.receive().ID)
+	peer.closeInput()
 }
