@@ -991,9 +991,14 @@ func (c *StreamableHTTP) SendRequest(
 		}
 
 		// Per the MCP spec's backwards compatibility section: if an initialize
-		// POST receives an HTTP 4xx (e.g. 405 Method Not Allowed, 404 Not Found),
-		// the server likely only supports the legacy HTTP+SSE transport.
-		if request.Method == string(mcp.MethodInitialize) && resp.StatusCode >= 400 && resp.StatusCode < 500 {
+		// POST receives a 400, 404 or 405, the server likely only supports the
+		// legacy HTTP+SSE transport. sendHTTP reports a 404 as an error, handled
+		// above, unless a modern protocol version is stored. Any other status
+		// says nothing about the transport, so it is reported as it is.
+		if request.Method == string(mcp.MethodInitialize) &&
+			(resp.StatusCode == http.StatusBadRequest ||
+				resp.StatusCode == http.StatusNotFound ||
+				resp.StatusCode == http.StatusMethodNotAllowed) {
 			return nil, ErrLegacySSEServer
 		}
 
