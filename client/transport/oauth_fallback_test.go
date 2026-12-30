@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"sync"
 	"testing"
 
@@ -96,9 +97,8 @@ func TestOAuthHandler_HostMetadataAtTheRoot(t *testing.T) {
 	tests := []struct {
 		name     string
 		endpoint string
-		// docs maps a path to the authorization endpoint its metadata names.
-		// An empty endpoint stands for a page that is not metadata. All other
-		// paths answer 404.
+		// docs maps a path to the authorization endpoint its metadata names, or
+		// to a body that is served as it is. All other paths answer 404.
 		docs          map[string]string
 		wantEndpoint  string
 		wantRequested []string
@@ -125,9 +125,16 @@ func TestOAuthHandler_HostMetadataAtTheRoot(t *testing.T) {
 			wantRequested: []string{pathPRM, rootPRM, pathAS},
 		},
 		{
+			name:          "JSON without an issuer is skipped",
+			endpoint:      "/v1/mcp",
+			docs:          map[string]string{pathAS: `{}`, rootAS: `{"error":"not_found"}`, rootOIDC: "/oidc-authorize"},
+			wantEndpoint:  "/oidc-authorize",
+			wantRequested: []string{pathPRM, rootPRM, pathAS, pathOIDC, oidcPath, rootAS, rootOIDC},
+		},
+		{
 			name:          "root answering with something other than metadata leaves the default endpoints",
 			endpoint:      "/v1/mcp",
-			docs:          map[string]string{rootAS: "", rootOIDC: ""},
+			docs:          map[string]string{rootAS: "<!doctype html><title>app</title>", rootOIDC: `{}`},
 			wantEndpoint:  "/authorize",
 			wantRequested: []string{pathPRM, rootPRM, pathAS, pathOIDC, oidcPath, rootAS, rootOIDC},
 		},
@@ -148,19 +155,19 @@ func TestOAuthHandler_HostMetadataAtTheRoot(t *testing.T) {
 				mu.Lock()
 				requested = append(requested, r.URL.Path)
 				mu.Unlock()
-				endpoint, ok := tt.docs[r.URL.Path]
+				doc, ok := tt.docs[r.URL.Path]
 				switch {
 				case !ok:
 					http.NotFound(w, r)
-				case endpoint == "":
-					_, _ = w.Write([]byte("<!doctype html><title>app</title>"))
-				default:
+				case strings.HasPrefix(doc, "/"):
 					origin := "http://" + r.Host
 					assert.NoError(t, json.NewEncoder(w).Encode(AuthServerMetadata{
 						Issuer:                origin,
-						AuthorizationEndpoint: origin + endpoint,
+						AuthorizationEndpoint: origin + doc,
 						TokenEndpoint:         origin + "/v1/token",
 					}))
+				default:
+					_, _ = w.Write([]byte(doc))
 				}
 			}))
 			defer server.Close()

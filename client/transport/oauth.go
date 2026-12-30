@@ -1100,7 +1100,9 @@ func (h *OAuthHandler) fetchServerMetadata(ctx context.Context) (metadataDiscove
 				// Intermediate fetch errors are intentionally discarded so the caller
 				// can fall through to the next candidate URL, mirroring the prior
 				// behavior where metadataFetchErr was cleared on the first success.
-				if metadata, _ := h.fetchMetadataFromURL(ctx, u); metadata != nil {
+				// A host may also answer unknown paths with JSON such as {}. No
+				// later step accepts metadata without an issuer, so skip that too.
+				if metadata, _ := h.fetchMetadataFromURL(ctx, u); metadata != nil && metadata.Issuer != "" {
 					return metadataDiscoveryResult{metadata: metadata}, nil
 				}
 			}
