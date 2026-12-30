@@ -1033,6 +1033,7 @@ func (h *OAuthHandler) fetchServerMetadata(ctx context.Context) (metadataDiscove
 	authServerMetadataURL := h.config.AuthServerMetadataURL
 	protectedResourceMetadataURL := h.config.ProtectedResourceMetadataURL
 	validateIssuer := !h.config.SkipIssuerMetadataValidation
+	serverURL := h.baseURL
 	baseURL, baseURLErr := h.extractBaseURL()
 	h.metadataMu.Unlock()
 
@@ -1042,7 +1043,7 @@ func (h *OAuthHandler) fetchServerMetadata(ctx context.Context) (metadataDiscove
 		if err != nil {
 			return metadataDiscoveryResult{}, err
 		}
-		return metadataDiscoveryResult{metadata: metadata}, nil
+		return metadataDiscoveryResult{metadata: metadata, resourceURL: configuredResourceURL(serverURL)}, nil
 	}
 
 	// Always extract base URL for fallback scenarios
@@ -1218,6 +1219,25 @@ func (h *OAuthHandler) fetchServerMetadata(ctx context.Context) (metadataDiscove
 		return metadataDiscoveryResult{}, fmt.Errorf("failed to get default endpoints: %w", err)
 	}
 	return metadataDiscoveryResult{metadata: metadata, resourceURL: resourceURL}, nil
+}
+
+// configuredResourceURL returns the RFC 8707 resource indicator for the MCP
+// server at serverURL when the authorization server is configured and no
+// protected resource metadata names the resource. The host is in lower case and
+// a bare origin has no trailing slash, as in the canonical URI of the MCP
+// authorization spec. Credentials and the query are left out, because the
+// indicator is sent to the authorization server. It returns "" when serverURL
+// is not an absolute URL.
+func configuredResourceURL(serverURL string) string {
+	u, err := url.Parse(serverURL)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return ""
+	}
+	resource := url.URL{Scheme: u.Scheme, Host: strings.ToLower(u.Host)}
+	if u.Path != "/" {
+		resource.Path, resource.RawPath = u.Path, u.RawPath
+	}
+	return resource.String()
 }
 
 // fetchRootProtectedResource fetches the protected resource metadata at the
