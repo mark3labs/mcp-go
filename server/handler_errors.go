@@ -5,6 +5,7 @@ import (
 	"errors"
 	"reflect"
 
+	"github.com/mark3labs/mcp-go/internal/handlererr"
 	"github.com/mark3labs/mcp-go/mcp"
 )
 
@@ -30,7 +31,9 @@ func (e *exposedHandlerError) Unwrap() error {
 
 // ProtocolHandlerError lets mcp.NewStructuredToolHandler recognize the error
 // and return it to the server.
-func (e *exposedHandlerError) ProtocolHandlerError() {}
+func (e *exposedHandlerError) ProtocolHandlerError() handlererr.Marker {
+	return handlererr.Marker{}
+}
 
 // NewHandlerError marks a typed JSON-RPC error as safe to return from a
 // server handler. Errors are not exposed automatically because they may have

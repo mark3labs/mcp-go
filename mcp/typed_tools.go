@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+
+	"github.com/mark3labs/mcp-go/internal/handlererr"
 )
 
 // TypedToolHandlerFunc is a function that handles a tool call with typed arguments
@@ -16,7 +18,7 @@ type StructuredToolHandlerFunc[TArgs any, TResult any] func(ctx context.Context,
 // returns. This package cannot import server to recognize them by type.
 type protocolHandlerError interface {
 	error
-	ProtocolHandlerError()
+	ProtocolHandlerError() handlererr.Marker
 }
 
 // NewTypedToolHandler creates a ToolHandlerFunc that automatically binds arguments to a typed struct
@@ -48,7 +50,9 @@ func NewStructuredToolHandler[TArgs any, TResult any](handler StructuredToolHand
 			var required URLElicitationRequiredError
 			var pointer *URLElicitationRequiredError
 			var marked protocolHandlerError
-			if errors.As(err, &required) || (errors.As(err, &pointer) && pointer != nil) || errors.As(err, &marked) {
+			if errors.As(err, &required) || (errors.As(err, &pointer) && pointer != nil) ||
+				// The server would panic on the message of a nil pointer.
+				(errors.As(err, &marked) && !errors.As(err, &pointer)) {
 				return nil, err
 			}
 			return NewToolResultError(fmt.Sprintf("tool execution failed: %v", err)), nil

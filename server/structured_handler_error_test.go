@@ -20,6 +20,8 @@ func TestStructuredToolHandlerURLElicitationRequiredError(t *testing.T) {
 		{name: "pointer", err: &urlElicitationRequired},
 		{name: "wrapped value", err: fmt.Errorf("checking access: %w", urlElicitationRequired)},
 		{name: "wrapped pointer", err: fmt.Errorf("checking access: %w", &urlElicitationRequired)},
+		{name: "joined before a marked error", err: errors.Join(urlElicitationRequired, NewHandlerError(testHandlerJSONRPCError{}))},
+		{name: "joined after a marked error", err: errors.Join(NewHandlerError(testHandlerJSONRPCError{}), &urlElicitationRequired)},
 	}
 
 	for _, tt := range tests {
@@ -62,6 +64,13 @@ func TestStructuredToolHandlerURLElicitationRequiredErrorForModernClients(t *tes
 	assert.Nil(t, errorResponse.Error.Data)
 }
 
+// foreignMarkedError has a method with the name of the marker method, but
+// NewHandlerError did not return it.
+type foreignMarkedError struct{ testHandlerJSONRPCError }
+
+// ProtocolHandlerError does not mark the error.
+func (foreignMarkedError) ProtocolHandlerError() {}
+
 func TestStructuredToolHandlerMarkedError(t *testing.T) {
 	const request = `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"structured_action","arguments":{}}}`
 
@@ -96,6 +105,8 @@ func TestStructuredToolHandlerMarkedError(t *testing.T) {
 		name string
 		err  error
 	}{
+		{name: "foreign error with a method of the same name", err: foreignMarkedError{}},
+		{name: "marked error joined with a nil URL elicitation pointer", err: errors.Join(NewHandlerError(testHandlerJSONRPCError{}), (*mcp.URLElicitationRequiredError)(nil))},
 		{name: "plain error", err: errors.New("backend unavailable")},
 		{name: "unmarked JSON-RPC error", err: testHandlerJSONRPCError{}},
 		{name: "upstream protocol error", err: fmt.Errorf("upstream: %w", mcp.UnsupportedProtocolVersionError{Version: "2099-01-01"})},
@@ -107,7 +118,7 @@ func TestStructuredToolHandlerMarkedError(t *testing.T) {
 			result, ok := response.Result.(*mcp.CallToolResult)
 			require.True(t, ok, "expected a tool result, got %T", response.Result)
 			assert.True(t, result.IsError)
-			assert.Equal(t, []mcp.Content{mcp.NewTextContent("tool execution failed: " + tt.err.Error())}, result.Content)
+			assert.Equal(t, []mcp.Content{mcp.NewTextContent(fmt.Sprintf("tool execution failed: %v", tt.err))}, result.Content)
 		})
 	}
 }
