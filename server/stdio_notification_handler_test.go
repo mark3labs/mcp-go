@@ -8,6 +8,7 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -347,4 +348,18 @@ func TestStdioServer_CancelledRequestWaitsForNotification(t *testing.T) {
 	require.ErrorIs(t, receiveOrFail(t, cancelled, "the cancellation"), context.Canceled)
 	assert.EqualValues(t, 1, peer.receive().ID)
 	peer.closeInput()
+}
+
+// A message with an id is a request, whatever its method, and is handled once.
+func TestStdioServer_CancelledMethodWithIDIsHandledOnce(t *testing.T) {
+	var calls atomic.Int32
+	hooks := &Hooks{}
+	hooks.AddOnRequestInitialization(func(context.Context, any, any) error {
+		calls.Add(1)
+		return nil
+	})
+	server := NewMCPServer("test", "1.0.0", WithHooks(hooks))
+	input := `{"jsonrpc":"2.0","id":7,"method":"notifications/cancelled","params":{"requestId":1}}` + "\n"
+	require.NoError(t, NewStdioServer(server).Listen(t.Context(), strings.NewReader(input), io.Discard))
+	assert.EqualValues(t, 1, calls.Load())
 }

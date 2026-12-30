@@ -653,8 +653,9 @@ func (s *StdioServer) readInput(ctx context.Context, reader *bufio.Reader, lines
 		}
 		var message struct {
 			Method mcp.MCPMethod `json:"method"`
+			ID     mcp.RequestId `json:"id"`
 		}
-		if json.Unmarshal([]byte(line), &message) == nil && message.Method == mcp.MethodNotificationCancelled {
+		if json.Unmarshal([]byte(line), &message) == nil && message.Method == mcp.MethodNotificationCancelled && message.ID.IsNil() {
 			// Also queued below, for a request that is still in the queue.
 			s.handleMessage(ctx, nil, json.RawMessage(line), nil)
 		}
