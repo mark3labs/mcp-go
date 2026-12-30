@@ -1,7 +1,9 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -9,6 +11,8 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/mark3labs/mcp-go/mcp"
 )
 
 // TestStreamableHTTP_DeleteClosesActiveGetStream verifies that terminating a
@@ -229,4 +233,121 @@ func TestStreamableHTTP_CleanupRacingWithListeningStreamRegistration(t *testing.
 		return true
 	})
 	require.Zero(t, remaining, "resumable stream entries remained after cleanup")
+}
+
+// TestStreamableHTTP_LatePOSTDoesNotRestoreDeletedSessionEvents verifies that a
+// tool call still running when its session is deleted cannot put that session
+// back in the event store. The request stream is created on the first SSE
+// message, so a notification or result produced after DELETE used to open a
+// fresh stream and record events under the purged session ID.
+func TestStreamableHTTP_LatePOSTDoesNotRestoreDeletedSessionEvents(t *testing.T) {
+	entered := make(chan struct{})
+	deleted := make(chan struct{})
+	mcpServer := NewMCPServer("test", "1.0")
+	mcpServer.AddTool(mcp.NewTool("block"), func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		close(entered)
+		select {
+		case <-deleted:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		_ = mcpServer.SendNotificationToClient(ctx, "test/after-delete", map[string]any{"ok": true})
+		return mcp.NewToolResultText("done"), nil
+	})
+
+	eventStore := NewInMemoryEventStore()
+	handler := NewStreamableHTTPServer(mcpServer,
+		WithStateful(true),
+		WithEventStore(eventStore),
+	)
+	ts := httptest.NewServer(handler)
+	t.Cleanup(ts.Close)
+	t.Cleanup(func() { _ = handler.Shutdown(t.Context()) })
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	post := func(sessionID string, body map[string]any) (*http.Response, error) {
+		data, err := json.Marshal(body)
+		if err != nil {
+			return nil, err
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL, bytes.NewReader(data))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		if sessionID != "" {
+			req.Header.Set(HeaderKeySessionID, sessionID)
+		}
+		return ts.Client().Do(req)
+	}
+
+	initResp, err := post("", map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "initialize",
+		"params": map[string]any{
+			"protocolVersion": mcp.LATEST_LEGACY_PROTOCOL_VERSION,
+			"clientInfo":      map[string]any{"name": "test-client", "version": "1.0.0"},
+		},
+	})
+	require.NoError(t, err)
+	_, _ = io.Copy(io.Discard, initResp.Body)
+	initResp.Body.Close()
+	require.Equal(t, http.StatusOK, initResp.StatusCode)
+	sessionID := initResp.Header.Get(HeaderKeySessionID)
+	require.NotEmpty(t, sessionID)
+
+	called := make(chan error, 1)
+	go func() {
+		resp, err := post(sessionID, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      2,
+			"method":  "tools/call",
+			"params":  map[string]any{"name": "block"},
+		})
+		if err == nil {
+			_, err = io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+		}
+		called <- err
+	}()
+
+	select {
+	case <-entered:
+	case <-ctx.Done():
+		t.Fatal("tool call did not start")
+	}
+
+	deleteReq, err := http.NewRequestWithContext(ctx, http.MethodDelete, ts.URL, nil)
+	require.NoError(t, err)
+	deleteReq.Header.Set(HeaderKeySessionID, sessionID)
+	deleteResp, err := ts.Client().Do(deleteReq)
+	require.NoError(t, err)
+	deleteResp.Body.Close()
+	require.Equal(t, http.StatusOK, deleteResp.StatusCode)
+	close(deleted)
+
+	select {
+	case err := <-called:
+		require.NoError(t, err)
+	case <-ctx.Done():
+		t.Fatal("tool call did not finish after DELETE")
+	}
+
+	eventStore.mu.RLock()
+	_, resurrected := eventStore.sessions[sessionID]
+	eventStore.mu.RUnlock()
+	require.False(t, resurrected, "a POST that finishes after DELETE must not restore the purged session in the event store")
+
+	var leftover int
+	handler.resumableStreams.Range(func(_, value any) bool {
+		if st, ok := value.(*resumableStream); ok && st.sessionID == sessionID {
+			leftover++
+		}
+		return true
+	})
+	require.Zero(t, leftover, "a POST that finishes after DELETE must not leave a resumable stream for the deleted session")
 }

@@ -37,6 +37,12 @@ type resumableStream struct {
 	server    *StreamableHTTPServer
 	sessionID string
 	id        string
+	// session is the Streamable HTTP session this stream belongs to. Delivery
+	// checks the session lifetime so a stream created after DELETE or an idle
+	// sweep cannot record events for a session the event store has already
+	// purged. session.done is not that signal: a GET disconnect closes it
+	// while a POST of the same session may still be in flight.
+	session *streamableHttpSession
 
 	mu sync.Mutex
 	// conn is the currently attached connection, nil while detached.
@@ -65,6 +71,17 @@ type resumableEvent struct {
 	message json.RawMessage
 	// last closes the connection after the event is written.
 	last bool
+}
+
+// sessionEventsClosed reports whether this session's event-store lifetime has
+// ended. A nil session is treated as live so streams created without one keep
+// recording. The check uses the shared lifetime rather than session.done,
+// because a GET disconnect closes done without ending the session.
+func sessionEventsClosed(session *streamableHttpSession) bool {
+	if session == nil || session.lifetime == nil || session.pendingRequests == nil {
+		return false
+	}
+	return session.lifetime.ended.Load()
 }
 
 func newResumableConn() *resumableConn {
@@ -97,9 +114,22 @@ func (st *resumableStream) deliver(ctx context.Context, message any, last bool) 
 		return
 	}
 
+	// Hold the session lifecycle lock across the termination check and the
+	// store. DELETE ends the session lifetime and then purges the event store;
+	// a store that starts after that purge would put the deleted session back.
+	if st.session != nil {
+		st.session.lifecycleMu.Lock()
+	}
 	st.mu.Lock()
-	if st.closed {
+	if st.closed || sessionEventsClosed(st.session) {
+		st.closed = true
+		st.postW = nil
+		st.retireIfDoneLocked()
+		st.server.resumableStreams.Delete(st.id)
 		st.mu.Unlock()
+		if st.session != nil {
+			st.session.lifecycleMu.Unlock()
+		}
 		return
 	}
 	eventID, err := st.server.eventStore.StoreEvent(ctx, st.sessionID, st.id, data)
@@ -115,6 +145,9 @@ func (st *resumableStream) deliver(ctx context.Context, message any, last bool) 
 		st.retireIfDoneLocked()
 	}
 	st.mu.Unlock()
+	if st.session != nil {
+		st.session.lifecycleMu.Unlock()
+	}
 
 	switch {
 	case conn != nil:
@@ -317,6 +350,7 @@ func (s *StreamableHTTPServer) ensureListeningStream(sessionID string, session *
 		server:    s,
 		sessionID: sessionID,
 		id:        uuid.NewString(),
+		session:   session,
 	}
 	actual, loaded := s.listeningStreams.LoadOrStore(sessionID, st)
 	if loaded {
@@ -538,6 +572,16 @@ func (s *StreamableHTTPServer) startConnHeartbeat(ctx context.Context, st *resum
 // the session's events from the store, so none of its event IDs can be
 // resumed from. Any connection still attached to one of its streams is closed.
 func (s *StreamableHTTPServer) cleanupResumableState(ctx context.Context, sessionID string) {
+	// Serialize with deliver: a late POST may be recording the session's first
+	// event while this cleanup runs. lifecycleMu is the same lock delivery
+	// takes before StoreEvent. cleanupSessionState has already ended the
+	// session lifetime, which is the signal delivery uses.
+	if v, ok := s.activeSessions.Load(sessionID); ok {
+		if session, ok := v.(*streamableHttpSession); ok {
+			session.lifecycleMu.Lock()
+			defer session.lifecycleMu.Unlock()
+		}
+	}
 	if stop, ok := s.listeningPumpStops.LoadAndDelete(sessionID); ok {
 		close(stop.(chan struct{}))
 	}
