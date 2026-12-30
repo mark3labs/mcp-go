@@ -2795,10 +2795,12 @@ func TestOAuthHandler_GetServerMetadata_CanceledDiscoveryIsRetried(t *testing.T)
 		name         string
 		cancelAt     string
 		rootDocument bool
+		noHostPath   bool
 		wantEndpoint string
 	}{
 		{name: "root lookup", cancelAt: rootPRM, wantEndpoint: "/host-authorize"},
 		{name: "host's own authorization server metadata", cancelAt: hostAS, wantEndpoint: "/host-authorize"},
+		{name: "host's own authorization server metadata at the root", cancelAt: rootAS, noHostPath: true, wantEndpoint: "/as-authorize"},
 		{name: "metadata of the authorization server the root names", cancelAt: rootAS, rootDocument: true, wantEndpoint: "/as-authorize"},
 	}
 
@@ -2828,7 +2830,7 @@ func TestOAuthHandler_GetServerMetadata_CanceledDiscoveryIsRetried(t *testing.T)
 						Resource:             server.URL,
 						AuthorizationServers: []string{server.URL},
 					})
-				case r.URL.Path == hostAS:
+				case r.URL.Path == hostAS && !tt.noHostPath:
 					_ = json.NewEncoder(w).Encode(metadataFor(server.URL+"/mcp", "/host-authorize"))
 				case r.URL.Path == rootAS:
 					_ = json.NewEncoder(w).Encode(metadataFor(server.URL, "/as-authorize"))

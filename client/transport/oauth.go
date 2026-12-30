@@ -1096,7 +1096,7 @@ func (h *OAuthHandler) fetchServerMetadata(ctx context.Context) (metadataDiscove
 		// the path of the MCP endpoint first, then the one at the root.
 		rootResource := h.fetchRootProtectedResource(ctx, baseURL, protectedResourceURL)
 		if rootResource == nil {
-			for _, u := range authorizationServerMetadataURLs(baseURL) {
+			for _, u := range hostMetadataURLs(baseURL) {
 				// Intermediate fetch errors are intentionally discarded so the caller
 				// can fall through to the next candidate URL, mirroring the prior
 				// behavior where metadataFetchErr was cleared on the first success.
@@ -1495,6 +1495,21 @@ func authorizationServerMetadataURLs(issuerURL string) []string {
 	u.Path = "/" + originalPath + "/.well-known/openid-configuration"
 	urls = append(urls, u.String())
 	return urls
+}
+
+// hostMetadataURLs returns the discovery URLs to try when an MCP server has no
+// protected resource metadata, which makes its own host the authorization
+// server. The URLs for the path of the MCP endpoint come first, then those at
+// the root: protocol version 2025-03-26 discards the path of the MCP server
+// URL to find the metadata.
+func hostMetadataURLs(baseURL string) []string {
+	urls := authorizationServerMetadataURLs(baseURL)
+	u, err := url.Parse(baseURL)
+	if err != nil || strings.Trim(u.Path, "/") == "" {
+		return urls
+	}
+	root := (&url.URL{Scheme: u.Scheme, Host: u.Host}).String()
+	return append(urls, authorizationServerMetadataURLs(root)...)
 }
 
 // extractBaseURL extracts the base URL from the first request
