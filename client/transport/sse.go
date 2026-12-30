@@ -757,7 +757,8 @@ func (c *SSE) SendRequest(
 
 	if err != nil {
 		deleteResponseChan()
-		if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusAccepted {
+		if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusAccepted ||
+			resp.StatusCode == http.StatusNoContent {
 			if response, ok := deliveredBeforeStreamEnd(); ok {
 				return response, nil
 			}
