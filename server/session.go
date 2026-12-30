@@ -162,11 +162,38 @@ func ClientSessionFromContext(ctx context.Context) ClientSession {
 }
 
 // WithContext sets the current client session and returns the provided context
+type sessionRegistrationTokenKey struct{}
+
+type sessionTokenBinding struct {
+	sessionID string
+	token     uint64
+}
+
+func sessionTokenFromContext(ctx context.Context, sessionID string) (uint64, bool) {
+	if binding, ok := ctx.Value(sessionRegistrationTokenKey{}).(sessionTokenBinding); ok &&
+		binding.sessionID == sessionID && binding.token != 0 {
+		return binding.token, true
+	}
+	return 0, false
+}
+
 func (s *MCPServer) WithContext(
 	ctx context.Context,
 	session ClientSession,
 ) context.Context {
-	return context.WithValue(ctx, clientSessionKey{}, session)
+	ctx = context.WithValue(ctx, clientSessionKey{}, session)
+	if session != nil {
+		if sessionID := session.SessionID(); sessionID != "" {
+			s.sessionRegMu.RLock()
+			token := s.sessionTokens[sessionID]
+			s.sessionRegMu.RUnlock()
+			ctx = context.WithValue(ctx, sessionRegistrationTokenKey{}, sessionTokenBinding{
+				sessionID: sessionID,
+				token:     token,
+			})
+		}
+	}
+	return ctx
 }
 
 // RegisterSession saves session that should be notified in case if some server attributes changed.

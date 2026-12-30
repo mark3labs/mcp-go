@@ -3162,9 +3162,13 @@ func (s *MCPServer) createTask(ctx context.Context, taskID string, toolName stri
 		done:      make(chan struct{}),
 	}
 	if entry.sessionID != "" {
-		s.sessionRegMu.RLock()
-		entry.sessionToken = s.sessionTokens[entry.sessionID]
-		s.sessionRegMu.RUnlock()
+		if token, ok := sessionTokenFromContext(ctx, entry.sessionID); ok {
+			entry.sessionToken = token
+		} else {
+			s.sessionRegMu.RLock()
+			entry.sessionToken = s.sessionTokens[entry.sessionID]
+			s.sessionRegMu.RUnlock()
+		}
 	}
 
 	// Single critical section for check + increment + insert

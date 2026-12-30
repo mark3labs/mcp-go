@@ -225,4 +225,63 @@ func TestTaskStatusNotification_SessionRegistrationIsolation(t *testing.T) {
 		case <-time.After(50 * time.Millisecond):
 		}
 	})
+
+	t.Run("nested HandleMessage from expired stdio context does not notify replacement listener", func(t *testing.T) {
+		srv := NewMCPServer("test", "1.0.0", WithTaskCapabilities(true, true, true))
+		srv.AddTaskTool(
+			mcp.NewTool("nested_slow", mcp.WithDescription("slow task")),
+			func(_ context.Context, _ mcp.CallToolRequest) (*mcp.CreateTaskResult, error) {
+				t.Error("expired nested task handler should not execute")
+				return &mcp.CreateTaskResult{}, nil
+			},
+		)
+
+		const sessionID = "stdio"
+		oldSession := NewInProcessSession(sessionID, nil)
+		oldSession.Initialize()
+		require.NoError(t, srv.RegisterSession(t.Context(), oldSession))
+
+		lifetimeCtx, cancelLifetime := context.WithCancel(context.Background())
+		oldCtx := withTaskLifetime(srv.WithContext(t.Context(), oldSession), lifetimeCtx)
+
+		// End the old listener and register a replacement session under the same ID.
+		cancelLifetime()
+		srv.UnregisterSession(t.Context(), sessionID)
+
+		newSession := NewInProcessSession(sessionID, nil)
+		newSession.Initialize()
+		require.NoError(t, srv.RegisterSession(t.Context(), newSession))
+
+		nestedReq := []byte(`{
+			"jsonrpc": "2.0",
+			"id": 1,
+			"method": "tools/call",
+			"params": {
+				"name": "nested_slow",
+				"arguments": {},
+				"task": {}
+			}
+		}`)
+		_ = srv.HandleMessage(oldCtx, nestedReq)
+
+		select {
+		case notif := <-newSession.ClientNotifications():
+			t.Fatalf("replacement listener received cancellation status from old stdio context: %+v", notif)
+		case <-time.After(80 * time.Millisecond):
+		}
+
+		// Control: a task started under the replacement session still delivers its status.
+		newCtx := srv.WithContext(t.Context(), newSession)
+		newEntry, err := srv.createTask(newCtx, "replacement-task", "nested_slow", nil, nil)
+		require.NoError(t, err)
+		srv.completeTask(newEntry, mcp.NewToolResultText("ok"), nil)
+
+		select {
+		case notif := <-newSession.ClientNotifications():
+			assert.Equal(t, mcp.MethodNotificationTasksStatus, notif.Method)
+			assert.Equal(t, "replacement-task", notif.Params.AdditionalFields["taskId"])
+		case <-time.After(1 * time.Second):
+			t.Fatal("replacement listener did not receive its own task status notification")
+		}
+	})
 }
