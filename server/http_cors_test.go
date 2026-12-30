@@ -168,6 +168,13 @@ func TestStreamableHTTP_CORS_DefaultAllowedHeadersCoverMCPHeaders(t *testing.T) 
 			name:           "2026-07-28 request",
 			requestHeaders: []string{"content-type", "mcp-method", "mcp-name", "mcp-protocol-version"},
 		},
+		{
+			name: "2026-07-28 tool call with x-mcp-header parameters",
+			requestHeaders: []string{
+				"content-type", "mcp-method", "mcp-name", "mcp-param-region", "mcp-param-tenant-id",
+				"mcp-protocol-version",
+			},
+		},
 	}
 
 	for _, tt := range tests {
@@ -191,6 +198,60 @@ func TestStreamableHTTP_CORS_DefaultAllowedHeadersCoverMCPHeaders(t *testing.T) 
 			for _, h := range tt.requestHeaders {
 				assert.True(t, allowed[h], "preflight does not allow %q", h)
 			}
+		})
+	}
+}
+
+func TestCORSConfig_PreflightParamHeaders(t *testing.T) {
+	t.Parallel()
+
+	const defaults = "Content-Type, Mcp-Session-Id, Mcp-Protocol-Version, Mcp-Method, Mcp-Name, " +
+		"Last-Event-ID, Authorization"
+
+	tests := []struct {
+		name           string
+		allowedHeaders []string
+		requestHeaders []string
+		want           string
+		wantVary       []string
+	}{
+		{
+			name:     "no requested headers",
+			want:     defaults,
+			wantVary: []string{"Origin", "Access-Control-Request-Headers"},
+		},
+		{
+			name:           "only param headers are added to the defaults",
+			requestHeaders: []string{"mcp-param-region, x-other,mcp-param-", "Mcp-Param-Tenant"},
+			want:           defaults + ", mcp-param-region, Mcp-Param-Tenant",
+			wantVary:       []string{"Origin", "Access-Control-Request-Headers"},
+		},
+		{
+			name:           "configured headers are used as given",
+			allowedHeaders: []string{"Content-Type"},
+			requestHeaders: []string{"mcp-param-region"},
+			want:           "Content-Type",
+			wantVary:       []string{"Origin"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			config := &CORSConfig{
+				AllowedOrigins: []string{"https://example.com"},
+				AllowedHeaders: tt.allowedHeaders,
+			}
+			req := httptest.NewRequest(http.MethodOptions, "/mcp", nil)
+			req.Header.Set("Origin", "https://example.com")
+			req.Header.Set("Access-Control-Request-Method", http.MethodPost)
+			req.Header["Access-Control-Request-Headers"] = tt.requestHeaders
+			rec := httptest.NewRecorder()
+
+			require.True(t, config.handlePreflight(rec, req))
+			assert.Equal(t, tt.want, rec.Header().Get("Access-Control-Allow-Headers"))
+			assert.Equal(t, tt.wantVary, rec.Header().Values("Vary"))
 		})
 	}
 }
