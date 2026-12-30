@@ -386,6 +386,7 @@ type OAuthHandler struct {
 	// during HTTP I/O. Publication may hold credentialsMu during TokenStore I/O.
 	credentialsMu      sync.Mutex
 	credentialsVersion uint64
+	tokenVersion       uint64 // increments whenever saveBoundToken saves a token
 	credentialsDCR     bool
 	registrationName   string
 	registering        *registrationFlight
@@ -573,7 +574,7 @@ func (h *OAuthHandler) refreshToken(ctx context.Context, refreshToken, issuer st
 	data.Set("grant_type", "refresh_token")
 	data.Set("refresh_token", refreshToken)
 	// RFC 8707: Include resource parameter on refresh requests
-	if resourceURL := h.getResourceURL(); resourceURL != "" {
+	if resourceURL := credentials.resourceURL; resourceURL != "" {
 		data.Set("resource", resourceURL)
 	}
 
@@ -1789,7 +1790,7 @@ func (h *OAuthHandler) processAuthorizationResponse(ctx context.Context, code, s
 	if transaction == nil {
 		// Preserve state-only reconstruction for the legacy response API.
 		transaction = &AuthorizationTransaction{
-			metadata: *metadata, resourceURL: h.getResourceURL(),
+			metadata: *metadata, resourceURL: credentials.resourceURL,
 			clientID: credentials.id, clientSecret: credentials.secret,
 			redirectURI: h.config.RedirectURI, pkceEnabled: h.config.PKCEEnabled,
 			authMethod: h.tokenEndpointAuthMethod(metadata, credentials),

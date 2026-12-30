@@ -8,7 +8,9 @@ import (
 
 type credentialSnapshot struct {
 	id, secret, method string
+	resourceURL        string // of the discovery the credentials were bound to
 	version            uint64
+	tokenVersion       uint64
 }
 
 type registrationFlight struct {
@@ -55,6 +57,7 @@ func (h *OAuthHandler) boundCredentials(metadata *AuthServerMetadata) (credentia
 	return credentialSnapshot{
 		id: h.config.ClientID, secret: h.config.ClientSecret,
 		method: h.authMethodLocked(), version: h.credentialsVersion,
+		resourceURL: h.getResourceURL(), tokenVersion: h.tokenVersion,
 	}, nil
 }
 
@@ -134,12 +137,29 @@ func (h *OAuthHandler) checkKnownTokenIssuer(token *Token) error {
 	return nil
 }
 
+// issuerCurrent reports whether issuer is still the authorization server found
+// last. Unlike metadataCurrent, it holds while a reset, such as the one after a
+// 401 response, awaits the next discovery.
+func (h *OAuthHandler) issuerCurrent(issuer string) bool {
+	h.metadataMu.Lock()
+	defer h.metadataMu.Unlock()
+	return h.knownIssuer == issuer
+}
+
 func (h *OAuthHandler) saveBoundToken(ctx context.Context, metadata *AuthServerMetadata, credentials credentialSnapshot, token *Token) error {
 	h.credentialsMu.Lock()
 	defer h.credentialsMu.Unlock()
-	if h.credentialsVersion != credentials.version || !h.metadataCurrent(metadata) {
+	if h.credentialsVersion != credentials.version || !h.issuerCurrent(metadata.Issuer) {
+		return serverChanged()
+	}
+	// After a reset, a token saved meanwhile, such as that of a new login, wins.
+	if h.tokenVersion != credentials.tokenVersion && !h.metadataCurrent(metadata) {
 		return serverChanged()
 	}
 	token.Issuer = metadata.Issuer
-	return h.config.TokenStore.SaveToken(ctx, token)
+	if err := h.config.TokenStore.SaveToken(ctx, token); err != nil {
+		return err
+	}
+	h.tokenVersion++
+	return nil
 }

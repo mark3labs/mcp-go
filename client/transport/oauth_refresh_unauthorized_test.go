@@ -1,0 +1,208 @@
+package transport
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/mark3labs/mcp-go/mcp"
+)
+
+// TestOAuth_UnauthorizedResponseKeepsRefreshedToken covers a request that is
+// refused while another one refreshes the token. Its 401 resets discovery,
+// which must not discard the token that the refresh got from the same
+// authorization server: the single-use refresh token is already spent.
+func TestOAuth_UnauthorizedResponseKeepsRefreshedToken(t *testing.T) {
+	type sender interface {
+		SendNotification(ctx context.Context, notification mcp.JSONRPCNotification) error
+		Close() error
+	}
+	tests := []struct {
+		name    string
+		connect func(t *testing.T, url string, config OAuthConfig) sender
+	}{
+		{"streamable HTTP", func(t *testing.T, url string, config OAuthConfig) sender {
+			client, err := NewStreamableHTTP(url, WithHTTPOAuth(config))
+			require.NoError(t, err)
+			require.NoError(t, client.Start(t.Context()))
+			return client
+		}},
+		{"SSE", func(t *testing.T, url string, config OAuthConfig) sender {
+			client, err := NewSSE(url, WithOAuth(config))
+			require.NoError(t, err)
+			require.NoError(t, client.Start(t.Context()))
+			return client
+		}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+
+			oldRequest, answerOld := make(chan struct{}, 1), make(chan struct{})
+			refreshing, answerRefresh := make(chan struct{}, 1), make(chan struct{})
+			await := func(c <-chan struct{}) {
+				select {
+				case <-c:
+				case <-ctx.Done():
+				}
+			}
+
+			issue := singleUseTokens(0)
+			authServer := newRefreshServer(t, func(w http.ResponseWriter, refreshToken string) {
+				refreshing <- struct{}{}
+				await(answerRefresh)
+				issue(w, refreshToken)
+			})
+
+			const metadataPath = "/.well-known/oauth-protected-resource/mcp"
+			var server *httptest.Server
+			server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.URL.Path == metadataPath:
+					assert.NoError(t, json.NewEncoder(w).Encode(map[string]any{
+						"resource":              server.URL + "/mcp",
+						"authorization_servers": []string{authServer.URL},
+					}))
+				case r.Method == http.MethodGet:
+					w.Header().Set("Content-Type", "text/event-stream")
+					fmt.Fprint(w, "event: endpoint\ndata: /mcp\n\n")
+					assert.NoError(t, http.NewResponseController(w).Flush())
+					<-r.Context().Done()
+				case r.Header.Get("Authorization") == "Bearer new-access":
+					w.WriteHeader(http.StatusAccepted)
+				default:
+					oldRequest <- struct{}{}
+					await(answerOld)
+					w.Header().Set("WWW-Authenticate", `Bearer error="invalid_token", resource_metadata="`+server.URL+metadataPath+`"`)
+					w.WriteHeader(http.StatusUnauthorized)
+				}
+			}))
+			defer server.Close()
+
+			store := NewMemoryTokenStore()
+			token := Token{
+				Issuer: authServer.URL, AccessToken: "old-access", TokenType: "Bearer",
+				RefreshToken: "single-use", ExpiresAt: time.Now().Add(time.Hour),
+			}
+			require.NoError(t, store.SaveToken(ctx, &token))
+			client := tt.connect(t, server.URL+"/mcp", OAuthConfig{ClientID: "client", TokenStore: store})
+			defer client.Close()
+			send := func() <-chan error {
+				done := make(chan error, 1)
+				go func() {
+					done <- client.SendNotification(ctx, mcp.JSONRPCNotification{
+						JSONRPC:      mcp.JSONRPC_VERSION,
+						Notification: mcp.Notification{Method: "notifications/test"},
+					})
+				}()
+				return done
+			}
+
+			oldDone := send()
+			await(oldRequest)
+			expiring := token
+			expiring.ExpiresAt = time.Now().Add(-time.Second)
+			require.NoError(t, store.SaveToken(ctx, &expiring))
+			newDone := send()
+			await(refreshing)
+
+			close(answerOld)
+			require.ErrorIs(t, <-oldDone, ErrOAuthAuthorizationRequired)
+			close(answerRefresh)
+			require.NoError(t, <-newDone)
+
+			saved, err := store.GetToken(ctx)
+			require.NoError(t, err)
+			assert.Equal(t, "new-access", saved.AccessToken)
+			assert.Equal(t, "next-single-use", saved.RefreshToken)
+			assert.Equal(t, authServer.URL, saved.Issuer)
+			require.NoError(t, <-send(), "the new token stays usable")
+			assert.EqualValues(t, 1, authServer.refreshes.Load())
+		})
+	}
+}
+
+// The code exchange of a login keeps its token in the same way.
+func TestOAuth_DiscoveryResetKeepsExchangedToken(t *testing.T) {
+	server := newBindingServer(t, "a", "")
+	prm, _ := bindingResource(t, server, server)
+	h := NewOAuthHandler(OAuthConfig{RedirectURI: prm + "/callback", ProtectedResourceMetadataURL: prm})
+	require.NoError(t, h.RegisterClient(t.Context(), "name"))
+	_, err := h.GetAuthorizationURL(t.Context(), "state", "")
+	require.NoError(t, err)
+
+	gate := make(chan struct{})
+	server.tokenGate, server.entered = gate, make(chan struct{}, 1)
+	done := make(chan error, 1)
+	go func() { done <- h.ProcessAuthorizationResponse(t.Context(), "code", "state", "") }()
+	select {
+	case <-server.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("code exchange was not sent")
+	}
+	h.SetProtectedResourceMetadataURL(prm)
+	close(gate)
+
+	require.NoError(t, <-done)
+	header, err := h.GetAuthorizationHeader(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, "Bearer a-access", header)
+}
+
+// A login that finishes while a refresh is in flight keeps its token when
+// discovery was reset meanwhile.
+func TestOAuth_DiscoveryResetKeepsNewerLogin(t *testing.T) {
+	server := newBindingServer(t, "a", "")
+	prm, _ := bindingResource(t, server, server)
+	h := NewOAuthHandler(OAuthConfig{ClientID: "client", RedirectURI: prm + "/callback", ProtectedResourceMetadataURL: prm})
+	require.NoError(t, h.config.TokenStore.SaveToken(t.Context(), &Token{Issuer: server.URL, RefreshToken: "old"}))
+
+	gate := make(chan struct{})
+	server.tokenGate, server.entered = gate, make(chan struct{}, 1)
+	done := make(chan error, 1)
+	go func() { _, err := h.RefreshToken(t.Context(), "old"); done <- err }()
+	select {
+	case <-server.entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("refresh was not sent")
+	}
+	h.SetProtectedResourceMetadataURL(prm)
+	metadata, err := h.getServerMetadata(t.Context())
+	require.NoError(t, err)
+	credentials, err := h.boundCredentials(metadata)
+	require.NoError(t, err)
+	require.NoError(t, h.saveBoundToken(t.Context(), metadata, credentials, &Token{AccessToken: "login"}))
+	close(gate)
+
+	require.ErrorIs(t, <-done, ErrAuthorizationServerChanged)
+	token, err := h.config.TokenStore.GetToken(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, "login", token.AccessToken)
+}
+
+// A reset clears the resource URL. A token request about to be sent must not
+// lose its resource parameter, since its token is now kept.
+func TestOAuth_DiscoveryResetKeepsBoundResource(t *testing.T) {
+	server := newBindingServer(t, "a", "")
+	prm, _ := bindingResource(t, server, server)
+	h := NewOAuthHandler(OAuthConfig{ClientID: "client", RedirectURI: prm + "/callback", ProtectedResourceMetadataURL: prm})
+	metadata, err := h.getServerMetadata(t.Context())
+	require.NoError(t, err)
+	resource := h.getResourceURL()
+	require.NotEmpty(t, resource)
+
+	credentials, err := h.boundCredentials(metadata)
+	require.NoError(t, err)
+	h.SetProtectedResourceMetadataURL(prm)
+	assert.Empty(t, h.getResourceURL())
+	assert.Equal(t, resource, credentials.resourceURL)
+}
