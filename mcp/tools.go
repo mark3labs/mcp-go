@@ -385,6 +385,10 @@ func (r CallToolRequest) GetFloat(key string, defaultValue float64) float64 {
 			return v
 		case int:
 			return float64(v)
+		case json.Number:
+			if f, err := v.Float64(); err == nil {
+				return f
+			}
 		case string:
 			if f, err := strconv.ParseFloat(v, 64); err == nil {
 				return f
@@ -403,6 +407,12 @@ func (r CallToolRequest) RequireFloat(key string) (float64, error) {
 			return v, nil
 		case int:
 			return float64(v), nil
+		case json.Number:
+			if f, err := v.Float64(); err == nil {
+				return f, nil
+			}
+			return 0, fmt.Errorf("argument %q cannot be converted to float64", key)
+
 		case string:
 			if f, err := strconv.ParseFloat(v, 64); err == nil {
 				return f, nil
@@ -599,6 +609,10 @@ func (r CallToolRequest) GetFloatSlice(key string, defaultValue []float64) []flo
 					result = append(result, num)
 				case int:
 					result = append(result, float64(num))
+				case json.Number:
+					if f, err := num.Float64(); err == nil {
+						result = append(result, f)
+					}
 				case string:
 					if f, err := strconv.ParseFloat(num, 64); err == nil {
 						result = append(result, f)
@@ -626,6 +640,12 @@ func (r CallToolRequest) RequireFloatSlice(key string) ([]float64, error) {
 					result = append(result, num)
 				case int:
 					result = append(result, float64(num))
+				case json.Number:
+					if f, err := num.Float64(); err == nil {
+						result = append(result, f)
+					} else {
+						return nil, fmt.Errorf("item %d in argument %q cannot be converted to float64", i, key)
+					}
 				case string:
 					if f, err := strconv.ParseFloat(num, 64); err == nil {
 						result = append(result, f)
