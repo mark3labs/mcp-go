@@ -1331,13 +1331,17 @@ func (s *MCPServer) ListTools() map[string]*ServerTool {
 	return toolsCopy
 }
 
-// DeleteTools removes tools from the server
+// DeleteTools removes regular and task tools from the server by name.
+// Tasks already created by these tools continue to run.
 func (s *MCPServer) DeleteTools(names ...string) {
 	s.toolsMu.Lock()
 	var exists bool
 	for _, name := range names {
-		if _, ok := s.tools[name]; ok {
+		_, regular := s.tools[name]
+		_, task := s.taskTools[name]
+		if regular || task {
 			delete(s.tools, name)
+			delete(s.taskTools, name)
 			s.toolNames = nil
 			delete(s.toolHeaderBindings, name)
 			exists = true
