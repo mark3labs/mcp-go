@@ -55,6 +55,13 @@ type StdioServer struct {
 	writeMu        sync.Mutex // Protects concurrent writes
 	listenMu       sync.Mutex
 	listening      bool
+	// incoming holds the client's notifications for incomingWorker. The read
+	// loop only queues them: a handler may send the client a request, and the
+	// read loop has to stay free to receive the response.
+	incoming chan *incomingNotification
+	// lastIncoming is closed once the notification queued last has been
+	// handled. Only the read loop uses it.
+	lastIncoming <-chan struct{}
 	// notifyFlush lets a response wait until the notifications queued before
 	// it have been written. It is set for the duration of each Listen.
 	notifyFlush atomic.Pointer[notificationFlusher]
@@ -92,6 +99,17 @@ type toolCallWork struct {
 	message json.RawMessage
 	writer  io.Writer
 	finish  func()
+	after   <-chan struct{} // closed once earlier notifications are handled
+}
+
+// incomingNotificationQueueSize bounds the notifications waiting for a
+// handler. The read loop waits for room while the queue is full.
+const incomingNotificationQueueSize = 100
+
+// incomingNotification represents a queued notification from the client
+type incomingNotification struct {
+	message json.RawMessage
+	handled chan struct{}
 }
 
 // StdioOption defines a function type for configuring StdioServer
@@ -619,9 +637,26 @@ func (s *StdioServer) toolCallWorker() {
 	defer s.workerWg.Done()
 
 	for work := range s.toolCallQueue {
-		if err := s.handleRequest(work.ctx, work.id, work.message, work.writer, work.finish); err != nil {
+		if err := s.handleRequest(work.ctx, work.id, work.message, work.writer, work.finish, work.after); err != nil {
 			s.errLogger.Printf("Error writing tool response: %v", err)
 		}
+	}
+}
+
+// incomingWorker handles the client's notifications one at a time, in the
+// order they arrived, until Listen closes the queue. Those still queued when
+// ctx is cancelled are dropped, like input that was not read yet.
+func (s *StdioServer) incomingWorker(ctx context.Context, writer io.Writer) {
+	for notification := range s.incoming {
+		if ctx.Err() == nil {
+			// Only an invalid notification gets a response.
+			if response := s.handleMessage(ctx, nil, notification.message, nil); response != nil {
+				if err := s.writeResponse(response, writer); err != nil {
+					s.errLogger.Printf("Error writing notification error: %v", err)
+				}
+			}
+		}
+		close(notification.handled)
 	}
 }
 
@@ -742,6 +777,12 @@ func (s *StdioServer) Listen(
 		go s.toolCallWorker()
 	}
 
+	// Start handling the client's notifications
+	s.incoming = make(chan *incomingNotification, incomingNotificationQueueSize)
+	s.lastIncoming = nil
+	var incomingWg sync.WaitGroup
+	incomingWg.Go(func() { s.incomingWorker(ctx, stdout) })
+
 	// Start notification handler
 	flusher := &notificationFlusher{
 		requests: make(chan chan struct{}),
@@ -755,6 +796,10 @@ func (s *StdioServer) Listen(
 
 	// Shutdown workers gracefully
 	stdioSessionInstance.markStopped(writeGen)
+	// Notifications read before the input ended are still handled, with a
+	// context that is not cancelled yet.
+	close(s.incoming)
+	incomingWg.Wait()
 	cancelRequests()
 	close(s.toolCallQueue)
 	s.workerWg.Wait()
@@ -842,6 +887,7 @@ func (s *StdioServer) processMessage(
 				message: rawMessage,
 				writer:  writer,
 				finish:  finish,
+				after:   s.lastIncoming,
 			}:
 				return nil
 			case <-ctx.Done():
@@ -870,15 +916,29 @@ func (s *StdioServer) processMessage(
 
 		// A blocking handler such as subscriptions/listen must not stall
 		// the read loop.
+		after := s.lastIncoming
 		s.requestWg.Go(func() {
-			if err := s.handleRequest(reqCtx, id, rawMessage, writer, finish); err != nil {
+			if err := s.handleRequest(reqCtx, id, rawMessage, writer, finish, after); err != nil {
 				s.errLogger.Printf("Error writing request response: %v", err)
 			}
 		})
 		return nil
 	}
 
-	// Notifications carry no response and must not queue behind a request.
+	// Notifications carry no response and must not queue behind a request. A
+	// cancellation is handled right here, so it does not queue behind another
+	// notification either.
+	if parsed && baseMessage.Method != "" && baseMessage.Method != string(mcp.MethodNotificationCancelled) {
+		notification := &incomingNotification{message: rawMessage, handled: make(chan struct{})}
+		select {
+		case s.incoming <- notification:
+			s.lastIncoming = notification.handled
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+
 	response := s.handleMessage(ctx, baseMessage.ID.Value(), rawMessage, nil)
 
 	// Only write response if there is one (not for notifications)
@@ -911,7 +971,15 @@ func (s *StdioServer) handleMessage(ctx context.Context, id any, rawMessage json
 
 // handleRequest serves one JSON-RPC request and writes its response. id is the
 // request's JSON-RPC id, so a recovered panic stays correlatable by the client.
-func (s *StdioServer) handleRequest(ctx context.Context, id any, rawMessage json.RawMessage, writer io.Writer, finish func()) error {
+// after, when not nil, is closed once the notifications that arrived before the
+// request are handled; the request waits for it, so it sees their effects.
+func (s *StdioServer) handleRequest(ctx context.Context, id any, rawMessage json.RawMessage, writer io.Writer, finish func(), after <-chan struct{}) error {
+	if after != nil {
+		select {
+		case <-after:
+		case <-ctx.Done():
+		}
+	}
 	response := s.handleMessage(ctx, id, rawMessage, finish)
 	if response == nil {
 		return nil
