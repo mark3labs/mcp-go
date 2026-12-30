@@ -56,6 +56,9 @@ type CallToolResult struct {
 	//
 	// If not set, this is assumed to be false (the call was successful).
 	IsError bool `json:"isError,omitempty"`
+	// Task holds the task metadata when the server returns a CreateTaskResult.
+	// In that case the tool output is still pending.
+	Task *Task `json:"task,omitempty"`
 }
 
 // CallToolRequest is used by the client to invoke a tool provided by the server.
@@ -722,6 +725,10 @@ func structuredContentForMarshal(structured any, raw json.RawMessage) (any, bool
 
 // MarshalJSON implements custom JSON marshaling for CallToolResult
 func (r CallToolResult) MarshalJSON() ([]byte, error) {
+	if r.Task != nil {
+		return json.Marshal(CreateTaskResult{Result: r.Result, Task: *r.Task})
+	}
+
 	m := make(map[string]any)
 
 	// Marshal Meta if present
@@ -772,6 +779,7 @@ func (r *CallToolResult) UnmarshalJSON(data []byte) error {
 		Content           []json.RawMessage `json:"content"`
 		StructuredContent json.RawMessage   `json:"structuredContent,omitempty"`
 		IsError           bool              `json:"isError,omitempty"`
+		Task              json.RawMessage   `json:"task,omitempty"`
 		InputRequests     InputRequests     `json:"inputRequests,omitempty"`
 		RequestState      string            `json:"requestState,omitempty"`
 	}
@@ -786,6 +794,17 @@ func (r *CallToolResult) UnmarshalJSON(data []byte) error {
 	r.IsError = raw.IsError
 	r.InputRequests = raw.InputRequests
 	r.RequestState = raw.RequestState
+
+	r.Task = nil
+	if raw.Task != nil && raw.Content == nil && raw.StructuredContent == nil && !raw.IsError && raw.ResultType.IsComplete() {
+		var task Task
+		if err := json.Unmarshal(raw.Task, &task); err != nil {
+			return fmt.Errorf("invalid task: %w", err)
+		}
+		if task.TaskId != "" {
+			r.Task = &task
+		}
+	}
 
 	r.Content = nil
 	if raw.Content != nil {
