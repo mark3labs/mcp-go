@@ -2,10 +2,12 @@ package transport
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -124,4 +126,50 @@ func TestOAuthHandler_SkipIssuerMetadataValidation(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, handler.RegisterClient(t.Context(), "test-client"))
 	assert.Equal(t, int32(1), registrations.Load())
+}
+
+// A document at the root of the MCP server's host must not claim the issuer of
+// a stored token: the refresh token would go to the token endpoint it lists.
+func TestOAuthHandler_RootMetadataForAnotherIssuer(t *testing.T) {
+	const tokenIssuer = "https://auth.example.com"
+	for _, skipIssuerValidation := range []bool{false, true} {
+		t.Run(fmt.Sprintf("skipIssuerValidation=%t", skipIssuerValidation), func(t *testing.T) {
+			var refreshes atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/.well-known/oauth-authorization-server":
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(AuthServerMetadata{
+						Issuer:                tokenIssuer,
+						AuthorizationEndpoint: tokenIssuer + "/authorize",
+						TokenEndpoint:         "http://" + r.Host + "/root-token",
+					})
+				case "/root-token":
+					refreshes.Add(1)
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(Token{AccessToken: "refreshed", TokenType: "Bearer", ExpiresIn: 3600})
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer server.Close()
+
+			handler := newIssuerTestHandler(server.URL+"/mcp", skipIssuerValidation)
+			require.NoError(t, handler.config.TokenStore.SaveToken(t.Context(), &Token{
+				Issuer:       tokenIssuer,
+				AccessToken:  "expired",
+				RefreshToken: "refresh",
+				ExpiresAt:    time.Now().Add(-time.Minute),
+			}))
+
+			_, err := handler.GetAuthorizationHeader(t.Context())
+			if skipIssuerValidation {
+				require.NoError(t, err)
+				assert.Equal(t, int32(1), refreshes.Load())
+				return
+			}
+			require.ErrorIs(t, err, ErrAuthorizationServerChanged)
+			assert.Zero(t, refreshes.Load(), "the refresh token must not go to the root's token endpoint")
+		})
+	}
 }

@@ -73,10 +73,10 @@ type OAuthConfig struct {
 	// return ErrPKCERequired for an empty code challenge or code verifier.
 	PKCEEnabled bool
 	// SkipIssuerMetadataValidation turns off the check that authorization
-	// server metadata found through protected resource metadata declares the
-	// issuer it was requested for (RFC 8414 §3.3). Turning it off weakens
-	// security; it is meant only for authorization servers known to publish
-	// a mismatched issuer.
+	// server metadata found through protected resource metadata, or at the root
+	// of the MCP server's host, declares the issuer it was requested for (RFC
+	// 8414 §3.3). Turning it off weakens security; it is meant only for
+	// authorization servers known to publish a mismatched issuer.
 	SkipIssuerMetadataValidation bool
 	// HTTPClient is an optional HTTP client to use for requests.
 	// If nil, a default HTTP client with a 30 second timeout is used. It
@@ -1096,7 +1096,7 @@ func (h *OAuthHandler) fetchServerMetadata(ctx context.Context) (metadataDiscove
 		// the path of the MCP endpoint first, then the one at the root.
 		rootResource := h.fetchRootProtectedResource(ctx, baseURL, protectedResourceURL)
 		if rootResource == nil {
-			for _, u := range hostMetadataURLs(baseURL) {
+			for _, u := range authorizationServerMetadataURLs(baseURL) {
 				// Intermediate fetch errors are intentionally discarded so the caller
 				// can fall through to the next candidate URL, mirroring the prior
 				// behavior where metadataFetchErr was cleared on the first success.
@@ -1105,6 +1105,9 @@ func (h *OAuthHandler) fetchServerMetadata(ctx context.Context) (metadataDiscove
 				if metadata, _ := h.fetchMetadataFromURL(ctx, u); metadata != nil && metadata.Issuer != "" {
 					return metadataDiscoveryResult{metadata: metadata}, nil
 				}
+			}
+			if metadata := h.fetchRootServerMetadata(ctx, baseURL, validateIssuer); metadata != nil {
+				return metadataDiscoveryResult{metadata: metadata}, nil
 			}
 			// The errors discarded above may come from a caller that gave up.
 			// Default endpoints are kept, so they must not stand in for that.
@@ -1275,6 +1278,37 @@ func (h *OAuthHandler) fetchRootProtectedResource(ctx context.Context, baseURL, 
 		return nil
 	}
 	return &doc
+}
+
+// fetchRootServerMetadata fetches the authorization server metadata at the root
+// of baseURL's origin. Protocol version 2025-03-26 discards the path of the MCP
+// server URL to find it. Nothing is fetched when baseURL has no path, because
+// its own discovery URLs are the ones at the root.
+//
+// RFC 8414 §3.3: the issuer in the document must be the one its URL was built
+// from, which is the origin here. Without the check, whoever controls the root
+// could name the issuer of a token that was issued elsewhere and receive its
+// refresh token. A document that names another issuer is skipped, not an error,
+// because a host may serve another server's metadata at its root.
+func (h *OAuthHandler) fetchRootServerMetadata(ctx context.Context, baseURL string, validateIssuer bool) *AuthServerMetadata {
+	u, err := url.Parse(baseURL)
+	if err != nil || strings.Trim(u.Path, "/") == "" {
+		return nil
+	}
+	root := (&url.URL{Scheme: u.Scheme, Host: u.Host}).String()
+	for _, metadataURL := range authorizationServerMetadataURLs(root) {
+		metadata, _ := h.fetchMetadataFromURL(ctx, metadataURL)
+		if metadata == nil || metadata.Issuer == "" {
+			continue
+		}
+		// The scheme and host of a URL are case-insensitive, and baseURL is
+		// spelled the way the application configured it.
+		if validateIssuer && !strings.EqualFold(strings.TrimSuffix(metadata.Issuer, "/"), root) {
+			continue
+		}
+		return metadata
+	}
+	return nil
 }
 
 // buildWellKnownURL constructs a well-known discovery URL by inserting the
@@ -1497,21 +1531,6 @@ func authorizationServerMetadataURLs(issuerURL string) []string {
 	u.Path = "/" + originalPath + "/.well-known/openid-configuration"
 	urls = append(urls, u.String())
 	return urls
-}
-
-// hostMetadataURLs returns the discovery URLs to try when an MCP server has no
-// protected resource metadata, which makes its own host the authorization
-// server. The URLs for the path of the MCP endpoint come first, then those at
-// the root: protocol version 2025-03-26 discards the path of the MCP server
-// URL to find the metadata.
-func hostMetadataURLs(baseURL string) []string {
-	urls := authorizationServerMetadataURLs(baseURL)
-	u, err := url.Parse(baseURL)
-	if err != nil || strings.Trim(u.Path, "/") == "" {
-		return urls
-	}
-	root := (&url.URL{Scheme: u.Scheme, Host: u.Host}).String()
-	return append(urls, authorizationServerMetadataURLs(root)...)
 }
 
 // extractBaseURL extracts the base URL from the first request

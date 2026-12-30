@@ -132,6 +132,16 @@ func TestOAuthHandler_HostMetadataAtTheRoot(t *testing.T) {
 			wantRequested: []string{pathPRM, rootPRM, pathAS, pathOIDC, oidcPath, rootAS, rootOIDC},
 		},
 		{
+			name:     "root metadata that names another issuer is skipped",
+			endpoint: "/v1/mcp",
+			docs: map[string]string{
+				rootAS:   `{"issuer":"https://other.example.com","authorization_endpoint":"https://other.example.com/authorize"}`,
+				rootOIDC: "/oidc-authorize",
+			},
+			wantEndpoint:  "/oidc-authorize",
+			wantRequested: []string{pathPRM, rootPRM, pathAS, pathOIDC, oidcPath, rootAS, rootOIDC},
+		},
+		{
 			name:          "root answering with something other than metadata leaves the default endpoints",
 			endpoint:      "/v1/mcp",
 			docs:          map[string]string{rootAS: "<!doctype html><title>app</title>", rootOIDC: `{}`},
