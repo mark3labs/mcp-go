@@ -17,6 +17,7 @@ func TestStreamableHTTP_InitializeErrorStatus(t *testing.T) {
 
 	tests := []struct {
 		name         string
+		version      string
 		status       int
 		body         string
 		legacy       bool
@@ -25,6 +26,8 @@ func TestStreamableHTTP_InitializeErrorStatus(t *testing.T) {
 		{name: "bad request", status: http.StatusBadRequest, body: "no session", legacy: true},
 		{name: "bad request with a JSON-RPC error", status: http.StatusBadRequest, body: jsonRPCError, legacy: true},
 		{name: "not found", status: http.StatusNotFound, body: "404 page not found", legacy: true},
+		{name: "not found with a stored modern version", version: mcp.ProtocolVersion20260728, status: http.StatusNotFound, body: "404 page not found", legacy: true},
+		{name: "not found with a stored modern version and a JSON-RPC error", version: mcp.ProtocolVersion20260728, status: http.StatusNotFound, body: jsonRPCError, legacy: true},
 		{name: "method not allowed", status: http.StatusMethodNotAllowed, legacy: true},
 		{name: "forbidden", status: http.StatusForbidden, body: "Forbidden: invalid Host header"},
 		{name: "forbidden with a JSON-RPC error", status: http.StatusForbidden, body: jsonRPCError, jsonRPCError: true},
@@ -46,6 +49,9 @@ func TestStreamableHTTP_InitializeErrorStatus(t *testing.T) {
 			trans, err := NewStreamableHTTP(server.URL)
 			require.NoError(t, err)
 			defer trans.Close()
+			if tt.version != "" {
+				trans.SetProtocolVersion(tt.version)
+			}
 
 			resp, err := trans.SendRequest(t.Context(), JSONRPCRequest{
 				JSONRPC: mcp.JSONRPC_VERSION,
