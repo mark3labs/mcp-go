@@ -656,7 +656,7 @@ func (rsc *ResilientSSEClient) connect() error {
         rsc.client.Close()
     }
 
-    client, err := client.NewSSEMCPClient(rsc.baseURL,
+    c, err := client.NewSSEMCPClient(rsc.baseURL,
         transport.WithHeaders(rsc.headers),
     )
     if err != nil {
@@ -665,14 +665,27 @@ func (rsc *ResilientSSEClient) connect() error {
 
     // Register the stored handlers on the replacement client
     for _, handler := range rsc.handlers {
-        client.OnNotification(handler)
+        c.OnNotification(handler)
     }
 
-    if err := client.Initialize(rsc.ctx); err != nil {
+    // The SSE stream lives as long as this context
+    if err := c.Start(rsc.ctx); err != nil {
+        c.Close()
         return err
     }
 
-    rsc.client = client
+    initRequest := mcp.InitializeRequest{}
+    initRequest.Params.ProtocolVersion = mcp.LATEST_PROTOCOL_VERSION
+    initRequest.Params.ClientInfo = mcp.Implementation{
+        Name:    "resilient-sse-client",
+        Version: "1.0.0",
+    }
+    if _, err := c.Initialize(rsc.ctx, initRequest); err != nil {
+        c.Close()
+        return err
+    }
+
+    rsc.client = c
     return nil
 }
 
