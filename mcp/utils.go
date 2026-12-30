@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/google/uuid"
 	"github.com/spf13/cast"
 )
 
@@ -499,11 +500,22 @@ func NewListResourceTemplatesResult(
 	}
 }
 
-// NewReadResourceResult creates a new ReadResourceResult with text content
+// NewReadResourceResult creates a text result with a generated UUID URN.
+// Use NewReadResourceResultWithURI when the resource URI is known.
 func NewReadResourceResult(text string) *ReadResourceResult {
+	return NewReadResourceResultWithURI("", text)
+}
+
+// NewReadResourceResultWithURI creates a text result for the given resource URI.
+// If uri is empty, it generates a UUID URN.
+func NewReadResourceResultWithURI(uri, text string) *ReadResourceResult {
+	if uri == "" {
+		uri = uuid.New().URN()
+	}
 	return &ReadResourceResult{
 		Contents: []ResourceContents{
 			TextResourceContents{
+				URI:  uri,
 				Text: text,
 			},
 		},

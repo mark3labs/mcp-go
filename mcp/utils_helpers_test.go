@@ -179,6 +179,38 @@ func TestNewReadResourceResult(t *testing.T) {
 	assert.Equal(t, text, textContents.Text)
 }
 
+func TestNewReadResourceResultRoundTrip(t *testing.T) {
+	tests := []struct {
+		name   string
+		result *ReadResourceResult
+		text   string
+		uri    string
+	}{
+		{"text", NewReadResourceResult("hello"), "hello", ""},
+		{"empty text", NewReadResourceResult(""), "", ""},
+		{"explicit URI", NewReadResourceResultWithURI("file:///notes.txt", "hello"), "hello", "file:///notes.txt"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			payload, err := json.Marshal(tt.result)
+			require.NoError(t, err)
+
+			raw := json.RawMessage(payload)
+			parsed, err := ParseReadResourceResult(&raw)
+			require.NoError(t, err)
+			require.Len(t, parsed.Contents, 1)
+			content, ok := AsTextResourceContents(parsed.Contents[0])
+			require.True(t, ok)
+			assert.Equal(t, tt.text, content.Text)
+			if tt.uri == "" {
+				assert.Regexp(t, "^urn:uuid:", content.URI)
+			} else {
+				assert.Equal(t, tt.uri, content.URI)
+			}
+		})
+	}
+}
+
 func TestNewListPromptsResult(t *testing.T) {
 	prompts := []Prompt{
 		{Name: "prompt1"},
