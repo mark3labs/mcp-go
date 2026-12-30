@@ -300,7 +300,13 @@ func TestStreamableHTTP_LatePOSTDoesNotRestoreDeletedSessionEvents(t *testing.T)
 	sessionID := initResp.Header.Get(HeaderKeySessionID)
 	require.NotEmpty(t, sessionID)
 
-	called := make(chan error, 1)
+	type postResult struct {
+		status      int
+		contentType string
+		body        string
+		err         error
+	}
+	called := make(chan postResult, 1)
 	go func() {
 		resp, err := post(sessionID, map[string]any{
 			"jsonrpc": "2.0",
@@ -308,11 +314,18 @@ func TestStreamableHTTP_LatePOSTDoesNotRestoreDeletedSessionEvents(t *testing.T)
 			"method":  "tools/call",
 			"params":  map[string]any{"name": "block"},
 		})
-		if err == nil {
-			_, err = io.Copy(io.Discard, resp.Body)
-			resp.Body.Close()
+		if err != nil {
+			called <- postResult{err: err}
+			return
 		}
-		called <- err
+		body, err := io.ReadAll(resp.Body)
+		resp.Body.Close()
+		called <- postResult{
+			status:      resp.StatusCode,
+			contentType: resp.Header.Get("Content-Type"),
+			body:        string(body),
+			err:         err,
+		}
 	}()
 
 	select {
@@ -330,12 +343,18 @@ func TestStreamableHTTP_LatePOSTDoesNotRestoreDeletedSessionEvents(t *testing.T)
 	require.Equal(t, http.StatusOK, deleteResp.StatusCode)
 	close(deleted)
 
+	var result postResult
 	select {
-	case err := <-called:
-		require.NoError(t, err)
+	case result = <-called:
+		require.NoError(t, result.err)
 	case <-ctx.Done():
 		t.Fatal("tool call did not finish after DELETE")
 	}
+	require.Equal(t, http.StatusOK, result.status)
+	require.Equal(t, "text/event-stream", result.contentType)
+	require.Contains(t, result.body, "test/after-delete", "late POST must still deliver the notification to the connected client")
+	require.Contains(t, result.body, `"text":"done"`, "late POST must still deliver the tool result to the connected client")
+	require.NotContains(t, result.body, "id:", "events delivered after DELETE must not carry replay IDs")
 
 	eventStore.mu.RLock()
 	_, resurrected := eventStore.sessions[sessionID]

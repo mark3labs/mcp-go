@@ -121,22 +121,27 @@ func (st *resumableStream) deliver(ctx context.Context, message any, last bool) 
 		st.session.lifecycleMu.Lock()
 	}
 	st.mu.Lock()
-	if st.closed || sessionEventsClosed(st.session) {
-		st.closed = true
-		st.postW = nil
-		st.retireIfDoneLocked()
-		st.server.resumableStreams.Delete(st.id)
+	if st.closed {
 		st.mu.Unlock()
 		if st.session != nil {
 			st.session.lifecycleMu.Unlock()
 		}
 		return
 	}
-	eventID, err := st.server.eventStore.StoreEvent(ctx, st.sessionID, st.id, data)
-	if err != nil {
-		// Recording failed; deliver live without an ID rather than dropping.
-		st.server.logger.Error("Failed to store SSE event", "err", err, "stream", st.id)
-		eventID = ""
+	// An ended lifetime must not record or keep a resumable entry, but the
+	// originating POST may still be connected. Deliver those events live
+	// without an ID, and retire the stream only after the final response.
+	ended := sessionEventsClosed(st.session)
+	eventID := ""
+	if ended {
+		st.server.resumableStreams.Delete(st.id)
+	} else {
+		eventID, err = st.server.eventStore.StoreEvent(ctx, st.sessionID, st.id, data)
+		if err != nil {
+			// Recording failed; deliver live without an ID rather than dropping.
+			st.server.logger.Error("Failed to store SSE event", "err", err, "stream", st.id)
+			eventID = ""
+		}
 	}
 	conn, postW := st.conn, st.postW
 	if last {
