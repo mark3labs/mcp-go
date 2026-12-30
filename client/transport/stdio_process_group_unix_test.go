@@ -183,24 +183,35 @@ func TestStdio_Close_KillsGrandchildOfShellWrapper(t *testing.T) {
 }
 
 func TestStdio_Close_ExitsOnStdinEOFWithoutSignal(t *testing.T) {
-	stdio := NewStdio("sh", nil, "-c", "cat >/dev/null")
-	require.NoError(t, stdio.Start(t.Context()))
-	t.Cleanup(func() {
-		if stdio.cmd != nil && stdio.cmd.Process != nil {
-			_ = stdio.cmd.Process.Kill()
-		}
-	})
+	tests := []struct {
+		name string
+		opts []StdioOption
+	}{
+		{name: "default"},
+		{name: "WithProcessGroup", opts: []StdioOption{WithProcessGroup()}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			stdio := NewStdioWithOptions("sh", nil, []string{"-c", "cat >/dev/null"}, tt.opts...)
+			require.NoError(t, stdio.Start(t.Context()))
+			t.Cleanup(func() {
+				if stdio.cmd != nil && stdio.cmd.Process != nil {
+					_ = stdio.cmd.Process.Kill()
+				}
+			})
 
-	start := time.Now()
-	require.NoError(t, stdio.Close())
-	elapsed := time.Since(start)
-	require.Less(t, elapsed, gracefulShutdownTimeout, "EOF exit must finish before any signal is sent")
+			start := time.Now()
+			require.NoError(t, stdio.Close())
+			elapsed := time.Since(start)
+			require.Less(t, elapsed, gracefulShutdownTimeout, "EOF exit must finish before any signal is sent")
 
-	require.NotNil(t, stdio.cmd.ProcessState)
-	ws, ok := stdio.cmd.ProcessState.Sys().(syscall.WaitStatus)
-	require.True(t, ok)
-	require.False(t, ws.Signaled(), "process died by signal: %s", stdio.cmd.ProcessState)
-	require.Equal(t, 0, ws.ExitStatus())
+			require.NotNil(t, stdio.cmd.ProcessState)
+			ws, ok := stdio.cmd.ProcessState.Sys().(syscall.WaitStatus)
+			require.True(t, ok)
+			require.False(t, ws.Signaled(), "process died by signal: %s", stdio.cmd.ProcessState)
+			require.Equal(t, 0, ws.ExitStatus())
+		})
+	}
 }
 
 func TestStdio_Close_CommandFuncWithoutOwnGroupSignalsOnlyChild(t *testing.T) {

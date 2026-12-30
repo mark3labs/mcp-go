@@ -200,7 +200,8 @@ func WithCommandStderrWriter(w io.Writer) StdioOption {
 // signals only the direct pid.
 //
 // A custom CommandFunc is left unchanged. Close signals a process group only
-// when that child leads the group. On Windows this option is a no-op.
+// when that child leads the group. On Windows, Close still kills only the
+// direct child, but closes stderr after Wait when this option is set.
 func WithProcessGroup() StdioOption {
 	return func(s *Stdio) {
 		s.processGroup = true

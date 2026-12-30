@@ -77,6 +77,13 @@ func reapProcessGroup(pgid int, signaledTerm bool) error {
 	if waitProcessGroupEmpty(pgid, forceKillTimeout) {
 		return nil
 	}
+	// The final existence probe in waitProcessGroupEmpty and this SIGKILL are
+	// not atomic. If the original group empties and its numeric PGID is reused
+	// in that window, the signal can reach an unrelated group. On Linux,
+	// remaining members keep the PGID reserved, so reaping the leader alone
+	// does not free it. The race needs PID reuse in a short window and is
+	// unlikely. Another probe would narrow the window without proving group
+	// identity.
 	if err := syscall.Kill(-pgid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
 		return err
 	}
