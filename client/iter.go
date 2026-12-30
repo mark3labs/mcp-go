@@ -239,14 +239,14 @@ func (c *Client) IterTasks(
 	request mcp.ListTasksRequest,
 ) iter.Seq2[mcp.Task, error] {
 	return func(yield func(mcp.Task, error) bool) {
-		request := request
-		seen := map[mcp.Cursor]struct{}{request.Params.Cursor: {}}
+		var next *mcp.Cursor
+		seen := startCursors(request.Params.Cursor)
 		for {
 			if err := ctx.Err(); err != nil {
 				yield(mcp.Task{}, err)
 				return
 			}
-			result, err := c.ListTasksByPage(ctx, request)
+			result, newNext, err := listPage[mcp.ListTasksResult](ctx, c, request.PaginatedRequest, next, request.Header, string(mcp.MethodTasksList))
 			if err != nil {
 				yield(mcp.Task{}, err)
 				return
@@ -256,15 +256,15 @@ func (c *Client) IterTasks(
 					return
 				}
 			}
-			if result.NextCursor == "" {
+			if newNext == nil {
 				return
 			}
-			if _, duplicate := seen[result.NextCursor]; duplicate {
-				yield(mcp.Task{}, fmt.Errorf("%w: %q", ErrRepeatedTaskListCursor, result.NextCursor))
+			if _, duplicate := seen[*newNext]; duplicate {
+				yield(mcp.Task{}, fmt.Errorf("%w: %q", ErrRepeatedTaskListCursor, *newNext))
 				return
 			}
-			seen[result.NextCursor] = struct{}{}
-			request.Params.Cursor = result.NextCursor
+			seen[*newNext] = struct{}{}
+			next = newNext
 		}
 	}
 }

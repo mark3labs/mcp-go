@@ -68,6 +68,13 @@ func TestClient_ListFollowsEmptyCursor(t *testing.T) {
 			}
 			return len(r.Prompts), nil
 		}},
+		{"tasks/list", "tasks", `{"taskId":"a","status":"working"}`, func(ctx context.Context, c *Client) (int, error) {
+			r, err := c.ListTasks(ctx, mcp.ListTasksRequest{})
+			if err != nil {
+				return 0, err
+			}
+			return len(r.Tasks), nil
+		}},
 		{"tools/list", "tools", `{"name":"a","inputSchema":{"type":"object"}}`, func(ctx context.Context, c *Client) (n int, err error) {
 			for _, err := range c.IterTools(ctx, mcp.ListToolsRequest{}) {
 				if err != nil {
@@ -97,6 +104,15 @@ func TestClient_ListFollowsEmptyCursor(t *testing.T) {
 		}},
 		{"prompts/list", "prompts", `{"name":"a"}`, func(ctx context.Context, c *Client) (n int, err error) {
 			for _, err := range c.IterPrompts(ctx, mcp.ListPromptsRequest{}) {
+				if err != nil {
+					return n, err
+				}
+				n++
+			}
+			return n, nil
+		}},
+		{"tasks/list", "tasks", `{"taskId":"a","status":"working"}`, func(ctx context.Context, c *Client) (n int, err error) {
+			for _, err := range c.IterTasks(ctx, mcp.ListTasksRequest{}) {
 				if err != nil {
 					return n, err
 				}
@@ -142,5 +158,22 @@ func TestClient_ListRejectsRepeatedEmptyCursor(t *testing.T) {
 
 	_, err := c.ListTools(t.Context(), mcp.ListToolsRequest{})
 	require.ErrorIs(t, err, ErrRepeatedListCursor)
+	assert.Equal(t, 2, tr.callCount())
+}
+
+func TestClient_ListTasksRejectsRepeatedEmptyCursor(t *testing.T) {
+	t.Parallel()
+
+	tr := &scriptedPageTransport{
+		method: "tasks/list",
+		pages: []json.RawMessage{
+			json.RawMessage(`{"tasks":[],"nextCursor":""}`),
+			json.RawMessage(`{"tasks":[],"nextCursor":""}`),
+		},
+	}
+	c := NewClient(tr, WithSession())
+
+	_, err := c.ListTasks(t.Context(), mcp.ListTasksRequest{})
+	require.ErrorIs(t, err, ErrRepeatedTaskListCursor)
 	assert.Equal(t, 2, tr.callCount())
 }

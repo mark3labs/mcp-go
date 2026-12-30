@@ -1442,27 +1442,27 @@ func (c *Client) ListTasks(
 	ctx context.Context,
 	request mcp.ListTasksRequest,
 ) (*mcp.ListTasksResult, error) {
-	seen := map[mcp.Cursor]struct{}{request.Params.Cursor: {}}
-	result, err := c.ListTasksByPage(ctx, request)
+	seen := startCursors(request.Params.Cursor)
+	result, next, err := listPage[mcp.ListTasksResult](ctx, c, request.PaginatedRequest, nil, request.Header, string(mcp.MethodTasksList))
 	if err != nil {
 		return nil, err
 	}
-	for result.NextCursor != "" {
-		if _, dup := seen[result.NextCursor]; dup {
-			return nil, fmt.Errorf("%w: %q", ErrRepeatedTaskListCursor, result.NextCursor)
+	for next != nil {
+		if _, dup := seen[*next]; dup {
+			return nil, fmt.Errorf("%w: %q", ErrRepeatedTaskListCursor, *next)
 		}
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		default:
-			seen[result.NextCursor] = struct{}{}
-			request.Params.Cursor = result.NextCursor
-			page, err := c.ListTasksByPage(ctx, request)
+			seen[*next] = struct{}{}
+			page, newNext, err := listPage[mcp.ListTasksResult](ctx, c, request.PaginatedRequest, next, request.Header, string(mcp.MethodTasksList))
 			if err != nil {
 				return nil, err
 			}
 			result.Tasks = append(result.Tasks, page.Tasks...)
 			result.NextCursor = page.NextCursor
+			next = newNext
 		}
 	}
 	return result, nil
