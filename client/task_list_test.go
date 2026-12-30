@@ -42,14 +42,13 @@ func TestClient_ListTasksFollowsPagination(t *testing.T) {
 	ttl := int64(60000)
 	var wantIDs []string
 	for i := range 4 {
-		response, err := c.sendRequest(t.Context(), "tools/call", mcp.CallToolParams{
-			Name: "noop",
-			Task: &mcp.TaskParams{TTL: &ttl},
-		}, nil)
+		created, err := c.CallTool(t.Context(), mcp.CallToolRequest{
+			Params: mcp.CallToolParams{Name: "noop", Task: &mcp.TaskParams{TTL: &ttl}},
+		})
 		require.NoErrorf(t, err, "task %d", i)
-		var created mcp.CreateTaskResult
-		require.NoError(t, json.Unmarshal(*response, &created))
+		require.NotNil(t, created.Task)
 		require.NotEmpty(t, created.Task.TaskId)
+		assert.Equal(t, &ttl, created.Task.TTL)
 		wantIDs = append(wantIDs, created.Task.TaskId)
 	}
 
@@ -72,6 +71,13 @@ func TestClient_ListTasksFollowsPagination(t *testing.T) {
 	again, err := c.ListTasks(t.Context(), mcp.ListTasksRequest{})
 	require.NoError(t, err)
 	assert.Len(t, again.Tasks, len(wantIDs))
+}
+
+func TestCallToolRejectsUnrequestedTask(t *testing.T) {
+	tr := &staticResultTransport{method: "tools/call", body: `{"task":{"taskId":"job-1","status":"working"}}`}
+	c := NewClient(tr, WithSession())
+	_, err := c.CallTool(t.Context(), mcp.CallToolRequest{Params: mcp.CallToolParams{Name: "noop"}})
+	require.ErrorContains(t, err, "unexpected task")
 }
 
 func TestClient_ListTasksRejectsRepeatedCursor(t *testing.T) {

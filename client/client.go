@@ -907,6 +907,9 @@ func (c *Client) ReadSkillResource(
 }
 
 // CallTool invokes a tool on the server.
+// When the server accepts a task-augmented call, CallTool returns immediately.
+// Use result.Task.TaskId with GetTask to check progress or, on protocol
+// version 2025-11-25, with TaskResult to retrieve the tool output.
 func (c *Client) CallTool(
 	ctx context.Context,
 	request mcp.CallToolRequest,

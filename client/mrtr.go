@@ -241,7 +241,14 @@ func (c *Client) callToolOnce(
 	if err != nil {
 		return nil, err
 	}
-	return mcp.ParseCallToolResult(response)
+	result, err := mcp.ParseCallToolResult(response)
+	if err != nil {
+		return nil, err
+	}
+	if result.Task != nil && params.Task == nil {
+		return nil, fmt.Errorf("tools/call: unexpected task in response to a synchronous call")
+	}
+	return result, nil
 }
 
 // getPromptOnce issues a single prompts/get request.
