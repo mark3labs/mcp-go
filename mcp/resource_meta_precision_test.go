@@ -31,6 +31,18 @@ func TestReadResourcePreservesMetadataIntegers(t *testing.T) {
 	assert.Contains(t, string(forwarded), `"id":18446744073709551615`)
 }
 
+func TestSamplingKeepsOrdinaryContentNumberTypes(t *testing.T) {
+	raw := json.RawMessage(`{"messages":[{"role":"user","content":[
+		{"type":"tool_result","toolUseId":"call","content":[],"structuredContent":{"count":9007199254740992}},
+		{"type":"text","text":"ok","_meta":{"count":9007199254740992}}
+	]}],"maxTokens":10}`)
+	params, err := ParseCreateMessageParams(raw)
+	require.NoError(t, err)
+	blocks := params.Messages[0].Content.([]Content)
+	assert.Equal(t, float64(9007199254740992), blocks[0].(ToolResultContent).StructuredContent.(map[string]any)["count"])
+	assert.Equal(t, float64(9007199254740992), blocks[1].(TextContent).Meta.AdditionalFields["count"])
+}
+
 func TestEmbeddedResourcePreservesMetadataIntegers(t *testing.T) {
 	tests := []struct {
 		name    string

@@ -1159,15 +1159,23 @@ func (c *Client) handleSamplingRequestTransport(ctx context.Context, request tra
 		if err != nil {
 			return nil, fmt.Errorf("failed to marshal params: %w", err)
 		}
-		if err := json.Unmarshal(paramsBytes, &params); err != nil {
-			return invalidParams(request, fmt.Errorf("failed to unmarshal params: %w", err)), nil
+		params, err = mcp.ParseCreateMessageParams(paramsBytes)
+		if err != nil {
+			return invalidParams(request, err), nil
 		}
 		for i := range params.Messages {
-			content, err := mcp.ParseSamplingContent(params.Messages[i].Content)
-			if err != nil {
-				return invalidParams(request, fmt.Errorf("failed to parse content for message %d: %w", i, err)), nil
+			switch content := params.Messages[i].Content.(type) {
+			case mcp.ToolResultContent:
+				content.RawStructuredContent = nil
+				params.Messages[i].Content = content
+			case []mcp.Content:
+				for j, block := range content {
+					if result, ok := block.(mcp.ToolResultContent); ok {
+						result.RawStructuredContent = nil
+						content[j] = result
+					}
+				}
 			}
-			params.Messages[i].Content = content
 		}
 	}
 

@@ -859,10 +859,14 @@ func ParseCreateMessageResult(data json.RawMessage) (*CreateMessageResult, error
 }
 
 func parseWireSamplingContent(raw json.RawMessage) (any, error) {
-	value, err := decodeContentValue(raw)
-	if err != nil {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	var value any
+	if err := contentDecoder(raw).Decode(&value); err != nil {
 		return nil, err
 	}
+	normalizeContentNumbers(value)
 	content, err := ParseSamplingContent(value)
 	if err != nil {
 		return nil, err
@@ -902,9 +906,9 @@ func contentDecoder(raw json.RawMessage) *json.Decoder {
 	return decoder
 }
 
-// decodeContentValue preserves integers outside the safe float64 range,
+// decodeToolUseInput preserves integers outside the safe float64 range,
 // including numbers nested in objects or arrays.
-func decodeContentValue(raw json.RawMessage) (any, error) {
+func decodeToolUseInput(raw json.RawMessage) (any, error) {
 	if len(raw) == 0 {
 		return nil, nil
 	}
@@ -912,16 +916,40 @@ func decodeContentValue(raw json.RawMessage) (any, error) {
 	if err := contentDecoder(raw).Decode(&input); err != nil {
 		return nil, err
 	}
-	return preserveWideIntegers(input), nil
+	return normalizeNumbers(input, true), nil
 }
 
-func preserveWideIntegers(input any) any {
+// normalizeContentNumbers runs only on freshly decoded wire blocks. Tool inputs
+// and resource metadata keep wide integers. Other fields retain the usual
+// encoding/json representation, including structuredContent with its raw copy.
+func normalizeContentNumbers(content any) {
+	switch block := content.(type) {
+	case []any:
+		for _, item := range block {
+			normalizeContentNumbers(item)
+		}
+	case map[string]any:
+		for key, value := range block {
+			if key == "content" && block["type"] == ContentTypeToolResult {
+				normalizeContentNumbers(value)
+				continue
+			}
+			preserve := key == "resource" && block["type"] == ContentTypeResource ||
+				key == "input" && block["type"] == ContentTypeToolUse
+			block[key] = normalizeNumbers(value, preserve)
+		}
+	}
+}
+
+func normalizeNumbers(input any, preserveWide bool) any {
 	switch value := input.(type) {
 	case json.Number:
-		if integer, ok := integerRequestNumber(value); ok {
-			n, ok := integer.(int64)
-			if !ok || n < minSafeInteger || n > maxSafeInteger {
-				return value
+		if preserveWide {
+			if integer, ok := integerRequestNumber(value); ok {
+				n, ok := integer.(int64)
+				if !ok || n < minSafeInteger || n > maxSafeInteger {
+					return value
+				}
 			}
 		}
 		if f, err := value.Float64(); err == nil {
@@ -929,11 +957,11 @@ func preserveWideIntegers(input any) any {
 		}
 	case map[string]any:
 		for key, member := range value {
-			value[key] = preserveWideIntegers(member)
+			value[key] = normalizeNumbers(member, preserveWide)
 		}
 	case []any:
 		for i, member := range value {
-			value[i] = preserveWideIntegers(member)
+			value[i] = normalizeNumbers(member, preserveWide)
 		}
 	}
 	return input
@@ -1036,7 +1064,7 @@ func ParseGetPromptResult(rawMessage *json.RawMessage) (*GetPromptResult, error)
 			}
 
 			// Process content
-			preserveWideIntegers(contentMap)
+			normalizeContentNumbers(contentMap)
 			content, err := ParseContent(contentMap)
 			if err != nil {
 				return nil, err
@@ -1169,7 +1197,7 @@ func ParseReadResourceResult(rawMessage *json.RawMessage) (*ReadResourceResult, 
 		}
 
 		// Process content
-		preserveWideIntegers(contentMap["_meta"])
+		normalizeNumbers(contentMap["_meta"], true)
 		content, err := ParseResourceContents(contentMap)
 		if err != nil {
 			return nil, err
