@@ -1694,8 +1694,16 @@ func (s *StreamableHTTPServer) handleGet(w HTTPResponseWriter, r *HTTPRequest) {
 	if sessionIDSupplied {
 		// The session may have ended after the check above, in which case its
 		// cleanup ran too early to see what this GET registered.
-		if terminated, err := resolveManager().Validate(sessionID); err == nil && terminated {
-			s.cleanupSessionState(context.WithoutCancel(r.ctx()), sessionID)
+		terminated, err := resolveManager().Validate(sessionID)
+		if err != nil || terminated {
+			// A failed lookup alone must not end a session this GET only joined.
+			if terminated || !loaded {
+				s.cleanupSessionState(context.WithoutCancel(r.ctx()), sessionID)
+			}
+			if err != nil {
+				writeHTTPError(w, "Invalid session ID", http.StatusNotFound)
+				return
+			}
 			writeHTTPError(w, "Session terminated", http.StatusNotFound)
 			return
 		}

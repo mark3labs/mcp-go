@@ -221,12 +221,37 @@ type endingSessionIdManager struct {
 	InsecureStatefulSessionIdManager
 	once sync.Once
 	end  func()
+	// forget reports an ended session as unknown rather than terminated.
+	forget bool
 }
 
 func (m *endingSessionIdManager) Validate(sessionID string) (bool, error) {
 	terminated, err := m.InsecureStatefulSessionIdManager.Validate(sessionID)
 	m.once.Do(m.end)
+	if terminated && m.forget {
+		return false, errors.New("session not found")
+	}
 	return terminated, err
+}
+
+func TestStreamableHTTP_GETKeepsJoinedSessionWhenLookupFails(t *testing.T) {
+	srv := NewMCPServer("test", "1.0.0")
+	mgr := &endingSessionIdManager{end: func() {}, forget: true}
+	handler := NewStreamableHTTPServer(srv, WithSessionIdManager(mgr))
+	id := postInitialize(handler, validInitializeParams).Header().Get(HeaderKeySessionID)
+	require.Equal(t, 1, countSessions(srv))
+	mgr.once = sync.Once{}
+	mgr.end = func() { mgr.terminated.Store(id, true) }
+
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/mcp", nil)
+	req.Header.Set(HeaderKeySessionID, id)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	assert.Equal(t, http.StatusNotFound, rec.Code)
+	assert.Equal(t, 1, countSessions(srv))
 }
 
 func TestStreamableHTTP_GETRacingWithSessionEndLeavesNoSession(t *testing.T) {
@@ -241,9 +266,10 @@ func TestStreamableHTTP_GETRacingWithSessionEndLeavesNoSession(t *testing.T) {
 		},
 	}
 	for name, end := range ends {
-		for _, resumable := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s/event store %t", name, resumable), func(t *testing.T) {
-				mgr := &endingSessionIdManager{}
+		for i := range 4 {
+			resumable, forget := i&1 != 0, i&2 != 0
+			t.Run(fmt.Sprintf("%s/event store %t/forgets ID %t", name, resumable, forget), func(t *testing.T) {
+				mgr := &endingSessionIdManager{forget: forget}
 				opts := []StreamableHTTPOption{WithSessionIdManager(mgr)}
 				if resumable {
 					opts = append(opts, WithEventStore(NewInMemoryEventStore()))
