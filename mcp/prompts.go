@@ -1,6 +1,10 @@
 package mcp
 
-import "net/http"
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+)
 
 /* Prompts */
 
@@ -105,6 +109,28 @@ const (
 type PromptMessage struct {
 	Role    Role    `json:"role"`
 	Content Content `json:"content"` // Can be TextContent, ImageContent, AudioContent or EmbeddedResource
+}
+
+// UnmarshalJSON decodes the message content into the concrete type named by its type field.
+func (m *PromptMessage) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		Role    Role             `json:"role"`
+		Content *json.RawMessage `json:"content"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+
+	var content Content
+	if raw.Content != nil {
+		var err error
+		content, err = UnmarshalContent(*raw.Content)
+		if err != nil {
+			return fmt.Errorf("unmarshaling prompt message content: %w", err)
+		}
+	}
+	*m = NewPromptMessage(raw.Role, content)
+	return nil
 }
 
 // PromptListChangedNotification is an optional notification from the server

@@ -249,6 +249,33 @@ func TestPromptMessageCreation(t *testing.T) {
 	}
 }
 
+func TestGetPromptResultJSONRoundTrip(t *testing.T) {
+	want := NewGetPromptResult("Summarize the report", []PromptMessage{
+		NewPromptMessage(RoleUser, NewTextContent("Summarize this file.")),
+		NewPromptMessage(RoleUser, NewEmbeddedResource(TextResourceContents{
+			URI: "file:///report.txt", MIMEType: "text/plain", Text: "Report contents",
+		})),
+		NewPromptMessage(RoleAssistant, NewAudioContent("YWJj", "audio/wav")),
+	})
+
+	data, err := json.Marshal(want)
+	require.NoError(t, err)
+
+	var got GetPromptResult
+	require.NoError(t, json.Unmarshal(data, &got))
+	assert.Equal(t, want, &got)
+}
+
+func TestPromptMessageUnmarshalJSON(t *testing.T) {
+	var message PromptMessage
+	require.Error(t, json.Unmarshal([]byte(`{"role":"user","content":{"type":"unknown"}}`), &message))
+
+	message = NewPromptMessage(RoleUser, NewTextContent("old"))
+	require.NoError(t, json.Unmarshal([]byte(`{"role":"assistant","content":null}`), &message))
+	assert.Equal(t, RoleAssistant, message.Role)
+	assert.Nil(t, message.Content)
+}
+
 func TestPromptJSONStructure(t *testing.T) {
 	prompt := NewPrompt("test-prompt",
 		WithPromptDescription("Test description"),
