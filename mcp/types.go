@@ -585,8 +585,24 @@ type JSONRPCErrorDetails struct {
 // return the error as a plain string (e.g. "cursor_invalid").
 func (e *JSONRPCErrorDetails) UnmarshalJSON(data []byte) error {
 	// Try the spec-compliant object shape first.
-	type plain JSONRPCErrorDetails
-	if err := json.Unmarshal(data, (*plain)(e)); err == nil {
+	var raw *struct {
+		Code    int             `json:"code"`
+		Message string          `json:"message"`
+		Data    json.RawMessage `json:"data"`
+	}
+	if err := json.Unmarshal(data, &raw); err == nil {
+		if raw == nil {
+			return nil // JSON null leaves the receiver unchanged.
+		}
+		next := JSONRPCErrorDetails{Code: raw.Code, Message: raw.Message}
+		if raw.Data != nil {
+			// Preserve caller-provided decode targets only when data is present.
+			next.Data = e.Data
+			if err := json.Unmarshal(raw.Data, &next.Data); err != nil {
+				return err
+			}
+		}
+		*e = next
 		return nil
 	}
 	// Some servers (e.g. Slack MCP) return a bare string.
@@ -594,8 +610,7 @@ func (e *JSONRPCErrorDetails) UnmarshalJSON(data []byte) error {
 	if err := json.Unmarshal(data, &msg); err != nil {
 		return fmt.Errorf("error field is neither an object nor a string: %w", err)
 	}
-	e.Code = INTERNAL_ERROR
-	e.Message = msg
+	*e = JSONRPCErrorDetails{Code: INTERNAL_ERROR, Message: msg}
 	return nil
 }
 

@@ -80,3 +80,39 @@ func TestJSONRPCResponse_StringError(t *testing.T) {
 	assert.Equal(t, INTERNAL_ERROR, resp.Error.Code)
 	assert.Equal(t, "cursor_invalid", resp.Error.Message)
 }
+
+func TestJSONRPCErrorDetailsReuse(t *testing.T) {
+	tests := []struct {
+		name   string
+		second string
+	}{
+		{"omitted data", `{"code":-32021,"message":"missing capability"}`},
+		{"string error", `"cursor_invalid"`},
+		{"explicit null", `{"code":-32603,"message":"failed","data":null}`},
+		{"new data", `{"code":-32021,"message":"missing sampling","data":{"capability":"sampling"}}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var reused, fresh JSONRPCErrorDetails
+			require.NoError(t, json.Unmarshal([]byte(`{"code":-32021,"message":"missing roots","data":{"capability":"roots"}}`), &reused))
+			require.NoError(t, json.Unmarshal([]byte(tt.second), &reused))
+			require.NoError(t, json.Unmarshal([]byte(tt.second), &fresh))
+			assert.Equal(t, fresh, reused)
+		})
+	}
+}
+
+func TestJSONRPCErrorDetailsTypedData(t *testing.T) {
+	var data UnsupportedProtocolVersionData
+	details := JSONRPCErrorDetails{Data: &data}
+	require.NoError(t, json.Unmarshal([]byte(`{"code":-32022,"message":"unsupported","data":{"requested":"2025-11-25"}}`), &details))
+	assert.Same(t, &data, details.Data)
+	assert.Equal(t, "2025-11-25", data.Requested)
+}
+
+func TestJSONRPCErrorDetailsNull(t *testing.T) {
+	before := JSONRPCErrorDetails{Code: INTERNAL_ERROR, Message: "failed", Data: "detail"}
+	details := before
+	require.NoError(t, json.Unmarshal([]byte("null"), &details))
+	assert.Equal(t, before, details)
+}
