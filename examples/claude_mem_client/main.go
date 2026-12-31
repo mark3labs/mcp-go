@@ -5,10 +5,12 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"os/exec"
 	"runtime"
 	"strings"
@@ -26,19 +28,60 @@ const (
 	callTimeout        = 30 * time.Second
 )
 
+type runConfig struct {
+	mode         string
+	query        string
+	redirectURI  string
+	remoteURL    string
+	stdioCommand string
+	stdioEnv     []string
+	stdioArgs    []string
+	openBrowser  func(string)
+	oauthTimeout time.Duration
+	callTimeout  time.Duration
+	out          io.Writer
+}
+
 func main() {
 	mode := flag.String("mode", "stdio", "Transport mode: stdio or oauth")
 	query := flag.String("query", "", "Optional search query to run against Claude-Mem")
 	redirectURI := flag.String("redirect-uri", defaultRedirectURI, "OAuth callback URL for oauth mode")
 	flag.Parse()
 
-	if err := run(*mode, *query, *redirectURI); err != nil {
+	if err := run(context.Background(), runConfig{
+		mode:        *mode,
+		query:       *query,
+		redirectURI: *redirectURI,
+	}); err != nil {
 		log.Fatal(err)
 	}
 }
 
-func run(mode, query, redirectURI string) error {
-	runCtx, cancelRun := context.WithCancel(context.Background())
+func run(ctx context.Context, cfg runConfig) error {
+	if cfg.remoteURL == "" {
+		cfg.remoteURL = claudeMemRemoteURL
+	}
+	if cfg.redirectURI == "" {
+		cfg.redirectURI = defaultRedirectURI
+	}
+	if cfg.stdioCommand == "" {
+		cfg.stdioCommand = "npx"
+		cfg.stdioArgs = []string{"-y", "claude-mem@17.18.1", "mcp"}
+	}
+	if cfg.openBrowser == nil {
+		cfg.openBrowser = openBrowser
+	}
+	if cfg.oauthTimeout <= 0 {
+		cfg.oauthTimeout = oauthTimeout
+	}
+	if cfg.callTimeout <= 0 {
+		cfg.callTimeout = callTimeout
+	}
+	if cfg.out == nil {
+		cfg.out = os.Stdout
+	}
+
+	runCtx, cancelRun := context.WithCancel(ctx)
 	defer cancelRun()
 
 	var (
@@ -46,25 +89,25 @@ func run(mode, query, redirectURI string) error {
 		err error
 	)
 
-	switch mode {
+	switch cfg.mode {
 	case "stdio":
-		c, err = client.NewStdioMCPClient("npx", nil, "-y", "claude-mem@17.18.1", "mcp")
+		c, err = client.NewStdioMCPClient(cfg.stdioCommand, cfg.stdioEnv, cfg.stdioArgs...)
 		if err != nil {
 			return fmt.Errorf("failed to create stdio client: %w", err)
 		}
 	case "oauth":
 		oauthConfig := client.OAuthConfig{
-			RedirectURI: redirectURI,
+			RedirectURI: cfg.redirectURI,
 			Scopes:      []string{"read:memory"},
 			TokenStore:  client.NewMemoryTokenStore(),
 			PKCEEnabled: true,
 		}
-		c, err = client.NewOAuthStreamableHttpClient(claudeMemRemoteURL, oauthConfig)
+		c, err = client.NewOAuthStreamableHttpClient(cfg.remoteURL, oauthConfig)
 		if err != nil {
 			return fmt.Errorf("failed to create OAuth client: %w", err)
 		}
 	default:
-		return fmt.Errorf("unsupported mode %q: expected stdio or oauth", mode)
+		return fmt.Errorf("unsupported mode %q: expected stdio or oauth", cfg.mode)
 	}
 	defer c.Close()
 
@@ -72,7 +115,7 @@ func run(mode, query, redirectURI string) error {
 		if !client.IsOAuthAuthorizationRequiredError(err) {
 			return fmt.Errorf("failed to start client: %w", err)
 		}
-		if err := authorizeOAuth(runCtx, err, redirectURI); err != nil {
+		if err := authorizeOAuth(runCtx, err, cfg.redirectURI, cfg.oauthTimeout, cfg.openBrowser, cfg.out); err != nil {
 			return err
 		}
 		if err := c.Start(runCtx); err != nil {
@@ -90,17 +133,17 @@ func run(mode, query, redirectURI string) error {
 		},
 	}
 
-	initResult, err := callWithTimeout(runCtx, callTimeout, func(callCtx context.Context) (*mcp.InitializeResult, error) {
+	initResult, err := callWithTimeout(runCtx, cfg.callTimeout, func(callCtx context.Context) (*mcp.InitializeResult, error) {
 		return c.Initialize(callCtx, initReq)
 	})
 	if err != nil {
 		if !client.IsOAuthAuthorizationRequiredError(err) {
 			return fmt.Errorf("failed to initialize client: %w", err)
 		}
-		if err := authorizeOAuth(runCtx, err, redirectURI); err != nil {
+		if err := authorizeOAuth(runCtx, err, cfg.redirectURI, cfg.oauthTimeout, cfg.openBrowser, cfg.out); err != nil {
 			return err
 		}
-		initResult, err = callWithTimeout(runCtx, callTimeout, func(callCtx context.Context) (*mcp.InitializeResult, error) {
+		initResult, err = callWithTimeout(runCtx, cfg.callTimeout, func(callCtx context.Context) (*mcp.InitializeResult, error) {
 			return c.Initialize(callCtx, initReq)
 		})
 		if err != nil {
@@ -108,32 +151,32 @@ func run(mode, query, redirectURI string) error {
 		}
 	}
 
-	fmt.Printf("Connected to %s %s\n", initResult.ServerInfo.Name, initResult.ServerInfo.Version)
+	fmt.Fprintf(cfg.out, "Connected to %s %s\n", initResult.ServerInfo.Name, initResult.ServerInfo.Version)
 
-	toolsResult, err := callWithTimeout(runCtx, callTimeout, func(callCtx context.Context) (*mcp.ListToolsResult, error) {
+	toolsResult, err := callWithTimeout(runCtx, cfg.callTimeout, func(callCtx context.Context) (*mcp.ListToolsResult, error) {
 		return c.ListTools(callCtx, mcp.ListToolsRequest{})
 	})
 	if err != nil {
 		return fmt.Errorf("failed to list tools: %w", err)
 	}
 
-	fmt.Printf("Available tools (%d):\n", len(toolsResult.Tools))
+	fmt.Fprintf(cfg.out, "Available tools (%d):\n", len(toolsResult.Tools))
 	for _, tool := range toolsResult.Tools {
-		fmt.Printf("- %s: %s\n", tool.Name, tool.Description)
+		fmt.Fprintf(cfg.out, "- %s: %s\n", tool.Name, tool.Description)
 	}
 
-	if query == "" {
+	if cfg.query == "" {
 		return nil
 	}
 
 	callReq := mcp.CallToolRequest{}
 	callReq.Params.Name = "search"
 	callReq.Params.Arguments = map[string]any{
-		"query": query,
+		"query": cfg.query,
 		"limit": 5,
 	}
 
-	callResult, err := callWithTimeout(runCtx, callTimeout, func(callCtx context.Context) (*mcp.CallToolResult, error) {
+	callResult, err := callWithTimeout(runCtx, cfg.callTimeout, func(callCtx context.Context) (*mcp.CallToolResult, error) {
 		return c.CallTool(callCtx, callReq)
 	})
 	if err != nil {
@@ -155,10 +198,10 @@ func run(mode, query, redirectURI string) error {
 		return fmt.Errorf("search tool returned an error: %s", diag.String())
 	}
 
-	fmt.Println("\nSearch results:")
+	fmt.Fprintln(cfg.out, "\nSearch results:")
 	for _, content := range callResult.Content {
 		if textContent, ok := content.(mcp.TextContent); ok {
-			fmt.Println(textContent.Text)
+			fmt.Fprintln(cfg.out, textContent.Text)
 		}
 	}
 
@@ -176,8 +219,18 @@ type oauthCallbackRequest struct {
 	resultCh chan error
 }
 
-func authorizeOAuth(parentCtx context.Context, authErr error, redirectURI string) error {
-	authCtx, cancel := context.WithTimeout(parentCtx, oauthTimeout)
+func authorizeOAuth(parentCtx context.Context, authErr error, redirectURI string, timeout time.Duration, launchBrowser func(string), out io.Writer) error {
+	if timeout <= 0 {
+		timeout = oauthTimeout
+	}
+	if launchBrowser == nil {
+		launchBrowser = openBrowser
+	}
+	if out == nil {
+		out = os.Stdout
+	}
+
+	authCtx, cancel := context.WithTimeout(parentCtx, timeout)
 	defer cancel()
 
 	oauthHandler := client.GetOAuthHandler(authErr)
@@ -292,8 +345,8 @@ func authorizeOAuth(parentCtx context.Context, authErr error, redirectURI string
 		return fmt.Errorf("failed to get authorization URL: %w", err)
 	}
 
-	fmt.Printf("Open the following URL to authorize Claude-Mem:\n%s\n", authURL)
-	openBrowser(authURL)
+	fmt.Fprintf(out, "Open the following URL to authorize Claude-Mem:\n%s\n", authURL)
+	launchBrowser(authURL)
 
 	var req oauthCallbackRequest
 	select {
