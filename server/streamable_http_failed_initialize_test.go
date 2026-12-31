@@ -3,10 +3,12 @@ package server
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -211,6 +213,60 @@ func TestStreamableHTTP_FailedInitializeEndsGETOpenedMeanwhile(t *testing.T) {
 			assert.True(t, terminated)
 			assert.Equal(t, http.StatusNotFound, do(http.MethodPost, id, `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`).StatusCode)
 		})
+	}
+}
+
+// endingSessionIdManager ends the session right after the first check of its ID.
+type endingSessionIdManager struct {
+	InsecureStatefulSessionIdManager
+	once sync.Once
+	end  func()
+}
+
+func (m *endingSessionIdManager) Validate(sessionID string) (bool, error) {
+	terminated, err := m.InsecureStatefulSessionIdManager.Validate(sessionID)
+	m.once.Do(m.end)
+	return terminated, err
+}
+
+func TestStreamableHTTP_GETRacingWithSessionEndLeavesNoSession(t *testing.T) {
+	ends := map[string]func(*StreamableHTTPServer, SessionIdManager, string){
+		"failed initialize": func(h *StreamableHTTPServer, mgr SessionIdManager, id string) {
+			h.discardFailedSession(t.Context(), mgr, id)
+		},
+		"delete": func(h *StreamableHTTPServer, _ SessionIdManager, id string) {
+			req := httptest.NewRequest(http.MethodDelete, "/mcp", nil)
+			req.Header.Set(HeaderKeySessionID, id)
+			h.ServeHTTP(httptest.NewRecorder(), req)
+		},
+	}
+	for name, end := range ends {
+		for _, resumable := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/event store %t", name, resumable), func(t *testing.T) {
+				mgr := &endingSessionIdManager{}
+				opts := []StreamableHTTPOption{WithSessionIdManager(mgr)}
+				if resumable {
+					opts = append(opts, WithEventStore(NewInMemoryEventStore()))
+				}
+				srv := NewMCPServer("test", "1.0.0")
+				handler := NewStreamableHTTPServer(srv, opts...)
+				id := mgr.Generate()
+				mgr.end = func() { end(handler, mgr, id) }
+
+				ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+				defer cancel()
+				req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/mcp", nil)
+				req.Header.Set("Accept", "text/event-stream")
+				req.Header.Set(HeaderKeySessionID, id)
+				rec := httptest.NewRecorder()
+				handler.ServeHTTP(rec, req)
+
+				assert.Equal(t, http.StatusNotFound, rec.Code)
+				assert.Zero(t, countSessions(srv))
+				_, active := handler.activeSessions.Load(id)
+				assert.False(t, active)
+			})
+		}
 	}
 }
 

@@ -1691,6 +1691,16 @@ func (s *StreamableHTTPServer) handleGet(w HTTPResponseWriter, r *HTTPRequest) {
 		// replay; it is cleaned up on DELETE or by the idle sweeper.
 	}
 
+	if sessionIDSupplied {
+		// The session may have ended after the check above, in which case its
+		// cleanup ran too early to see what this GET registered.
+		if terminated, err := resolveManager().Validate(sessionID); err == nil && terminated {
+			s.cleanupSessionState(context.WithoutCancel(r.ctx()), sessionID)
+			writeHTTPError(w, "Session terminated", http.StatusNotFound)
+			return
+		}
+	}
+
 	s.touchSession(sessionID)
 
 	if resumable {
