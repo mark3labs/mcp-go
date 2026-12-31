@@ -3198,8 +3198,8 @@ func (s *MCPServer) createTask(ctx context.Context, taskID string, toolName stri
 		}()
 	}
 
-	// Start TTL cleanup if specified
-	if ttl != nil && *ttl > 0 {
+	// Start TTL cleanup if specified and representable by time.Duration.
+	if ttl != nil && *ttl > 0 && *ttl <= maxTaskTTLMilliseconds {
 		go s.scheduleTaskCleanup(taskID, entry, *ttl)
 	}
 
@@ -3419,10 +3419,17 @@ func (s *MCPServer) cancelTaskEntry(ctx context.Context, entry *taskEntry, messa
 	return nil
 }
 
+// maxTaskTTLMilliseconds is the largest task TTL in milliseconds that can be
+// represented by time.Duration without overflowing (~292 years).
+const maxTaskTTLMilliseconds = int64(1<<63-1) / int64(time.Millisecond)
+
 // scheduleTaskCleanup cancels unfinished task execution and removes the task from
 // storage after its TTL expires so clients have the full TTL window to retrieve results.
 // It only performs cleanup if the stored task entry matches expected.
 func (s *MCPServer) scheduleTaskCleanup(taskID string, expected *taskEntry, ttlMs int64) {
+	if ttlMs > maxTaskTTLMilliseconds {
+		return
+	}
 	time.Sleep(time.Duration(ttlMs) * time.Millisecond)
 
 	var cancel context.CancelFunc
