@@ -214,9 +214,11 @@ func (e *requestError) Error() string {
 }
 
 func (e *requestError) ToJSONRPCError() mcp.JSONRPCError {
-	message := e.err.Error()
+	var message string
 	if e.message != nil {
 		message = *e.message
+	} else {
+		message = e.err.Error()
 	}
 	return mcp.JSONRPCError{
 		JSONRPC: mcp.JSONRPC_VERSION,
@@ -3304,6 +3306,12 @@ func (s *MCPServer) listTasks(ctx context.Context) []mcp.Task {
 
 // completeTask marks a task as completed with the given result.
 func (s *MCPServer) completeTask(entry *taskEntry, result any, err error) {
+	// Error may panic, so call it before taking the lock.
+	var statusMessage string
+	if err != nil {
+		statusMessage = err.Error()
+	}
+
 	s.tasksMu.Lock()
 
 	// Guard against double completion
@@ -3317,7 +3325,7 @@ func (s *MCPServer) completeTask(entry *taskEntry, result any, err error) {
 
 	if err != nil {
 		entry.task.Status = mcp.TaskStatusFailed
-		entry.task.StatusMessage = err.Error()
+		entry.task.StatusMessage = statusMessage
 		entry.resultErr = err
 	} else {
 		entry.task.Status = mcp.TaskStatusCompleted

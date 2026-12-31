@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 
 	"github.com/mark3labs/mcp-go/mcp"
@@ -144,6 +145,19 @@ func (s *MCPServer) nameMessageSpan(ctx context.Context, method mcp.MCPMethod, t
 	}
 }
 
+// readableError returns the message of err and err itself. If reading the
+// message panics, as for an error joined with a nil pointer, it returns an
+// error that reports the panic instead, because spans read the message too.
+func readableError(err error) (message string, readable error) {
+	defer func() {
+		if r := recover(); r != nil {
+			readable = fmt.Errorf("reading the handler error panicked: %v", r)
+			message = readable.Error()
+		}
+	}()
+	return err.Error(), err
+}
+
 func toolTracingMiddleware(tracer tracing.Tracer) ToolHandlerMiddleware {
 	return func(next ToolHandlerFunc) ToolHandlerFunc {
 		return func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -157,8 +171,9 @@ func toolTracingMiddleware(tracer tracing.Tracer) ToolHandlerMiddleware {
 			result, err := next(ctx, request)
 			switch {
 			case err != nil:
-				span.SetStatus(tracing.StatusError, err.Error())
-				span.RecordError(err)
+				message, recorded := readableError(err)
+				span.SetStatus(tracing.StatusError, message)
+				span.RecordError(recorded)
 			case result != nil && result.IsError:
 				const msg = "tool returned error result"
 				span.SetStatus(tracing.StatusError, msg)
