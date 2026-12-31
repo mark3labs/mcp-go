@@ -95,6 +95,9 @@ func NewGetTaskResult(task Task) GetTaskResult {
 
 // NewListTasksResult creates a ListTasksResult with the given tasks.
 func NewListTasksResult(tasks []Task) ListTasksResult {
+	if tasks == nil {
+		tasks = []Task{}
+	}
 	return ListTasksResult{
 		Tasks: tasks,
 	}
