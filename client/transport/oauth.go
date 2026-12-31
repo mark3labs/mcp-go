@@ -35,6 +35,10 @@ var ErrAuthorizationServerChanged = errors.New("authorization server changed")
 // token must not be used in place of the new one.
 var errRefreshedTokenNotSaved = errors.New("failed to save token")
 
+// errAuthorizationServerUnavailable marks a 5xx or 429 response to a refresh:
+// even with an OAuth error in its body, it doesn't refuse the refresh token.
+var errAuthorizationServerUnavailable = errors.New("authorization server unavailable")
+
 // OAuthConfig holds the OAuth configuration for the client
 type OAuthConfig struct {
 	// ClientID is the OAuth client ID
@@ -448,6 +452,57 @@ func (h *OAuthHandler) GetAuthorizationHeader(ctx context.Context) (string, erro
 	return fmt.Sprintf("%s %s", tokenType, token.AccessToken), nil
 }
 
+// connectsWithoutToken reports whether a message with this method may go out
+// without a token: those that establish the connection, which the server
+// answers with a 401 that says where to get one.
+func connectsWithoutToken(method string) bool {
+	switch mcp.MCPMethod(method) {
+	case mcp.MethodServerDiscover, mcp.MethodInitialize, mcp.MethodNotificationInitialized:
+		return true
+	default:
+		return false
+	}
+}
+
+// authorizeRequest adds the Authorization header to req. Without a usable
+// token it returns an error, so that nothing goes out as anonymous. The
+// exception is a req that establishes the connection, as connecting tells: it
+// is left as it is, because the server's 401 response says where to get a
+// token (RFC 9728 §5.1), which is needed before the first authorization. A
+// token that could not be refreshed for now is an error for that one too.
+func (h *OAuthHandler) authorizeRequest(ctx context.Context, req *http.Request, connecting bool) error {
+	header, err := h.GetAuthorizationHeader(ctx)
+	var refreshErr *tokenRefreshError
+	switch {
+	case err == nil:
+		req.Header.Set("Authorization", header)
+		return nil
+	case errors.As(err, &refreshErr):
+		return fmt.Errorf("%w: %w", &OAuthAuthorizationRequiredError{Handler: h}, err)
+	case !errors.Is(err, ErrOAuthAuthorizationRequired):
+		return fmt.Errorf("failed to get authorization header: %w", err)
+	case connecting:
+		return nil
+	default:
+		return &OAuthAuthorizationRequiredError{Handler: h}
+	}
+}
+
+// tokenRefreshError is a refresh that failed without the authorization server
+// refusing it, for example on a network error or a 5xx. It matches
+// ErrOAuthAuthorizationRequired.
+type tokenRefreshError struct {
+	cause error
+}
+
+func (e *tokenRefreshError) Error() string {
+	return fmt.Sprintf("failed to refresh the token: %v", e.cause)
+}
+
+func (e *tokenRefreshError) Unwrap() []error {
+	return []error{ErrOAuthAuthorizationRequired, e.cause}
+}
+
 // getValidToken returns a valid token, refreshing if necessary
 func (h *OAuthHandler) getValidToken(ctx context.Context) (*Token, error) {
 	token, err := h.config.TokenStore.GetToken(ctx)
@@ -489,13 +544,17 @@ func (h *OAuthHandler) getValidToken(ctx context.Context) (*Token, error) {
 			return nil, refresh.err
 		}
 		var oauthErr OAuthError
-		if !token.IsExpired() && token.AccessToken != "" && !errors.As(refresh.err, &oauthErr) {
+		refused := errors.As(refresh.err, &oauthErr) && !errors.Is(refresh.err, errAuthorizationServerUnavailable)
+		if refused || errors.Is(refresh.err, ErrNoToken) {
+			return nil, ErrOAuthAuthorizationRequired
+		}
+		if !token.IsExpired() && token.AccessToken != "" {
 			if err := h.checkKnownTokenIssuer(token); err != nil {
 				return nil, err
 			}
 			return token, nil
 		}
-		return nil, ErrOAuthAuthorizationRequired
+		return nil, &tokenRefreshError{cause: refresh.err}
 	}
 	return refresh.token, nil
 }
@@ -592,7 +651,11 @@ func (h *OAuthHandler) refreshToken(ctx context.Context, refreshToken, issuer st
 	// 201 Created for successful token responses.
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		body := readErrorBody(resp.Body)
-		return nil, extractOAuthError(body, resp.StatusCode, "refresh token request failed")
+		err := extractOAuthError(body, resp.StatusCode, "refresh token request failed")
+		if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests {
+			return nil, fmt.Errorf("%w: %w", errAuthorizationServerUnavailable, err)
+		}
+		return nil, err
 	}
 
 	// Read the response body for parsing
@@ -668,10 +731,17 @@ func extractOAuthError(body []byte, statusCode int, context string) error {
 // header, prefer HandleUnauthorizedResponse, which applies origin
 // validation before storing.
 func (h *OAuthHandler) SetProtectedResourceMetadataURL(u string) {
+	h.setProtectedResourceMetadataURL(u, false)
+}
+
+func (h *OAuthHandler) setProtectedResourceMetadataURL(u string, onlyNew bool) {
 	h.credentialsMu.Lock()
 	defer h.credentialsMu.Unlock()
 	h.metadataMu.Lock()
 	defer h.metadataMu.Unlock()
+	if onlyNew && h.config.ProtectedResourceMetadataURL == u {
+		return
+	}
 	h.config.ProtectedResourceMetadataURL = u
 	h.serverMetadata = nil
 	h.metadataFetchErr = nil
@@ -702,6 +772,13 @@ func (h *OAuthHandler) SetProtectedResourceMetadataURL(u string) {
 //
 // It is safe to call with a nil response.
 func (h *OAuthHandler) HandleUnauthorizedResponse(resp *http.Response) {
+	h.handleUnauthorizedResponse(resp, false)
+}
+
+// handleUnauthorizedResponse does the work of
+// [OAuthHandler.HandleUnauthorizedResponse]. With onlyNew, a metadata URL that
+// is already known changes nothing.
+func (h *OAuthHandler) handleUnauthorizedResponse(resp *http.Response, onlyNew bool) {
 	if resp == nil {
 		return
 	}
@@ -710,7 +787,7 @@ func (h *OAuthHandler) HandleUnauthorizedResponse(resp *http.Response) {
 			if err := h.validateAdvertisedPRMURL(candidate); err != nil {
 				continue
 			}
-			h.SetProtectedResourceMetadataURL(candidate)
+			h.setProtectedResourceMetadataURL(candidate, onlyNew)
 			return
 		}
 	}
@@ -1138,7 +1215,8 @@ func (h *OAuthHandler) fetchServerMetadata(ctx context.Context) (metadataDiscove
 	// addressed resource — same scheme and host, and a path equal to or a
 	// segment-aware prefix of the addressed path (see resourceBindsToURL) —
 	// so servers mounted at /mcp that declare their origin as the resource
-	// keep working while a resource naming another server is rejected.
+	// keep working while a resource naming another server is rejected. That
+	// also goes for a server that advertises one of its well-known URLs.
 	if explicitMetadataURL {
 		if protectedResource.Resource == "" {
 			return metadataDiscoveryResult{}, fmt.Errorf(
@@ -1146,7 +1224,11 @@ func (h *OAuthHandler) fetchServerMetadata(ctx context.Context) (metadataDiscove
 				protectedResourceURL,
 			)
 		}
-		if !resourceIdentifiersEqual(protectedResource.Resource, baseURL) {
+		matches := resourceIdentifiersEqual(protectedResource.Resource, baseURL)
+		if !matches && isWellKnownProtectedResourceURL(protectedResourceURL, baseURL) {
+			matches = resourceBindsToURL(protectedResource.Resource, baseURL)
+		}
+		if !matches {
 			return metadataDiscoveryResult{}, fmt.Errorf(
 				"advertised protected resource metadata declares resource %q which does not match base URL %q",
 				protectedResource.Resource, baseURL,
@@ -1270,6 +1352,23 @@ func (h *OAuthHandler) fetchRootProtectedResource(ctx context.Context, baseURL, 
 		return nil
 	}
 	return &doc
+}
+
+// isWellKnownProtectedResourceURL reports whether metadataURL is one of the
+// two URLs where discovery looks for baseURL's protected resource metadata on
+// its own: at the path of the MCP endpoint, or at the root.
+func isWellKnownProtectedResourceURL(metadataURL, baseURL string) bool {
+	u, err := url.Parse(baseURL)
+	if err != nil {
+		return false
+	}
+	for _, path := range []string{strings.TrimSuffix(u.EscapedPath(), "/"), ""} {
+		wellKnown := u.Scheme + "://" + u.Host + "/.well-known/oauth-protected-resource" + path
+		if resourceIdentifiersEqual(metadataURL, wellKnown) {
+			return true
+		}
+	}
+	return false
 }
 
 // buildWellKnownURL constructs a well-known discovery URL by inserting the

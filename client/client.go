@@ -456,7 +456,9 @@ func outboundHeader(header http.Header, requestMethod string) http.Header {
 // taken to be legacy, and the classic initialize handshake is performed instead.
 // A successful discovery or an UnsupportedProtocolVersionError with a supported
 // list identifies a modern server; negotiation failures are returned to the
-// caller rather than falling back to the legacy handshake.
+// caller rather than falling back to the legacy handshake. So is an
+// [OAuthAuthorizationRequiredError], which says nothing about the server's
+// era: call Initialize again once authorized.
 func (c *Client) Initialize(
 	ctx context.Context,
 	request mcp.InitializeRequest,
@@ -480,7 +482,7 @@ func (c *Client) Initialize(
 			c.initialized.Store(true)
 			return initializeResultFromDiscover(c.protocolVersion, discovered), nil
 		}
-		if modern {
+		if modern || errors.Is(err, transport.ErrOAuthAuthorizationRequired) {
 			return nil, err
 		}
 	}

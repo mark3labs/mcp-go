@@ -934,6 +934,7 @@ func (c *StreamableHTTP) SendRequest(
 	resp, err := c.sendHTTP(ctx, http.MethodPost, bytes.NewReader(requestBody), "application/json, text/event-stream", request.Header, sendHTTPOptions{
 		startsSession:       c.startsConnection(request),
 		allowModernNotFound: true,
+		withoutToken:        connectsWithoutToken(request.Method),
 	})
 	if err != nil {
 		cancel()
@@ -962,32 +963,8 @@ func (c *StreamableHTTP) SendRequest(
 	// Check if we got an error response
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted {
 
-		// Handle unauthorized error
 		if resp.StatusCode == http.StatusUnauthorized {
-			// Extract discovered metadata URL per RFC9728
-			metadataURL := extractResourceMetadataURL(resp.Header.Values("WWW-Authenticate"))
-
-			// Feed discovered URL back to OAuthHandler so next auth attempt uses it.
-			// HandleUnauthorizedResponse applies RFC 9728 origin validation — a
-			// compromised resource advertising a cross-origin PRM URL is ignored.
-			if c.oauthHandler != nil {
-				c.oauthHandler.HandleUnauthorizedResponse(resp)
-			}
-
-			// If OAuth handler exists, return OAuth-specific error
-			if c.oauthHandler != nil {
-				return nil, &OAuthAuthorizationRequiredError{
-					Handler: c.oauthHandler,
-					AuthorizationRequiredError: AuthorizationRequiredError{
-						ResourceMetadataURL: metadataURL,
-					},
-				}
-			}
-
-			// No OAuth handler, return base authorization error
-			return nil, &AuthorizationRequiredError{
-				ResourceMetadataURL: metadataURL,
-			}
+			return nil, c.unauthorizedError(resp, false)
 		}
 
 		// Per the MCP spec's backwards compatibility section: if an initialize
@@ -1101,6 +1078,8 @@ func isJSONRPCErrorBody(body []byte) bool {
 type sendHTTPOptions struct {
 	startsSession       bool
 	allowModernNotFound bool
+	// withoutToken lets the request go out without a token if there is none.
+	withoutToken bool
 	// onSession, if set, is the only session the request may go out on.
 	onSession *string
 }
@@ -1161,20 +1140,9 @@ func (c *StreamableHTTP) sendHTTP(
 
 	// Add OAuth authorization if configured
 	if c.oauthHandler != nil {
-		authHeader, err := c.oauthHandler.GetAuthorizationHeader(ctx)
-		if err != nil {
-			// If we get an authorization error, return a specific error that can be handled by the client
-			if errors.Is(err, ErrOAuthAuthorizationRequired) {
-				return nil, &OAuthAuthorizationRequiredError{
-					Handler: c.oauthHandler,
-					AuthorizationRequiredError: AuthorizationRequiredError{
-						ResourceMetadataURL: "", // No response available in this code path
-					},
-				}
-			}
-			return nil, fmt.Errorf("failed to get authorization header: %w", err)
+		if err := c.oauthHandler.authorizeRequest(ctx, req, opts.withoutToken); err != nil {
+			return nil, err
 		}
-		req.Header.Set("Authorization", authHeader)
 	}
 
 	if c.headerFunc != nil {
@@ -1363,6 +1331,9 @@ func (c *StreamableHTTP) resumeSSE(ctx context.Context, cursor *sseCursor, handl
 	}
 	// Cancel before closing the body, as SendRequest does.
 	defer func() { cancel(); resp.Body.Close() }()
+	if resp.StatusCode == http.StatusUnauthorized {
+		return false, c.unauthorizedError(resp, true)
+	}
 	if resp.StatusCode != http.StatusOK {
 		return false, fmt.Errorf("unexpected status %d", resp.StatusCode)
 	}
@@ -1513,7 +1484,9 @@ func (c *StreamableHTTP) SendNotification(ctx context.Context, notification mcp.
 	// Create HTTP request
 	ctx, cancel := c.contextAwareOfClientClose(ctx)
 
-	resp, err := c.sendHTTP(ctx, http.MethodPost, bytes.NewReader(requestBody), "application/json, text/event-stream", nil, sendHTTPOptions{})
+	resp, err := c.sendHTTP(ctx, http.MethodPost, bytes.NewReader(requestBody), "application/json, text/event-stream", nil, sendHTTPOptions{
+		withoutToken: connectsWithoutToken(notification.Method),
+	})
 	if err != nil {
 		cancel()
 		if closedErr := c.errIfClosed(); closedErr != nil {
@@ -1527,30 +1500,7 @@ func (c *StreamableHTTP) SendNotification(ctx context.Context, notification mcp.
 	case http.StatusOK, http.StatusAccepted, http.StatusNoContent:
 		return nil
 	case http.StatusUnauthorized:
-		// Extract discovered metadata URL per RFC9728
-		metadataURL := extractResourceMetadataURL(resp.Header.Values("WWW-Authenticate"))
-
-		// Feed discovered URL back to OAuthHandler so next auth attempt uses it.
-		// HandleUnauthorizedResponse applies RFC 9728 origin validation — a
-		// compromised resource advertising a cross-origin PRM URL is ignored.
-		if c.oauthHandler != nil {
-			c.oauthHandler.HandleUnauthorizedResponse(resp)
-		}
-
-		// If OAuth handler exists, return OAuth-specific error
-		if c.oauthHandler != nil {
-			return &OAuthAuthorizationRequiredError{
-				Handler: c.oauthHandler,
-				AuthorizationRequiredError: AuthorizationRequiredError{
-					ResourceMetadataURL: metadataURL,
-				},
-			}
-		}
-
-		// No OAuth handler, return base authorization error
-		return &AuthorizationRequiredError{
-			ResourceMetadataURL: metadataURL,
-		}
+		return c.unauthorizedError(resp, false)
 	default:
 		body := readErrorBody(resp.Body)
 		return fmt.Errorf(
@@ -1558,6 +1508,27 @@ func (c *StreamableHTTP) SendNotification(ctx context.Context, notification mcp.
 			resp.StatusCode,
 			body,
 		)
+	}
+}
+
+// unauthorizedError turns a 401 response into the matching authorization error
+// and passes the metadata URL it announces (RFC 9728) to the OAuth handler,
+// which ignores one from another origin.
+//
+// For a GET stream, a URL that the handler already knows changes nothing. A
+// listener whose token is refused gets the same 401 each time it reconnects,
+// and must not cancel a discovery that another caller has started.
+func (c *StreamableHTTP) unauthorizedError(resp *http.Response, stream bool) error {
+	authErr := AuthorizationRequiredError{
+		ResourceMetadataURL: extractResourceMetadataURL(resp.Header.Values("WWW-Authenticate")),
+	}
+	if c.oauthHandler == nil {
+		return &authErr
+	}
+	c.oauthHandler.handleUnauthorizedResponse(resp, stream)
+	return &OAuthAuthorizationRequiredError{
+		Handler:                    c.oauthHandler,
+		AuthorizationRequiredError: authErr,
 	}
 }
 
@@ -1739,6 +1710,10 @@ func (c *StreamableHTTP) createGETConnectionToServer(ctx, handlerCtx context.Con
 	// Check if we got an error response
 	if resp.StatusCode == http.StatusMethodNotAllowed {
 		return false, ErrGetMethodNotAllowed
+	}
+
+	if resp.StatusCode == http.StatusUnauthorized {
+		return false, c.unauthorizedError(resp, true)
 	}
 
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted {
