@@ -1305,20 +1305,31 @@ func (h *OAuthHandler) fetchRootServerMetadata(ctx context.Context, baseURL stri
 	if err != nil || strings.Trim(u.Path, "/") == "" {
 		return nil
 	}
-	root := (&url.URL{Scheme: u.Scheme, Host: u.Host}).String()
-	for _, metadataURL := range authorizationServerMetadataURLs(root) {
+	root := &url.URL{Scheme: u.Scheme, Host: u.Host}
+	for _, metadataURL := range authorizationServerMetadataURLs(root.String()) {
 		metadata, _ := h.fetchMetadataFromURL(ctx, metadataURL)
 		if metadata == nil || metadata.Issuer == "" {
 			continue
 		}
-		// The scheme and host of a URL are case-insensitive, and baseURL is
-		// spelled the way the application configured it.
-		if validateIssuer && !strings.EqualFold(strings.TrimSuffix(metadata.Issuer, "/"), root) {
+		if validateIssuer && !issuerIsRoot(metadata.Issuer, root) {
 			continue
 		}
 		return metadata
 	}
 	return nil
+}
+
+// issuerIsRoot reports whether issuer names root, the origin of an MCP server,
+// and nothing beyond it. Only the origin is normalized (via sameOrigin), since
+// root is spelled the way the application configured it. A path or userinfo
+// makes it another issuer, and an issuer has no query or fragment (RFC 8414
+// §2). A single trailing slash is ignored.
+func issuerIsRoot(issuer string, root *url.URL) bool {
+	u, err := url.Parse(issuer)
+	if err != nil || !sameOrigin(u, root) {
+		return false
+	}
+	return (u.Path == "" || u.Path == "/") && u.User == nil && !strings.ContainsAny(issuer, "?#")
 }
 
 // buildWellKnownURL constructs a well-known discovery URL by inserting the

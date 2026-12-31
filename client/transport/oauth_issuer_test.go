@@ -173,3 +173,58 @@ func TestOAuthHandler_RootMetadataForAnotherIssuer(t *testing.T) {
 		})
 	}
 }
+
+// The root of the MCP server's host may only speak for its own origin. Origins
+// are compared with sameOrigin: strings.EqualFold would also match "k" with the
+// Kelvin sign, and one lowercase sigma with the other, although net/http dials
+// the latter two as different hosts.
+func TestOAuthHandler_RootMetadataIssuerComparison(t *testing.T) {
+	tests := []struct {
+		name    string
+		baseURL string
+		issuer  string
+		want    bool
+	}{
+		{name: "same origin", baseURL: "https://mcp.example.com/mcp", issuer: "https://mcp.example.com", want: true},
+		{name: "trailing slash", baseURL: "https://mcp.example.com/mcp", issuer: "https://mcp.example.com/", want: true},
+		{name: "letter case", baseURL: "https://MCP.example.com/mcp", issuer: "https://mcp.example.com", want: true},
+		{name: "explicit default port", baseURL: "https://mcp.example.com:443/mcp", issuer: "https://mcp.example.com", want: true},
+		{name: "host outside ASCII", baseURL: "https://λόγο\u03c2.example.com/mcp", issuer: "https://λόγο\u03c2.example.com", want: true},
+		{name: "host that differs in a Kelvin sign", baseURL: "https://mcp.key.com/mcp", issuer: "https://mcp.\u212aey.com"},
+		{name: "host that differs in a sigma", baseURL: "https://λόγο\u03c2.example.com/mcp", issuer: "https://λόγο\u03c3.example.com"},
+		{name: "other port", baseURL: "https://mcp.example.com/mcp", issuer: "https://mcp.example.com:8443"},
+		{name: "other scheme", baseURL: "https://mcp.example.com/mcp", issuer: "http://mcp.example.com"},
+		{name: "path", baseURL: "https://mcp.example.com/mcp", issuer: "https://mcp.example.com/mcp"},
+		{name: "query", baseURL: "https://mcp.example.com/mcp", issuer: "https://mcp.example.com?tenant=1"},
+		{name: "empty query", baseURL: "https://mcp.example.com/mcp", issuer: "https://mcp.example.com?"},
+		{name: "fragment", baseURL: "https://mcp.example.com/mcp", issuer: "https://mcp.example.com#tenant"},
+		{name: "empty fragment", baseURL: "https://mcp.example.com/mcp", issuer: "https://mcp.example.com#"},
+		{name: "userinfo", baseURL: "https://mcp.example.com/mcp", issuer: "https://tenant@mcp.example.com"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			handler := NewOAuthHandler(OAuthConfig{
+				RedirectURI: "http://localhost:8085/callback",
+				HTTPClient: &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					w := httptest.NewRecorder()
+					if r.URL.Path != "/.well-known/oauth-authorization-server" {
+						w.WriteHeader(http.StatusNotFound)
+						return w.Result(), nil
+					}
+					assert.NoError(t, json.NewEncoder(w).Encode(AuthServerMetadata{
+						Issuer:                tt.issuer,
+						AuthorizationEndpoint: "https://root.example.com/authorize",
+						TokenEndpoint:         "https://root.example.com/token",
+					}))
+					return w.Result(), nil
+				})},
+			})
+			handler.SetBaseURL(tt.baseURL)
+
+			metadata, err := handler.GetServerMetadata(t.Context())
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, metadata.AuthorizationEndpoint == "https://root.example.com/authorize",
+				"authorization endpoint: %s", metadata.AuthorizationEndpoint)
+		})
+	}
+}
