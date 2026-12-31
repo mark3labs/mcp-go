@@ -154,6 +154,27 @@ func TestOAuthHandler_HostMetadataAtTheRoot(t *testing.T) {
 			wantEndpoint:  "/authorize",
 			wantRequested: []string{rootPRM, rootAS, rootOIDC},
 		},
+		{
+			name:          "host that answers unknown paths with empty JSON does not hide the root",
+			endpoint:      "/v1/mcp",
+			docs:          map[string]string{pathPRM: `{}`, rootPRM: `{}`, pathAS: `{}`, pathOIDC: `{}`, oidcPath: `{}`, rootAS: "/v1/authorize"},
+			wantEndpoint:  "/v1/authorize",
+			wantRequested: []string{pathPRM, rootPRM, pathAS, pathOIDC, oidcPath, rootAS},
+		},
+		{
+			name:          "empty JSON for an endpoint at the root does not hide its metadata",
+			endpoint:      "/",
+			docs:          map[string]string{rootPRM: `{}`, rootAS: "/v1/authorize"},
+			wantEndpoint:  "/v1/authorize",
+			wantRequested: []string{rootPRM, rootAS},
+		},
+		{
+			name:          "empty JSON everywhere leaves the default endpoints",
+			endpoint:      "/v1/mcp",
+			docs:          map[string]string{pathPRM: `{}`, rootPRM: `{}`, pathAS: `{}`, pathOIDC: `{}`, oidcPath: `{}`, rootAS: `{}`, rootOIDC: `{}`},
+			wantEndpoint:  "/authorize",
+			wantRequested: []string{pathPRM, rootPRM, pathAS, pathOIDC, oidcPath, rootAS, rootOIDC},
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -199,4 +220,46 @@ func TestOAuthHandler_HostMetadataAtTheRoot(t *testing.T) {
 			assert.Equal(t, tt.wantRequested, requested)
 		})
 	}
+}
+
+// TestOAuthHandler_AdvertisedEmptyResourceMetadataIsAnError is the counterpart:
+// a server that advertises a metadata URL has said where to look, so nothing
+// else is tried when that URL answers with empty JSON.
+func TestOAuthHandler_AdvertisedEmptyResourceMetadataIsAnError(t *testing.T) {
+	var (
+		mu        sync.Mutex
+		requested []string
+	)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		requested = append(requested, r.URL.Path)
+		mu.Unlock()
+		if r.URL.Path != "/.well-known/oauth-authorization-server" {
+			_, _ = w.Write([]byte(`{}`))
+			return
+		}
+		origin := "http://" + r.Host
+		assert.NoError(t, json.NewEncoder(w).Encode(AuthServerMetadata{
+			Issuer:                origin,
+			AuthorizationEndpoint: origin + "/v1/authorize",
+			TokenEndpoint:         origin + "/v1/token",
+		}))
+	}))
+	defer server.Close()
+
+	handler := NewOAuthHandler(OAuthConfig{
+		ClientID:    "test-client",
+		RedirectURI: "http://localhost/callback",
+		TokenStore:  NewMemoryTokenStore(),
+		PKCEEnabled: true,
+	})
+	handler.SetBaseURL(server.URL + "/v1/mcp")
+	handler.SetProtectedResourceMetadataURL(server.URL + "/advertised")
+
+	_, err := handler.GetServerMetadata(t.Context())
+	require.ErrorContains(t, err, "omits required resource field")
+
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, []string{"/advertised"}, requested)
 }

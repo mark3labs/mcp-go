@@ -2674,6 +2674,15 @@ func TestOAuthHandler_GetServerMetadata_RootProtectedResourceMetadata(t *testing
 			wantResource: func(origin string) string { return origin + "/mcp" },
 		},
 		{
+			name: "empty JSON at the endpoint path does not hide the document at the root",
+			docs: func(origin string) map[string]string {
+				return map[string]string{pathPRM: `{}`, rootPRM: resourceJSON(origin, authServer.URL)}
+			},
+			wantEndpoint: func(string) string { return authServer.URL + "/as-authorize" },
+			wantResource: func(origin string) string { return origin },
+			wantRoot:     true,
+		},
+		{
 			name: "root document of another resource is not used",
 			docs: func(origin string) map[string]string {
 				return map[string]string{rootPRM: resourceJSON(origin+"/other", authServer.URL)}

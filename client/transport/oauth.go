@@ -1083,12 +1083,24 @@ func (h *OAuthHandler) fetchServerMetadata(ctx context.Context) (metadataDiscove
 	defer resp.Body.Close()
 
 	var protectedResource OAuthProtectedResource
+	found := resp.StatusCode == http.StatusOK
+	if found {
+		if err := json.NewDecoder(newBoundedReader(resp.Body, maxOAuthBodyBytes)).Decode(&protectedResource); err != nil {
+			return metadataDiscoveryResult{}, fmt.Errorf("failed to decode protected resource response: %w", err)
+		}
+		// A host may answer unknown paths with JSON such as {}. At a URL the
+		// server didn't advertise, a document that names neither a resource nor
+		// an authorization server therefore counts as no document.
+		if !explicitMetadataURL && protectedResource.Resource == "" && len(protectedResource.AuthorizationServers) == 0 {
+			found = false
+		}
+	}
 
 	// If we can't get the protected resource metadata, try OAuth Authorization Server discovery.
 	// However, if the resource_metadata URL was explicitly provided (via RFC 9728), don't
 	// fall back to baseURL-derived discovery — the server specifically indicated where to
 	// find metadata, so falling back would mask the signal.
-	if resp.StatusCode != http.StatusOK {
+	if !found {
 		if explicitMetadataURL {
 			return metadataDiscoveryResult{}, fmt.Errorf("protected resource metadata discovery failed for explicit URL %q: status %d", protectedResourceURL, resp.StatusCode)
 		}
@@ -1122,8 +1134,6 @@ func (h *OAuthHandler) fetchServerMetadata(ctx context.Context) (metadataDiscove
 			return metadataDiscoveryResult{metadata: metadata}, nil
 		}
 		protectedResource = *rootResource
-	} else if err := json.NewDecoder(newBoundedReader(resp.Body, maxOAuthBodyBytes)).Decode(&protectedResource); err != nil {
-		return metadataDiscoveryResult{}, fmt.Errorf("failed to decode protected resource response: %w", err)
 	}
 
 	// RFC 9728 §3.3/§7.3: the resource identifier a protected resource
