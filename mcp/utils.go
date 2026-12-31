@@ -815,24 +815,26 @@ func ParseSamplingContent(content any) (any, error) {
 // ParseCreateMessageParams decodes a sampling request from the wire, keeping
 // the original structured tool results alongside the decoded values.
 func ParseCreateMessageParams(data json.RawMessage) (CreateMessageParams, error) {
-	var params CreateMessageParams
-	if err := json.Unmarshal(data, &params); err != nil {
-		return CreateMessageParams{}, fmt.Errorf("failed to unmarshal params: %w", err)
-	}
 	var wire struct {
+		CreateMessageParams
 		Messages []struct {
+			Role    Role            `json:"role"`
 			Content json.RawMessage `json:"content"`
 		} `json:"messages"`
 	}
 	if err := json.Unmarshal(data, &wire); err != nil {
-		return CreateMessageParams{}, err
+		return CreateMessageParams{}, fmt.Errorf("failed to unmarshal params: %w", err)
 	}
-	for i := range params.Messages {
-		content, err := parseWireSamplingContent(params.Messages[i].Content, wire.Messages[i].Content)
+	params := wire.CreateMessageParams
+	if wire.Messages != nil {
+		params.Messages = make([]SamplingMessage, len(wire.Messages))
+	}
+	for i, message := range wire.Messages {
+		content, err := parseWireSamplingContent(message.Content)
 		if err != nil {
 			return CreateMessageParams{}, fmt.Errorf("messages[%d]: %w", i, err)
 		}
-		params.Messages[i].Content = content
+		params.Messages[i] = SamplingMessage{Role: message.Role, Content: content}
 	}
 	return params, nil
 }
@@ -840,40 +842,32 @@ func ParseCreateMessageParams(data json.RawMessage) (CreateMessageParams, error)
 // ParseCreateMessageResult decodes a sampling response from the wire, keeping
 // the original structured tool results alongside the decoded values.
 func ParseCreateMessageResult(data json.RawMessage) (*CreateMessageResult, error) {
-	var result CreateMessageResult
-	if err := json.Unmarshal(data, &result); err != nil {
-		return nil, fmt.Errorf("failed to unmarshal sampling response: %w", err)
-	}
 	var wire struct {
+		CreateMessageResult
 		Content json.RawMessage `json:"content"`
 	}
 	if err := json.Unmarshal(data, &wire); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("failed to unmarshal sampling response: %w", err)
 	}
-	content, err := parseWireSamplingContent(result.Content, wire.Content)
+	content, err := parseWireSamplingContent(wire.Content)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse sampling response content: %w", err)
 	}
+	result := wire.CreateMessageResult
 	result.Content = content
 	return &result, nil
 }
 
-func parseWireSamplingContent(value any, raw json.RawMessage) (any, error) {
+func parseWireSamplingContent(raw json.RawMessage) (any, error) {
+	value, err := decodeContentValue(raw)
+	if err != nil {
+		return nil, err
+	}
 	content, err := ParseSamplingContent(value)
 	if err != nil {
 		return nil, err
 	}
 	switch blocks := content.(type) {
-	case ToolUseContent:
-		var fields map[string]json.RawMessage
-		if err := json.Unmarshal(raw, &fields); err != nil {
-			return nil, err
-		}
-		blocks.Input, err = decodeToolUseInput(fields["input"])
-		if err != nil {
-			return nil, err
-		}
-		return blocks, nil
 	case ToolResultContent:
 		if blocks.StructuredContent != nil {
 			var fields map[string]json.RawMessage
@@ -886,51 +880,42 @@ func parseWireSamplingContent(value any, raw json.RawMessage) (any, error) {
 	case []Content:
 		var fields []map[string]json.RawMessage
 		for i, block := range blocks {
-			switch result := block.(type) {
-			case ToolUseContent:
-				if fields == nil {
-					if err := json.Unmarshal(raw, &fields); err != nil {
-						return nil, err
-					}
-				}
-				result.Input, err = decodeToolUseInput(fields[i]["input"])
-				if err != nil {
+			result, ok := block.(ToolResultContent)
+			if !ok || result.StructuredContent == nil {
+				continue
+			}
+			if fields == nil {
+				if err := json.Unmarshal(raw, &fields); err != nil {
 					return nil, err
 				}
-				blocks[i] = result
-			case ToolResultContent:
-				if result.StructuredContent == nil {
-					continue
-				}
-				if fields == nil {
-					if err := json.Unmarshal(raw, &fields); err != nil {
-						return nil, err
-					}
-				}
-				result.RawStructuredContent = fields[i]["structuredContent"]
-				blocks[i] = result
 			}
+			result.RawStructuredContent = fields[i]["structuredContent"]
+			blocks[i] = result
 		}
 	}
 	return content, nil
 }
 
-// decodeToolUseInput preserves integers outside the safe float64 range,
+func contentDecoder(raw json.RawMessage) *json.Decoder {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	return decoder
+}
+
+// decodeContentValue preserves integers outside the safe float64 range,
 // including numbers nested in objects or arrays.
-func decodeToolUseInput(raw json.RawMessage) (any, error) {
+func decodeContentValue(raw json.RawMessage) (any, error) {
 	if len(raw) == 0 {
 		return nil, nil
 	}
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	decoder.UseNumber()
 	var input any
-	if err := decoder.Decode(&input); err != nil {
+	if err := contentDecoder(raw).Decode(&input); err != nil {
 		return nil, err
 	}
-	return preserveToolUseInputNumbers(input), nil
+	return preserveWideIntegers(input), nil
 }
 
-func preserveToolUseInputNumbers(input any) any {
+func preserveWideIntegers(input any) any {
 	switch value := input.(type) {
 	case json.Number:
 		if integer, ok := integerRequestNumber(value); ok {
@@ -944,11 +929,11 @@ func preserveToolUseInputNumbers(input any) any {
 		}
 	case map[string]any:
 		for key, member := range value {
-			value[key] = preserveToolUseInputNumbers(member)
+			value[key] = preserveWideIntegers(member)
 		}
 	case []any:
 		for i, member := range value {
-			value[i] = preserveToolUseInputNumbers(member)
+			value[i] = preserveWideIntegers(member)
 		}
 	}
 	return input
@@ -994,7 +979,7 @@ func ParseGetPromptResult(rawMessage *json.RawMessage) (*GetPromptResult, error)
 	}
 
 	var jsonContent map[string]any
-	if err := json.Unmarshal(*rawMessage, &jsonContent); err != nil {
+	if err := contentDecoder(*rawMessage).Decode(&jsonContent); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal response: %w", err)
 	}
 
@@ -1051,6 +1036,7 @@ func ParseGetPromptResult(rawMessage *json.RawMessage) (*GetPromptResult, error)
 			}
 
 			// Process content
+			preserveWideIntegers(contentMap)
 			content, err := ParseContent(contentMap)
 			if err != nil {
 				return nil, err
@@ -1136,7 +1122,7 @@ func ParseReadResourceResult(rawMessage *json.RawMessage) (*ReadResourceResult, 
 	}
 
 	var jsonContent map[string]any
-	if err := json.Unmarshal(*rawMessage, &jsonContent); err != nil {
+	if err := contentDecoder(*rawMessage).Decode(&jsonContent); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal response: %w", err)
 	}
 
@@ -1183,6 +1169,7 @@ func ParseReadResourceResult(rawMessage *json.RawMessage) (*ReadResourceResult, 
 		}
 
 		// Process content
+		preserveWideIntegers(contentMap["_meta"])
 		content, err := ParseResourceContents(contentMap)
 		if err != nil {
 			return nil, err

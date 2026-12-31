@@ -1491,23 +1491,26 @@ func (e *EmbeddedResource) UnmarshalJSON(data []byte) error {
 	}
 
 	var resource ResourceContents
+	decoder := contentDecoder(raw.Resource)
 	if _, ok := resourceFields["text"]; ok {
 		var textResource TextResourceContents
-		if err := json.Unmarshal(raw.Resource, &textResource); err != nil {
+		if err := decoder.Decode(&textResource); err != nil {
 			return fmt.Errorf("unmarshaling embedded text resource: %w", err)
 		}
 		if textResource.URI == "" {
 			return fmt.Errorf("unmarshaling embedded text resource: %w", ErrEmbeddedResourceMissingURI)
 		}
+		preserveWideIntegers(textResource.Meta)
 		resource = textResource
 	} else if _, ok := resourceFields["blob"]; ok {
 		var blobResource BlobResourceContents
-		if err := json.Unmarshal(raw.Resource, &blobResource); err != nil {
+		if err := decoder.Decode(&blobResource); err != nil {
 			return fmt.Errorf("unmarshaling embedded blob resource: %w", err)
 		}
 		if blobResource.URI == "" {
 			return fmt.Errorf("unmarshaling embedded blob resource: %w", ErrEmbeddedResourceMissingURI)
 		}
+		preserveWideIntegers(blobResource.Meta)
 		resource = blobResource
 	} else {
 		return fmt.Errorf("unmarshaling embedded resource: %w", ErrEmbeddedResourceMissingVariant)
@@ -1557,7 +1560,7 @@ func (t *ToolUseContent) UnmarshalJSON(data []byte) error {
 	if raw.Input == nil {
 		return nil
 	}
-	input, err := decodeToolUseInput(raw.Input)
+	input, err := decodeContentValue(raw.Input)
 	if err != nil {
 		return err
 	}
