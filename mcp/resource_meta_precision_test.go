@@ -31,6 +31,23 @@ func TestReadResourcePreservesMetadataIntegers(t *testing.T) {
 	assert.Contains(t, string(forwarded), `"id":18446744073709551615`)
 }
 
+func TestContentParsersRejectNumberOverflowOutsideResourceMeta(t *testing.T) {
+	const block = `{"type":"text","text":"ok","_meta":{"x":1e400}}`
+	prompt := json.RawMessage(`{"messages":[{"role":"user","content":` + block + `}]}`)
+	_, err := ParseGetPromptResult(&prompt)
+	assert.Error(t, err)
+	_, err = ParseCreateMessageParams(prompt)
+	assert.Error(t, err)
+	_, err = ParseCreateMessageResult(json.RawMessage(`{"role":"assistant","content":` + block + `}`))
+	assert.Error(t, err)
+
+	extra := json.RawMessage(`{"contents":[],"messages":[],"extra":[1e400]}`)
+	_, err = ParseReadResourceResult(&extra)
+	assert.Error(t, err)
+	_, err = ParseGetPromptResult(&extra)
+	assert.Error(t, err)
+}
+
 func TestSamplingKeepsOrdinaryContentNumberTypes(t *testing.T) {
 	raw := json.RawMessage(`{"messages":[{"role":"user","content":[
 		{"type":"tool_result","toolUseId":"call","content":[],"structuredContent":{"count":9007199254740992}},

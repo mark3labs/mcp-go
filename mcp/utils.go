@@ -863,7 +863,7 @@ func parseWireSamplingContent(raw json.RawMessage) (any, error) {
 		return nil, nil
 	}
 	var value any
-	if err := contentDecoder(raw).Decode(&value); err != nil {
+	if err := decodeWireContent(raw, &value); err != nil {
 		return nil, err
 	}
 	normalizeContentNumbers(value)
@@ -904,6 +904,38 @@ func contentDecoder(raw json.RawMessage) *json.Decoder {
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.UseNumber()
 	return decoder
+}
+
+// decodeWireContent keeps the original number tokens for resource metadata
+// without widening the range accepted by the old generic JSON decoder.
+func decodeWireContent[T any](raw json.RawMessage, dst *T) error {
+	if err := contentDecoder(raw).Decode(dst); err != nil {
+		return err
+	}
+	return checkNumberRange(*dst)
+}
+
+func checkNumberRange(v any) error {
+	switch value := v.(type) {
+	case json.Number:
+		if _, err := value.Float64(); err != nil {
+			var f float64
+			return json.Unmarshal([]byte(value), &f)
+		}
+	case []any:
+		for _, item := range value {
+			if err := checkNumberRange(item); err != nil {
+				return err
+			}
+		}
+	case map[string]any:
+		for _, item := range value {
+			if err := checkNumberRange(item); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // decodeToolUseInput preserves integers outside the safe float64 range,
@@ -1007,7 +1039,7 @@ func ParseGetPromptResult(rawMessage *json.RawMessage) (*GetPromptResult, error)
 	}
 
 	var jsonContent map[string]any
-	if err := contentDecoder(*rawMessage).Decode(&jsonContent); err != nil {
+	if err := decodeWireContent(*rawMessage, &jsonContent); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal response: %w", err)
 	}
 
@@ -1150,7 +1182,7 @@ func ParseReadResourceResult(rawMessage *json.RawMessage) (*ReadResourceResult, 
 	}
 
 	var jsonContent map[string]any
-	if err := contentDecoder(*rawMessage).Decode(&jsonContent); err != nil {
+	if err := decodeWireContent(*rawMessage, &jsonContent); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal response: %w", err)
 	}
 
