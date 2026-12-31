@@ -106,6 +106,8 @@ type TokenStore interface {
 	// SaveToken saves a token.
 	// Returns context.Canceled or context.DeadlineExceeded if ctx is cancelled.
 	// Returns other errors for operational failures (I/O, database, etc.).
+	// It must not call back into the OAuthHandler, which holds a lock while
+	// it saves a token.
 	SaveToken(ctx context.Context, token *Token) error
 }
 
@@ -382,8 +384,9 @@ type OAuthHandler struct {
 	registeredAuthMethod string
 	assertedIssuer       string // immutable application assertion for raw refresh tokens
 	// credentialsMu protects mutable credentials, binding, registration flights and
-	// publication. Lock order is credentialsMu then metadataMu; neither is held
-	// during HTTP I/O. Publication may hold credentialsMu during TokenStore I/O.
+	// publication of tokens and discovery results. Lock order is credentialsMu
+	// then metadataMu; neither is held during HTTP I/O. Publication may hold
+	// credentialsMu during TokenStore I/O.
 	credentialsMu      sync.Mutex
 	credentialsVersion uint64
 	tokenVersion       uint64 // increments whenever saveBoundToken saves a token
@@ -889,8 +892,8 @@ type metadataDiscoveryResult struct {
 // honors its own ctx cancellation. The underlying discovery is cancelled when
 // the last waiter leaves or when SetProtectedResourceMetadataURL invalidates
 // the current generation. metadataMu is taken only to snapshot configuration
-// inputs before the fetch and to publish the result afterwards; it is
-// intentionally NOT held while HTTP requests are in flight (#871).
+// inputs before the fetch and, after credentialsMu, to publish the result
+// afterwards; neither is held while HTTP requests are in flight (#871).
 func (h *OAuthHandler) getServerMetadata(ctx context.Context) (*AuthServerMetadata, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -963,6 +966,10 @@ func (h *OAuthHandler) runMetadataDiscovery(ctx context.Context, flight *metadat
 			fetchErr = errors.New("authorization server metadata discovery exited unexpectedly")
 		}
 
+		// saveBoundToken holds credentialsMu from its issuer check until the
+		// token is saved. The issuer must not change in between.
+		h.credentialsMu.Lock()
+		defer h.credentialsMu.Unlock()
 		h.metadataMu.Lock()
 		active := h.metadataFlight == flight
 		if active {
@@ -1027,7 +1034,7 @@ func (h *OAuthHandler) publishMetadataDiscoveryLocked(
 // by the mutex are not blocked on network I/O. Configuration inputs are
 // snapshotted under the lock before the first request is issued; the
 // caller (getServerMetadata) is responsible for publishing the returned
-// result back into the handler under metadataMu.
+// result back into the handler under credentialsMu and metadataMu.
 func (h *OAuthHandler) fetchServerMetadata(ctx context.Context) (metadataDiscoveryResult, error) {
 	// Snapshot config and base URL under the lock; release before any HTTP I/O.
 	h.metadataMu.Lock()

@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -212,4 +214,90 @@ func TestOAuth_DiscoveryResetKeepsBoundResource(t *testing.T) {
 	h.SetProtectedResourceMetadataURL(prm)
 	assert.Empty(t, h.getResourceURL())
 	assert.Equal(t, resource, credentials.resourceURL)
+}
+
+// gatedTokenStore blocks in SaveToken, before the token is stored.
+type gatedTokenStore struct {
+	*MemoryTokenStore
+	saving, release chan struct{}
+}
+
+func (s *gatedTokenStore) SaveToken(ctx context.Context, token *Token) error {
+	close(s.saving)
+	<-s.release
+	return s.MemoryTokenStore.SaveToken(ctx, token)
+}
+
+// discoveryAwaitsLock reports whether a finished discovery is blocked on a
+// mutex before it publishes its result.
+func discoveryAwaitsLock() bool {
+	stacks := make([]byte, 1<<20)
+	stacks = stacks[:runtime.Stack(stacks, true)]
+	for goroutine := range strings.SplitSeq(string(stacks), "\n\n") {
+		header, _, _ := strings.Cut(goroutine, "\n")
+		if strings.Contains(header, "[sync.Mutex.Lock") && strings.Contains(goroutine, "runMetadataDiscovery.func") {
+			return true
+		}
+	}
+	return false
+}
+
+// TestOAuth_DiscoveryDoesNotOvertakeTokenSave covers a discovery that finds a
+// new authorization server after saveBoundToken has checked the issuer and
+// before the token is stored. The stale token must not replace one that another
+// user of the store saves for the new server.
+func TestOAuth_DiscoveryDoesNotOvertakeTokenSave(t *testing.T) {
+	a, b := newBindingServer(t, "a", ""), newBindingServer(t, "b", "")
+	prm, migrate := bindingResource(t, a, b)
+	store := &gatedTokenStore{NewMemoryTokenStore(), make(chan struct{}), make(chan struct{})}
+	require.NoError(t, store.MemoryTokenStore.SaveToken(t.Context(), &Token{Issuer: a.URL, RefreshToken: "old"}))
+	h := NewOAuthHandler(OAuthConfig{
+		ClientID: "client", RedirectURI: prm + "/callback", ProtectedResourceMetadataURL: prm, TokenStore: store,
+	})
+
+	gate := make(chan struct{})
+	releaseRefresh := sync.OnceFunc(func() { close(gate) })
+	t.Cleanup(releaseRefresh)
+	releaseSave := sync.OnceFunc(func() { close(store.release) })
+	t.Cleanup(releaseSave)
+	a.tokenGate, a.entered = gate, make(chan struct{}, 1)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	await := func(c <-chan struct{}, what string) {
+		t.Helper()
+		select {
+		case <-c:
+		case <-ctx.Done():
+			t.Fatal(what)
+		}
+	}
+
+	refreshed := make(chan error, 1)
+	go func() { _, err := h.RefreshToken(ctx, "old"); refreshed <- err }()
+	await(a.entered, "refresh was not sent")
+	migrate()
+	h.SetProtectedResourceMetadataURL(prm)
+	releaseRefresh()
+	await(store.saving, "token was not saved")
+
+	published := make(chan error, 1)
+	go func() {
+		metadata, err := h.getServerMetadata(ctx)
+		if err == nil {
+			err = store.MemoryTokenStore.SaveToken(ctx, &Token{Issuer: metadata.Issuer, AccessToken: "current"})
+		}
+		published <- err
+	}()
+	for len(published) == 0 && !discoveryAwaitsLock() {
+		require.NoError(t, ctx.Err(), "discovery did not finish")
+		runtime.Gosched()
+	}
+	releaseSave()
+
+	require.NoError(t, <-refreshed)
+	require.NoError(t, <-published)
+	token, err := store.GetToken(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, "current", token.AccessToken)
+	assert.Equal(t, b.URL, token.Issuer)
 }

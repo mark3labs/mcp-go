@@ -139,7 +139,8 @@ func (h *OAuthHandler) checkKnownTokenIssuer(token *Token) error {
 
 // issuerCurrent reports whether issuer is still the authorization server found
 // last. Unlike metadataCurrent, it holds while a reset, such as the one after a
-// 401 response, awaits the next discovery.
+// 401 response, awaits the next discovery. The caller holds credentialsMu, so
+// that no discovery publishes another issuer before the caller is done.
 func (h *OAuthHandler) issuerCurrent(issuer string) bool {
 	h.metadataMu.Lock()
 	defer h.metadataMu.Unlock()
