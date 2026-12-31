@@ -60,6 +60,34 @@ func TestSamplingKeepsOrdinaryContentNumberTypes(t *testing.T) {
 	assert.Equal(t, float64(9007199254740992), blocks[1].(TextContent).Meta.AdditionalFields["count"])
 }
 
+func TestEmbeddedResourceRejectsMetadataNumberOverflow(t *testing.T) {
+	tests := []struct {
+		name    string
+		payload string
+	}{
+		{"text", `"text":"ok"`},
+		{"blob", `"blob":"YQ=="`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, meta := range []string{`{"x":1e400}`, `{"rows":[{"x":1e400}]}`} {
+				resource := `{"uri":"file:///records",` + tt.payload + `,"_meta":` + meta + `}`
+				read := json.RawMessage(`{"contents":[` + resource + `]}`)
+				_, err := ParseReadResourceResult(&read)
+				assert.ErrorAs(t, err, new(*json.UnmarshalTypeError), meta)
+
+				block := `{"type":"resource","resource":` + resource + `}`
+				_, err = UnmarshalContent([]byte(block))
+				assert.ErrorAs(t, err, new(*json.UnmarshalTypeError), meta)
+
+				tool := json.RawMessage(`{"content":[` + block + `]}`)
+				_, err = ParseCallToolResult(&tool)
+				assert.ErrorAs(t, err, new(*json.UnmarshalTypeError), meta)
+			}
+		})
+	}
+}
+
 func TestEmbeddedResourcePreservesMetadataIntegers(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -70,7 +98,9 @@ func TestEmbeddedResourcePreservesMetadataIntegers(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			block := `{"type":"resource","resource":{"uri":"file:///records",` + tt.payload + `,"_meta":{"id":-9007199254740993,"page":2}}}`
+			block := `{"type":"resource","resource":{"uri":"file:///records",` + tt.payload + `,"_meta":{
+				"id":-9007199254740993,"page":2,"rows":[{"id":18446744073709551615,"ratio":0.25}]
+			}}}`
 			check := func(content Content) {
 				t.Helper()
 				resource := content.(EmbeddedResource).Resource
@@ -83,7 +113,12 @@ func TestEmbeddedResourcePreservesMetadataIntegers(t *testing.T) {
 				}
 				assert.Equal(t, json.Number("-9007199254740993"), meta["id"])
 				assert.Equal(t, float64(2), meta["page"])
+				assert.Equal(t, []any{map[string]any{"id": json.Number("18446744073709551615"), "ratio": 0.25}}, meta["rows"])
 			}
+
+			content, err := UnmarshalContent([]byte(block))
+			require.NoError(t, err)
+			check(content)
 
 			tool := json.RawMessage(`{"content":[` + block + `]}`)
 			result, err := ParseCallToolResult(&tool)
