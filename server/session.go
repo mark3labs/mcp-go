@@ -1,7 +1,9 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
 	"maps"
@@ -357,21 +359,56 @@ func (s *MCPServer) UnregisterSession(
 	}
 }
 
+// newNotification builds a notification from the params object given to one of
+// the SendNotification methods. A "_meta" object among the params becomes the
+// Meta of the notification, because [mcp.NotificationParams] doesn't encode it
+// as one of the AdditionalFields. The params of the caller aren't modified.
+func newNotification(method string, params map[string]any) mcp.JSONRPCNotification {
+	meta := notificationMeta(params["_meta"])
+	if meta != nil {
+		params = maps.Clone(params)
+		delete(params, "_meta")
+	}
+	return mcp.JSONRPCNotification{
+		JSONRPC: mcp.JSONRPC_VERSION,
+		Notification: mcp.Notification{
+			Method: method,
+			Params: mcp.NotificationParams{
+				Meta:             meta,
+				AdditionalFields: params,
+			},
+		},
+	}
+}
+
+// notificationMeta returns a copy of value as a _meta object, because the
+// notification is encoded later and the caller may reuse its map. The copy is
+// made by way of JSON, with numbers intact, so it includes nested values and
+// accepts other types, such as [mcp.Meta]. The result is nil when value doesn't
+// encode as an object.
+func notificationMeta(value any) map[string]any {
+	if value == nil {
+		return nil
+	}
+	data, err := json.Marshal(value)
+	if err != nil {
+		return nil
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	var meta map[string]any
+	if err := decoder.Decode(&meta); err != nil {
+		return nil
+	}
+	return meta
+}
+
 // SendNotificationToAllClients sends a notification to all the currently active clients.
 func (s *MCPServer) SendNotificationToAllClients(
 	method string,
 	params map[string]any,
 ) {
-	notification := mcp.JSONRPCNotification{
-		JSONRPC: mcp.JSONRPC_VERSION,
-		Notification: mcp.Notification{
-			Method: method,
-			Params: mcp.NotificationParams{
-				AdditionalFields: params,
-			},
-		},
-	}
-	s.sendNotificationToAllClients(notification)
+	s.sendNotificationToAllClients(newNotification(method, params))
 }
 
 // newCancelledNotification builds the notifications/cancelled that withdraws
@@ -441,16 +478,7 @@ func (s *MCPServer) SendNotificationToClient(
 	if session == nil || !session.Initialized() {
 		return ErrNotificationNotInitialized
 	}
-	notification := mcp.JSONRPCNotification{
-		JSONRPC: mcp.JSONRPC_VERSION,
-		Notification: mcp.Notification{
-			Method: method,
-			Params: mcp.NotificationParams{
-				AdditionalFields: params,
-			},
-		},
-	}
-	return s.sendNotificationCore(ctx, session, notification)
+	return s.sendNotificationCore(ctx, session, newNotification(method, params))
 }
 
 // SendProgressNotificationToClient sends a progress notification, such as one
@@ -496,16 +524,7 @@ func (s *MCPServer) SendNotificationToSpecificClient(
 }
 
 func (s *MCPServer) sendSessionNotification(session ClientSession, method string, params map[string]any) error {
-	notification := mcp.JSONRPCNotification{
-		JSONRPC: mcp.JSONRPC_VERSION,
-		Notification: mcp.Notification{
-			Method: method,
-			Params: mcp.NotificationParams{
-				AdditionalFields: params,
-			},
-		},
-	}
-	return s.sendNotificationToSpecificClient(session, notification)
+	return s.sendNotificationToSpecificClient(session, newNotification(method, params))
 }
 
 // AddSessionTool adds a tool for a specific session

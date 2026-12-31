@@ -350,3 +350,48 @@ func TestNewTestTracer_IgnoresHostSamplerEnv(t *testing.T) {
 		})
 	}
 }
+
+// exposedError is a JSON-RPC error a handler exposes to the client.
+type exposedError struct{}
+
+// Error returns the internal message.
+func (exposedError) Error() string { return "private diagnostic" }
+
+// JSONRPCError returns the error for the client.
+func (exposedError) JSONRPCError() mcp.JSONRPCError {
+	return mcp.JSONRPCError{Error: mcp.NewJSONRPCErrorDetails(mcp.INVALID_PARAMS, "invalid customer ID", "customer_id")}
+}
+
+// Error and Is of a nil *mcp.URLElicitationRequiredError panic. Neither tracing
+// nor metrics may let that replace the error the handler exposed.
+func TestServerInstrumentationKeepsMarkedErrorJoinedWithNilPointer(t *testing.T) {
+	tracer, recorder := newTestTracer(t)
+	_, meter := newManualMeter(t)
+	options := map[string]server.ServerOption{
+		"tracing": otelmcp.WithServerTracing(tracer),
+		"metrics": otelmcp.WithServerMetrics(meter),
+	}
+	for name, option := range options {
+		t.Run(name, func(t *testing.T) {
+			spans := spansSince(recorder)
+			srv := server.NewMCPServer("trace-srv", "1.0", option)
+			srv.AddTool(mcp.NewTool("action"), func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+				return nil, errors.Join(server.NewHandlerError(exposedError{}), (*mcp.URLElicitationRequiredError)(nil))
+			})
+
+			response := srv.HandleMessage(t.Context(), []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"action"}}`))
+			rpcError, ok := response.(mcp.JSONRPCError)
+			require.True(t, ok, "expected an error response, got %T", response)
+			assert.Equal(t, mcp.INVALID_PARAMS, rpcError.Error.Code)
+			assert.Equal(t, "invalid customer ID", rpcError.Error.Message)
+			assert.Equal(t, "customer_id", rpcError.Error.Data)
+
+			if name == "tracing" {
+				span := findSpan(spans(), "tool.action")
+				require.NotNil(t, span)
+				assert.Equal(t, codes.Error, span.Status().Code)
+				assert.Len(t, span.Events(), 1)
+			}
+		})
+	}
+}

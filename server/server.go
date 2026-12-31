@@ -214,9 +214,11 @@ func (e *requestError) Error() string {
 }
 
 func (e *requestError) ToJSONRPCError() mcp.JSONRPCError {
-	message := e.err.Error()
+	var message string
 	if e.message != nil {
 		message = *e.message
+	} else {
+		message = e.err.Error()
 	}
 	return mcp.JSONRPCError{
 		JSONRPC: mcp.JSONRPC_VERSION,
@@ -3196,8 +3198,8 @@ func (s *MCPServer) createTask(ctx context.Context, taskID string, toolName stri
 		}()
 	}
 
-	// Start TTL cleanup if specified
-	if ttl != nil && *ttl > 0 {
+	// Start TTL cleanup if specified and representable by time.Duration.
+	if ttl != nil && *ttl > 0 && *ttl <= maxTaskTTLMilliseconds {
 		go s.scheduleTaskCleanup(taskID, entry, *ttl)
 	}
 
@@ -3304,6 +3306,12 @@ func (s *MCPServer) listTasks(ctx context.Context) []mcp.Task {
 
 // completeTask marks a task as completed with the given result.
 func (s *MCPServer) completeTask(entry *taskEntry, result any, err error) {
+	// Error may panic, so call it before taking the lock.
+	var statusMessage string
+	if err != nil {
+		statusMessage = err.Error()
+	}
+
 	s.tasksMu.Lock()
 
 	// Guard against double completion
@@ -3317,7 +3325,7 @@ func (s *MCPServer) completeTask(entry *taskEntry, result any, err error) {
 
 	if err != nil {
 		entry.task.Status = mcp.TaskStatusFailed
-		entry.task.StatusMessage = err.Error()
+		entry.task.StatusMessage = statusMessage
 		entry.resultErr = err
 	} else {
 		entry.task.Status = mcp.TaskStatusCompleted
@@ -3411,10 +3419,17 @@ func (s *MCPServer) cancelTaskEntry(ctx context.Context, entry *taskEntry, messa
 	return nil
 }
 
+// maxTaskTTLMilliseconds is the largest task TTL in milliseconds that can be
+// represented by time.Duration without overflowing (~292 years).
+const maxTaskTTLMilliseconds = int64(1<<63-1) / int64(time.Millisecond)
+
 // scheduleTaskCleanup cancels unfinished task execution and removes the task from
 // storage after its TTL expires so clients have the full TTL window to retrieve results.
 // It only performs cleanup if the stored task entry matches expected.
 func (s *MCPServer) scheduleTaskCleanup(taskID string, expected *taskEntry, ttlMs int64) {
+	if ttlMs > maxTaskTTLMilliseconds {
+		return
+	}
 	time.Sleep(time.Duration(ttlMs) * time.Millisecond)
 
 	var cancel context.CancelFunc

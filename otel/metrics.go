@@ -311,13 +311,15 @@ type jsonRPCError interface {
 // error chain. Such a provider can report INVALID_PARAMS and unwrap to
 // server.ErrToolNotFound, which would otherwise look exactly like a lookup
 // rejection. A handler-provided error is the only case whose chain contains a
-// server.JSONRPCErrorProvider, so check for that first.
+// server.JSONRPCErrorProvider, so check for that first. This also keeps
+// errors.Is from calling the Is method of a nil pointer joined with it, which
+// can panic.
 func lookupRejected(err error) bool {
-	if !errors.Is(err, server.ErrToolNotFound) {
-		return false
-	}
 	var provider server.JSONRPCErrorProvider
 	if errors.As(err, &provider) {
+		return false
+	}
+	if !errors.Is(err, server.ErrToolNotFound) {
 		return false
 	}
 	var rpcErr jsonRPCError
