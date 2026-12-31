@@ -860,26 +860,26 @@ func (c *Client) ListSkills(
 	ctx context.Context,
 	request mcp.ListSkillsRequest,
 ) (*mcp.ListSkillsResult, error) {
-	seen := map[mcp.Cursor]struct{}{request.Params.Cursor: {}}
-	result, err := c.ListSkillsByPage(ctx, request)
+	seen := startCursors(request.Params.Cursor)
+	result, next, err := listPage[mcp.ListSkillsResult](ctx, c, request.PaginatedRequest, nil, request.Header, string(mcp.MethodSkillsList))
 	if err != nil {
 		return nil, err
 	}
-	for result.NextCursor != "" {
-		if err := noteListCursor(seen, result.NextCursor); err != nil {
+	for next != nil {
+		if err := noteListCursor(seen, *next); err != nil {
 			return nil, err
 		}
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		default:
-			request.Params.Cursor = result.NextCursor
-			newPageRes, err := c.ListSkillsByPage(ctx, request)
+			newPageRes, newNext, err := listPage[mcp.ListSkillsResult](ctx, c, request.PaginatedRequest, next, request.Header, string(mcp.MethodSkillsList))
 			if err != nil {
 				return nil, err
 			}
 			result.Skills = append(result.Skills, newPageRes.Skills...)
 			result.NextCursor = newPageRes.NextCursor
+			next = newNext
 		}
 	}
 	return result, nil
