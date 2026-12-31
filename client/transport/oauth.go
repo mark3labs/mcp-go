@@ -739,7 +739,7 @@ func (h *OAuthHandler) validateAdvertisedPRMURL(candidate string) error {
 	}
 	// url.Parse accepts relative references (empty Scheme and Host)
 	// without error. Reject those explicitly so two empty values do not
-	// EqualFold-match each other and bypass origin validation.
+	// match each other and bypass origin validation.
 	if base.Scheme == "" || base.Host == "" {
 		return fmt.Errorf("base URL %q is not absolute (missing scheme or host)", baseURL)
 	}
@@ -750,11 +750,8 @@ func (h *OAuthHandler) validateAdvertisedPRMURL(candidate string) error {
 	if parsed.Scheme == "" || parsed.Host == "" {
 		return fmt.Errorf("advertised PRM URL %q is not absolute (missing scheme or host)", candidate)
 	}
-	if !strings.EqualFold(parsed.Scheme, base.Scheme) {
-		return fmt.Errorf("advertised PRM URL scheme %q does not match base %q", parsed.Scheme, base.Scheme)
-	}
-	if !strings.EqualFold(parsed.Host, base.Host) {
-		return fmt.Errorf("advertised PRM URL host %q does not match base %q", parsed.Host, base.Host)
+	if !sameOrigin(parsed, base) {
+		return fmt.Errorf("advertised PRM URL origin %s://%s does not match base %s://%s", parsed.Scheme, parsed.Host, base.Scheme, base.Host)
 	}
 	return nil
 }
@@ -1299,13 +1296,11 @@ func buildWellKnownURL(baseURL string, suffix string) (string, error) {
 
 // resourceComponentsEqual reports whether two parsed resource identifiers
 // agree on every component an RFC 9728 §3.3 binding check compares outside
-// the path: scheme and host case-insensitively per RFC 3986 §3.1 / §3.2.2,
-// and query, fragment, and userinfo, which are significant.
+// the path: origin (via sameOrigin, avoiding Unicode case-folding mismatches
+// and normalizing default ports and IP literals), plus query, fragment, and
+// userinfo, which are significant.
 func resourceComponentsEqual(a, b *url.URL) bool {
-	if !strings.EqualFold(a.Scheme, b.Scheme) {
-		return false
-	}
-	if !strings.EqualFold(a.Host, b.Host) {
+	if !sameOrigin(a, b) {
 		return false
 	}
 	if a.RawQuery != b.RawQuery {
