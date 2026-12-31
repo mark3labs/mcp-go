@@ -27,6 +27,9 @@ has already served a modern request.
 {
 	"error": {
 		"code": -32602,
+		"data": {
+			"uri": "file:///missing"
+		},
 		"message": "handler not found for resource URI 'file:///missing': resource not found"
 	},
 	"id": 1,
@@ -36,6 +39,9 @@ has already served a modern request.
 {
 	"error": {
 		"code": -32002,
+		"data": {
+			"uri": "file:///missing"
+		},
 		"message": "handler not found for resource URI 'file:///missing': resource not found"
 	},
 	"id": 2,
