@@ -131,6 +131,7 @@ func TestNewListResultsNilSlices(t *testing.T) {
 		{"resources", NewListResourcesResult(nil, "next"), `{"resources":[],"nextCursor":"next"}`},
 		{"resource templates", NewListResourceTemplatesResult(nil, "next"), `{"resourceTemplates":[],"nextCursor":"next"}`},
 		{"prompts", NewListPromptsResult(nil, "next"), `{"prompts":[],"nextCursor":"next"}`},
+		{"tasks", NewListTasksResult(nil), `{"tasks":[]}`},
 		{"tools", NewListToolsResult(nil, "next"), `{"tools":[],"nextCursor":"next"}`},
 	}
 	for _, tt := range tests {
@@ -202,6 +203,10 @@ func TestNewGetPromptResult(t *testing.T) {
 
 	assert.Equal(t, description, result.Description)
 	assert.Equal(t, messages, result.Messages)
+
+	data, err := json.Marshal(NewGetPromptResult("empty", nil))
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"description":"empty","messages":[]}`, string(data))
 }
 
 func TestNewListToolsResult(t *testing.T) {

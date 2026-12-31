@@ -531,6 +531,9 @@ func NewGetPromptResult(
 	description string,
 	messages []PromptMessage,
 ) *GetPromptResult {
+	if messages == nil {
+		messages = []PromptMessage{}
+	}
 	return &GetPromptResult{
 		Description: description,
 		Messages:    messages,
