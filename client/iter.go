@@ -73,13 +73,14 @@ func (c *Client) IterSkills(
 ) iter.Seq2[mcp.Skill, error] {
 	return func(yield func(mcp.Skill, error) bool) {
 		request := request
-		seen := map[mcp.Cursor]struct{}{request.Params.Cursor: {}}
+		seen := startCursors(request.Params.Cursor)
+		var next *mcp.Cursor
 		for {
 			if err := ctx.Err(); err != nil {
 				yield(mcp.Skill{}, err)
 				return
 			}
-			result, err := c.ListSkillsByPage(ctx, request)
+			result, newNext, err := listPage[mcp.ListSkillsResult](ctx, c, request.PaginatedRequest, next, request.Header, string(mcp.MethodSkillsList))
 			if err != nil {
 				yield(mcp.Skill{}, err)
 				return
@@ -89,14 +90,14 @@ func (c *Client) IterSkills(
 					return
 				}
 			}
-			if result.NextCursor == "" {
+			if newNext == nil {
 				return
 			}
-			if err := noteListCursor(seen, result.NextCursor); err != nil {
+			if err := noteListCursor(seen, *newNext); err != nil {
 				yield(mcp.Skill{}, err)
 				return
 			}
-			request.Params.Cursor = result.NextCursor
+			next = newNext
 		}
 	}
 }
