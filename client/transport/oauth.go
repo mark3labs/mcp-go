@@ -1225,15 +1225,18 @@ func (h *OAuthHandler) fetchServerMetadata(ctx context.Context) (metadataDiscove
 // server at serverURL when the authorization server is configured and no
 // protected resource metadata names the resource. The host is in lower case and
 // a bare origin has no trailing slash, as in the canonical URI of the MCP
-// authorization spec. Credentials and the query are left out, because the
-// indicator is sent to the authorization server. It returns "" when serverURL
-// is not an absolute URL.
+// authorization spec. Only ASCII letters are lowercased, as in origin, and the
+// port and an IPv6 zone identifier are kept as they are. Credentials and the
+// query are left out, because the indicator is sent to the authorization
+// server. It returns "" when serverURL is not an absolute URL.
 func configuredResourceURL(serverURL string) string {
 	u, err := url.Parse(serverURL)
 	if err != nil || u.Scheme == "" || u.Host == "" {
 		return ""
 	}
-	resource := url.URL{Scheme: u.Scheme, Host: strings.ToLower(u.Host)}
+	// A parsed host contains "%" only before an IPv6 zone identifier.
+	address, _, _ := strings.Cut(u.Host, "%")
+	resource := url.URL{Scheme: u.Scheme, Host: asciiLower(address) + u.Host[len(address):]}
 	if u.Path != "/" {
 		resource.Path, resource.RawPath = u.Path, u.RawPath
 	}

@@ -50,6 +50,10 @@ func TestOAuth_ConfiguredMetadataURLSendsResource(t *testing.T) {
 		{"path keeps its trailing slash and escapes", "https://mcp.example.com/a%2Fb/", streamable, []string{"https://mcp.example.com/a%2Fb/"}},
 		{"host is in lower case", "HTTPS://MCP.Example.com/Mcp", streamable, []string{"https://mcp.example.com/Mcp"}},
 		{"IPv6 host", "http://[2001:DB8::1]:8080/mcp", streamable, []string{"http://[2001:db8::1]:8080/mcp"}},
+		{"IPv6 zone keeps its case", "http://[FE80::1%25En0]:8080/mcp", streamable, []string{"http://[fe80::1%25En0]:8080/mcp"}},
+		{"IPv6 zone and port keep their form", "http://[FE80::1%25En%200]:08080/mcp", streamable, []string{"http://[fe80::1%25En%200]:08080/mcp"}},
+		{"Kelvin sign is not a k", "https://MCP.\u212Aexample.com:8443/mcp", streamable, []string{"https://mcp.%E2%84%AAexample.com:8443/mcp"}},
+		{"dotted capital I is not an i", "https://MCP.%C4%B0example.com/mcp", streamable, []string{"https://mcp.%C4%B0example.com/mcp"}},
 		{"relative URL names no server", "/mcp?key=secret", standalone, nil},
 		{"redirect URI does not stand in for an unknown server", "", standalone, nil},
 	}
@@ -107,6 +111,13 @@ func TestOAuth_ConfiguredMetadataURLSendsResource(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, tt.want, parsed.Query()["resource"], "authorization request")
 			assert.NotContains(t, authURL, "secret")
+			if tt.want != nil {
+				connected, err := url.Parse(tt.serverURL)
+				require.NoError(t, err)
+				named, err := url.Parse(parsed.Query().Get("resource"))
+				require.NoError(t, err)
+				assert.True(t, sameOrigin(connected, named), "the resource names another host")
+			}
 
 			require.NoError(t, handler.ProcessAuthorizationCallback(t.Context(),
 				url.Values{"code": {"code"}, "state": {"state"}}, ""))
