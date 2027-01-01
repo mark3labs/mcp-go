@@ -41,6 +41,7 @@ type Stdio struct {
 
 	cmd              *exec.Cmd
 	cmdFunc          CommandFunc
+	processGroup     bool
 	stdin            io.WriteCloser
 	stdinMu          sync.Mutex
 	stdout           *bufio.Reader
@@ -189,6 +190,24 @@ func WithCommandStderrWriter(w io.Writer) StdioOption {
 	}
 }
 
+// WithProcessGroup starts the default Unix child in its own process group so
+// Close and Start-context cancellation can signal a wrapper together with any
+// grandchildren it spawned (sh -c, npx, uvx).
+//
+// The new group is not the terminal's foreground process group, so Ctrl-C does
+// not deliver SIGINT to the server. Leave this option unset to keep the child
+// in the parent's process group: Ctrl-C still reaches the server, and Close
+// signals only the direct pid.
+//
+// A custom CommandFunc is left unchanged. Close signals a process group only
+// when that child leads the group. On Windows, Close still kills only the
+// direct child, but closes stderr after Wait when this option is set.
+func WithProcessGroup() StdioOption {
+	return func(s *Stdio) {
+		s.processGroup = true
+	}
+}
+
 // NewStdio creates a new stdio transport to communicate with a subprocess.
 // It launches the specified command with given arguments and sets up stdin/stdout pipes for communication.
 // Returns an error if the subprocess cannot be started or the pipes cannot be created.
@@ -303,6 +322,9 @@ func (c *Stdio) spawnCommand(ctx context.Context) error {
 	if c.cmdFunc == nil {
 		cmd = exec.CommandContext(ctx, c.command, c.args...)
 		cmd.Env = append(os.Environ(), c.env...)
+		if c.processGroup {
+			detachProcessGroup(cmd)
+		}
 	} else if cmd, err = c.cmdFunc(ctx, c.command, c.env, c.args); err != nil {
 		return err
 	}
@@ -433,6 +455,9 @@ func (c *Stdio) isClosed() bool {
 }
 
 // Close shuts down the stdio client, closing the stdin pipe and waiting for the subprocess to exit.
+// With WithProcessGroup on Unix, Close signals the child's process group when the
+// child leads it, so a wrapper cannot leave the real server running after Wait
+// returns. Otherwise Close signals only the direct pid.
 // Returns an error if there are issues closing stdin or waiting for the subprocess to terminate.
 // Safe to call multiple times and concurrently with readResponses calling closeDone().
 func (c *Stdio) Close() error {
@@ -456,6 +481,10 @@ func (c *Stdio) Close() error {
 			if err := c.stdin.Close(); err != nil {
 				closeErr = fmt.Errorf("failed to close stdin: %w", err)
 			}
+		}
+		if c.processGroup {
+			c.closeProcessGroupChild(&closeErr)
+			return
 		}
 		if c.stderr != nil {
 			if err := c.stderr.Close(); err != nil && closeErr == nil {
@@ -520,6 +549,105 @@ func (c *Stdio) Close() error {
 		}
 	})
 	return closeErr
+}
+
+// closeProcessGroupChild waits for the child and, on Unix, signals leftover
+// members of a group the child leads. Stderr stays open until Wait so a shell
+// can report "Terminated" after a grandchild is signaled.
+func (c *Stdio) closeProcessGroupChild(closeErr *error) {
+	// Stderr stays open while a child is still shutting down. Signaling
+	// the process group kills grandchildren first; a shell then writes
+	// "Terminated" to stderr, and a closed pipe turns that write into
+	// SIGPIPE, which kills the shell before a SIGTERM trap can exit 0.
+	// Wait closes the pipe when it reaps the child, so a second Close
+	// here is ErrClosed and is not a failure. With no child, close now.
+	if c.cmd != nil {
+		defer func() {
+			if c.stderr == nil {
+				return
+			}
+			if err := c.stderr.Close(); err != nil && !errors.Is(err, os.ErrClosed) && *closeErr == nil {
+				*closeErr = fmt.Errorf("failed to close stderr: %w", err)
+			}
+		}()
+	} else if c.stderr != nil {
+		if err := c.stderr.Close(); err != nil && *closeErr == nil {
+			*closeErr = fmt.Errorf("failed to close stderr: %w", err)
+		}
+	}
+	if c.cmd != nil {
+		// Captured before Wait reaps the child. A non-leader yields 0,
+		// and signals stay on the direct pid.
+		pgid := leaderProcessGroup(c.cmd)
+		waitErrCh := make(chan error, 1)
+		go func() {
+			waitErrCh <- c.cmd.Wait()
+		}()
+
+		recordReap := func(signaledTerm bool) {
+			if err := reapProcessGroup(pgid, signaledTerm); err != nil && *closeErr == nil {
+				*closeErr = fmt.Errorf("failed to kill process group: %w", err)
+			}
+		}
+
+		if err, done := waitForProcessExit(waitErrCh, gracefulShutdownTimeout); done {
+			if err != nil && *closeErr == nil {
+				*closeErr = err
+			}
+			// The leader can exit on EOF, or on a signal from elsewhere,
+			// while a grandchild keeps running. reap sends nothing when
+			// the group is already empty.
+			recordReap(false)
+			return
+		}
+
+		forceKilled := false
+		if c.cmd.Process != nil {
+			// SIGTERM is not implemented on Windows. Kill immediately after
+			// the graceful stdin-close wait so Close does not spend an
+			// extra forceKillTimeout waiting for a signal that never lands.
+			if runtime.GOOS == "windows" {
+				if err := c.cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) && *closeErr == nil {
+					*closeErr = fmt.Errorf("failed to kill process: %w", err)
+				}
+				forceKilled = true
+			} else {
+				_ = signalChild(c.cmd, pgid, syscall.SIGTERM)
+			}
+		}
+
+		if err, done := waitForProcessExit(waitErrCh, forceKillTimeout); done {
+			if err != nil && *closeErr == nil {
+				*closeErr = err
+			}
+			// A wrapper dies on SIGTERM while its grandchild ignores it.
+			// Wait has returned, so the SIGKILL below would be skipped.
+			recordReap(true)
+			return
+		}
+
+		if forceKilled {
+			if *closeErr == nil {
+				*closeErr = ErrChildShutdownTimeout
+			}
+			return
+		}
+
+		if c.cmd.Process != nil {
+			if err := signalChild(c.cmd, pgid, syscall.SIGKILL); err != nil && !errors.Is(err, os.ErrProcessDone) && *closeErr == nil {
+				*closeErr = fmt.Errorf("failed to kill process: %w", err)
+			}
+		}
+
+		if err, done := waitForProcessExit(waitErrCh, forceKillTimeout); done {
+			if err != nil && *closeErr == nil {
+				*closeErr = err
+			}
+		} else if *closeErr == nil {
+			*closeErr = ErrChildShutdownTimeout
+		}
+		recordReap(true)
+	}
 }
 
 // GetSessionId returns the session ID of the transport.
