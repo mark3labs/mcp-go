@@ -41,6 +41,8 @@ type resumableStream struct {
 	mu sync.Mutex
 	// conn is the currently attached connection, nil while detached.
 	conn *resumableConn
+	// startPump starts a listening stream's pump on its first attachment.
+	startPump func()
 	// postW is the originating POST response writer for request streams,
 	// written to directly (under the POST handler's own serialization) until
 	// it fails, the request context ends, or a resumed connection takes over.
@@ -223,6 +225,12 @@ func (st *resumableStream) attach() *resumableConn {
 	conn := newResumableConn()
 	st.detachLocked()
 	st.conn = conn
+	// The first GET has no Last-Event-ID to replay messages queued before it
+	// opened. Install its sink before the pump can take any of them.
+	if st.startPump != nil {
+		st.startPump()
+		st.startPump = nil
+	}
 	st.mu.Unlock()
 	return conn
 }
@@ -297,7 +305,7 @@ func (st *resumableStream) serve(w HTTPResponseWriter, r *HTTPRequest, conn *res
 }
 
 // ensureListeningStream returns the session's standalone listening stream,
-// creating it, along with the pump that feeds it, on first use.
+// creating it on first use. The pump starts when a connection attaches.
 func (s *StreamableHTTPServer) ensureListeningStream(sessionID string, session *streamableHttpSession) *resumableStream {
 	session.lifecycleMu.Lock()
 	defer session.lifecycleMu.Unlock()
@@ -313,19 +321,19 @@ func (s *StreamableHTTPServer) ensureListeningStream(sessionID string, session *
 	if v, ok := s.listeningStreams.Load(sessionID); ok {
 		return v.(*resumableStream)
 	}
+	stop := make(chan struct{})
 	st := &resumableStream{
 		server:    s,
 		sessionID: sessionID,
 		id:        uuid.NewString(),
 	}
+	st.startPump = func() { s.startListeningPump(session, st, stop) }
 	actual, loaded := s.listeningStreams.LoadOrStore(sessionID, st)
 	if loaded {
 		return actual.(*resumableStream)
 	}
 	s.resumableStreams.Store(st.id, st)
-	stop := make(chan struct{})
 	s.listeningPumpStops.Store(sessionID, stop)
-	s.startListeningPump(session, st, stop)
 	return st
 }
 

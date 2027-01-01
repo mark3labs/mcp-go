@@ -778,7 +778,7 @@ func (s *StreamableHTTPServer) handlePost(w HTTPResponseWriter, r *HTTPRequest) 
 		}
 	}
 
-	isInitializeRequest := jsonMessage.Method == mcp.MethodInitialize
+	isInitializeRequest := len(jsonMessage.ID) > 0 && jsonMessage.Method == mcp.MethodInitialize
 
 	// Decide which protocol era this message belongs to before branching on
 	// its shape. Protocol version 2026-07-28 removed protocol-level sessions,
@@ -920,10 +920,10 @@ func (s *StreamableHTTPServer) handlePost(w HTTPResponseWriter, r *HTTPRequest) 
 					defer func() { lastActive.Store(time.Now().UnixNano()) }()
 				}
 			}
-		} else {
-			// Get session ID from header.
-			// Stateful servers need the client to carry the session ID.
-			sessionID = r.header().Get(HeaderKeySessionID)
+		} else if headerID := r.header().Get(HeaderKeySessionID); headerID != "" || jsonMessage.Method != mcp.MethodInitialize {
+			// An id-less initialize may use an existing session, but without
+			// one it must reach HandleMessage without creating a session ID.
+			sessionID = headerID
 			// Taken before the checks, so a session that ends between them
 			// and the session's creation is still seen as ended, and a GET
 			// stream that disconnects leaves the state this POST relies on.
@@ -1019,6 +1019,21 @@ func (s *StreamableHTTPServer) handlePost(w HTTPResponseWriter, r *HTTPRequest) 
 	if s.contextFunc != nil {
 		ctx = s.contextFunc(ctx, r.asHTTPRequest())
 	}
+	ctx = context.WithValue(ctx, requestHeader, r.header())
+
+	// A notification POST has no response stream. Leave the session's queues
+	// for GET, even when the client waits for the 202 before opening it.
+	if len(jsonMessage.ID) == 0 {
+		response := s.handleNotificationPost(ctx, session, rawData)
+		if response == nil {
+			w.WriteHeader(http.StatusAccepted)
+		} else {
+			// HandleMessage rejected the envelope before dispatching a handler.
+			s.writePostResponse(w, response, era.modern)
+		}
+		return
+	}
+
 	// Stopping subscription work must still allow its completion response
 	// while the underlying HTTP request remains connected.
 	responseCtx := ctx
@@ -1044,8 +1059,6 @@ func (s *StreamableHTTPServer) handlePost(w HTTPResponseWriter, r *HTTPRequest) 
 		w.WriteHeader(http.StatusOK)
 		upgradedHeader = true
 	}
-
-	ctx = context.WithValue(ctx, requestHeader, r.header())
 
 	// SSE upgrades require a streaming-capable response writer; if the
 	// underlying transport can't stream, we still attempt the request but
@@ -1436,25 +1449,11 @@ drainLoop:
 		}
 		w.Flush()
 	} else {
-		w.Header().Set("Content-Type", "application/json")
 		if isInitializeRequest && sessionID != "" {
 			// send the session ID back to the client
 			w.Header().Set(HeaderKeySessionID, sessionID)
 		}
-		// Protocol version 2026-07-28 maps JSON-RPC error codes onto HTTP
-		// status codes, so that intermediaries can act on failures without
-		// parsing the body.
-		status := http.StatusOK
-		if era.modern {
-			if errResponse, ok := response.(mcp.JSONRPCError); ok {
-				status = httpStatusForJSONRPCError(errResponse.Error.Code)
-			}
-		}
-		w.WriteHeader(status)
-		err := json.NewEncoder(w).Encode(response)
-		if err != nil {
-			s.logger.Error("Failed to write response", "err", err)
-		}
+		s.writePostResponse(w, response, era.modern)
 	}
 
 	// Register session after successful initialization
@@ -1462,6 +1461,70 @@ drainLoop:
 		// Registration is best effort: the request is answered either way. The
 		// owner record is only rolled back when no live session is left.
 		ownerKept = s.registerInitializedSession(ctx, sessionID, session)
+	}
+}
+
+func (s *StreamableHTTPServer) writePostResponse(w HTTPResponseWriter, response mcp.JSONRPCMessage, modern bool) {
+	status := http.StatusOK
+	if errResponse, ok := response.(mcp.JSONRPCError); modern && ok {
+		status = httpStatusForJSONRPCError(errResponse.Error.Code)
+	}
+	s.writeJSONRPCMessage(w, response, status)
+}
+
+type notificationPostKey struct{}
+
+type notificationPost struct {
+	ready chan struct{} // closed after the first client request is registered, nil without GET
+	once  sync.Once
+}
+
+// handleNotificationPost waits for validation and ordinary handlers. A handler
+// waiting for the client must let the POST finish so the client can open GET.
+func (s *StreamableHTTPServer) handleNotificationPost(ctx context.Context, session *streamableHttpSession, data json.RawMessage) mcp.JSONRPCMessage {
+	post := &notificationPost{}
+	ctx = context.WithValue(ctx, notificationPostKey{}, post)
+	handle := func(ctx context.Context) mcp.JSONRPCMessage {
+		defer func() {
+			if p := recover(); p != nil {
+				s.logger.Error("panic in notification handler", "panic", p)
+			}
+		}()
+		return s.server.HandleMessage(ctx, data)
+	}
+
+	active, _ := s.activeSessions.Load(session.sessionID)
+	if s.disableStreaming || session.sessionID == "" || active != session {
+		return handle(ctx)
+	}
+
+	post.ready = make(chan struct{})
+	handlerCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	stop := context.AfterFunc(ctx, cancel)
+	defer stop()
+	go func() {
+		select {
+		case <-handlerCtx.Done():
+		case <-session.done:
+			cancel()
+		case <-s.tasksCtx.Done():
+			cancel()
+		}
+	}()
+	finished := make(chan struct{})
+	var response mcp.JSONRPCMessage
+	go func() {
+		defer close(finished)
+		defer cancel()
+		response = handle(handlerCtx)
+	}()
+
+	select {
+	case <-finished:
+		return response
+	case <-post.ready:
+		// After acceptance the POST disconnect no longer owns this handler.
+		return nil
 	}
 }
 
@@ -3113,6 +3176,10 @@ func requestClient[T interface {
 	response chan samplingResponseItem,
 ) (samplingResponseItem, error) {
 	scoped, sent := ctx.Value(requestScopedSSEKey{}).(*requestScopedSSE)
+	post, _ := ctx.Value(notificationPostKey{}).(*notificationPost)
+	if post != nil && post.ready == nil {
+		return samplingResponseItem{}, fmt.Errorf("%s request requires a session with a GET stream", name)
+	}
 	// Store the pending request. Registration is refused once the session has
 	// been cleaned up, so the caller does not wait for a response that can no
 	// longer be delivered.
@@ -3122,6 +3189,10 @@ func requestClient[T interface {
 		return samplingResponseItem{}, err
 	}
 	defer s.pendingRequests.remove(pendingKey)
+	if post != nil {
+		// endPOST must see the pending request before it can release session state.
+		post.once.Do(func() { close(post.ready) })
+	}
 
 	closed := func(stage string) (samplingResponseItem, error) {
 		select {
