@@ -195,6 +195,16 @@ func (l *LoggingTransport) GetSessionId() string {
 	return l.inner.GetSessionId()
 }
 
+// LegacySessionRollback forwards session rollback to the underlying transport.
+func (l *LoggingTransport) LegacySessionRollback(ctx context.Context) func() {
+	if tr, ok := l.inner.(interface {
+		LegacySessionRollback(ctx context.Context) func()
+	}); ok {
+		return tr.LegacySessionRollback(ctx)
+	}
+	return nil
+}
+
 // RequiresLegacyProtocol reports whether the wrapped transport rules out the
 // stateless protocol core, e.g. Streamable HTTP with continuous listening.
 func (l *LoggingTransport) RequiresLegacyProtocol() bool {

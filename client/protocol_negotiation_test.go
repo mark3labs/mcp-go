@@ -4,8 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/mark3labs/mcp-go/client/transport"
 	"github.com/mark3labs/mcp-go/mcp"
@@ -283,6 +289,143 @@ func TestWithRequestClientCapabilities(t *testing.T) {
 	}
 }
 
+type legacyOnlyDiscoverRejectTransport struct {
+	supportedVersions []string
+	initCalled        bool
+	initVersion       string
+}
+
+func (m *legacyOnlyDiscoverRejectTransport) Start(ctx context.Context) error { return nil }
+func (m *legacyOnlyDiscoverRejectTransport) Close() error                    { return nil }
+func (m *legacyOnlyDiscoverRejectTransport) SendNotification(ctx context.Context, notification mcp.JSONRPCNotification) error {
+	return nil
+}
+func (m *legacyOnlyDiscoverRejectTransport) SetNotificationHandler(handler func(notification mcp.JSONRPCNotification)) {
+}
+func (m *legacyOnlyDiscoverRejectTransport) GetSessionId() string { return "" }
+func (m *legacyOnlyDiscoverRejectTransport) SendRequest(ctx context.Context, request transport.JSONRPCRequest) (*transport.JSONRPCResponse, error) {
+	switch request.Method {
+	case "server/discover":
+		return &transport.JSONRPCResponse{
+			JSONRPC: mcp.JSONRPC_VERSION,
+			ID:      request.ID,
+			Error: &mcp.JSONRPCErrorDetails{
+				Code:    mcp.UNSUPPORTED_PROTOCOL_VERSION,
+				Message: "Unsupported protocol version",
+				Data: map[string]any{
+					"supported": m.supportedVersions,
+				},
+			},
+		}, nil
+	case "initialize":
+		m.initCalled = true
+		b, _ := json.Marshal(request.Params)
+		var p struct {
+			ProtocolVersion string `json:"protocolVersion"`
+		}
+		_ = json.Unmarshal(b, &p)
+		m.initVersion = p.ProtocolVersion
+		res := json.RawMessage(fmt.Sprintf(`{
+			"protocolVersion": "%s",
+			"capabilities": {},
+			"serverInfo": {"name": "legacy-only", "version": "1.0"}
+		}`, p.ProtocolVersion))
+		return &transport.JSONRPCResponse{
+			JSONRPC: mcp.JSONRPC_VERSION,
+			ID:      request.ID,
+			Result:  res,
+		}, nil
+	default:
+		return nil, fmt.Errorf("unexpected method: %s", request.Method)
+	}
+}
+
+func TestInitialize_LegacyFallbackOnUnsupportedProtocolVersion(t *testing.T) {
+	t.Run("falls back to legacy initialize when server advertises only legacy versions", func(t *testing.T) {
+		tr := &legacyOnlyDiscoverRejectTransport{
+			supportedVersions: []string{"2025-11-25", "2025-06-18", "2025-03-26"},
+		}
+		c := NewClient(tr)
+		res, err := c.Initialize(t.Context(), mcp.InitializeRequest{
+			Params: mcp.InitializeParams{
+				ClientInfo: mcp.Implementation{Name: "test-client", Version: "1.0"},
+			},
+		})
+		if err != nil {
+			t.Fatalf("Initialize() unexpected error: %v", err)
+		}
+		if !tr.initCalled {
+			t.Fatal("expected legacy initialize handshake to be called")
+		}
+		if tr.initVersion != "2025-11-25" || res.ProtocolVersion != "2025-11-25" {
+			t.Errorf("got initVersion=%q, result.ProtocolVersion=%q; want 2025-11-25", tr.initVersion, res.ProtocolVersion)
+		}
+	})
+
+	t.Run("uses mutually supported older legacy version during fallback", func(t *testing.T) {
+		tr := &legacyOnlyDiscoverRejectTransport{
+			supportedVersions: []string{"2025-03-26"},
+		}
+		c := NewClient(tr)
+		res, err := c.Initialize(t.Context(), mcp.InitializeRequest{
+			Params: mcp.InitializeParams{
+				ClientInfo: mcp.Implementation{Name: "test-client", Version: "1.0"},
+			},
+		})
+		if err != nil {
+			t.Fatalf("Initialize() unexpected error: %v", err)
+		}
+		if !tr.initCalled {
+			t.Fatal("expected legacy initialize handshake to be called")
+		}
+		if tr.initVersion != "2025-03-26" || res.ProtocolVersion != "2025-03-26" {
+			t.Errorf("got initVersion=%q, result.ProtocolVersion=%q; want 2025-03-26", tr.initVersion, res.ProtocolVersion)
+		}
+	})
+
+	t.Run("returns error without legacy fallback when no version is mutually supported", func(t *testing.T) {
+		tr := &legacyOnlyDiscoverRejectTransport{
+			supportedVersions: []string{"2099-01-01"},
+		}
+		c := NewClient(tr)
+		_, err := c.Initialize(t.Context(), mcp.InitializeRequest{
+			Params: mcp.InitializeParams{
+				ClientInfo: mcp.Implementation{Name: "test-client", Version: "1.0"},
+			},
+		})
+		if err == nil {
+			t.Fatal("expected error when no protocol version is mutually supported")
+		}
+		if !mcp.IsUnsupportedProtocolVersion(err) {
+			t.Errorf("expected UnsupportedProtocolVersionError, got %T: %v", err, err)
+		}
+		if tr.initCalled {
+			t.Error("legacy initialize should not be called when no version is mutually supported")
+		}
+	})
+
+	t.Run("does not fall back to legacy when server advertises an unsupported modern version alongside a legacy version", func(t *testing.T) {
+		tr := &legacyOnlyDiscoverRejectTransport{
+			supportedVersions: []string{"2099-01-01", "2025-06-18"},
+		}
+		c := NewClient(tr)
+		_, err := c.Initialize(t.Context(), mcp.InitializeRequest{
+			Params: mcp.InitializeParams{
+				ClientInfo: mcp.Implementation{Name: "test-client", Version: "1.0"},
+			},
+		})
+		if err == nil {
+			t.Fatal("expected error when server advertises a modern version")
+		}
+		if !mcp.IsUnsupportedProtocolVersion(err) {
+			t.Errorf("expected UnsupportedProtocolVersionError, got %T: %v", err, err)
+		}
+		if tr.initCalled {
+			t.Error("legacy initialize must not be called when server advertises any modern version")
+		}
+	})
+}
+
 // TestRequestClientCapabilitiesGateMRTRElicitation verifies that a
 // per-request capability override gates multi round-trip elicitation the same
 // way it is declared in the request's _meta: a caller that omits elicitation
@@ -330,6 +473,135 @@ func TestRequestClientCapabilitiesGateMRTRElicitation(t *testing.T) {
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}
+		})
+	}
+}
+
+type reinitializingTransport struct {
+	legacyOnlyDiscoverRejectTransport
+	version     string
+	wireVersion string
+	initParams  string
+	fail        bool
+}
+
+func (tr *reinitializingTransport) SetProtocolVersion(version string) { tr.version = version }
+
+func (tr *reinitializingTransport) SendRequest(ctx context.Context, req transport.JSONRPCRequest) (*transport.JSONRPCResponse, error) {
+	if req.Method == "server/discover" && tr.supportedVersions == nil {
+		return transport.NewJSONRPCResultResponse(req.ID, json.RawMessage(`{"supportedVersions":["2026-07-28"],"capabilities":{}}`)), nil
+	}
+	if req.Method == "initialize" {
+		tr.wireVersion = tr.version
+		params, err := json.Marshal(req.Params)
+		if err != nil {
+			return nil, err
+		}
+		tr.initParams = string(params)
+		if tr.fail {
+			return nil, fmt.Errorf("legacy handshake failed")
+		}
+	}
+	return tr.legacyOnlyDiscoverRejectTransport.SendRequest(ctx, req)
+}
+
+func TestReinitializeLegacyWireVersion(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		t.Run(fmt.Sprintf("fail=%t", fail), func(t *testing.T) {
+			tr := &reinitializingTransport{fail: fail}
+			c := NewClient(tr)
+			req := mcp.InitializeRequest{}
+			if _, err := c.Initialize(t.Context(), req); err != nil {
+				t.Fatal(err)
+			}
+			if tr.version != "2026-07-28" {
+				t.Fatalf("initial version = %q", tr.version)
+			}
+			tr.supportedVersions = []string{"2025-03-26"}
+			_, err := c.Initialize(t.Context(), req)
+			if (err != nil) != fail {
+				t.Fatalf("unexpected reinitialization error: %v", err)
+			}
+			if tr.wireVersion != "2025-03-26" || strings.Contains(tr.initParams, `"_meta"`) {
+				t.Errorf("wire version = %q, params = %s", tr.wireVersion, tr.initParams)
+			}
+			want := "2025-03-26"
+			if fail {
+				want = "2026-07-28"
+			}
+			if c.protocolVersion != want || tr.version != want {
+				t.Errorf("client = %q, transport = %q; want %q", c.protocolVersion, tr.version, want)
+			}
+		})
+	}
+}
+
+func TestLegacyFallbackNotificationFailure(t *testing.T) {
+	for _, status := range []int{http.StatusInternalServerError, http.StatusNotFound} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			var probes, deletes atomic.Int32
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				session := r.Header.Get(transport.HeaderKeySessionID)
+				version := r.Header.Get(transport.HeaderKeyProtocolVersion)
+				if r.Method == http.MethodDelete {
+					assert.Equal(t, "legacy", session)
+					assert.Equal(t, "2025-03-26", version)
+					deletes.Add(1)
+					w.WriteHeader(http.StatusNoContent)
+					return
+				}
+				var req struct {
+					ID     json.RawMessage
+					Method string
+				}
+				if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+					t.Error(err)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				switch req.Method {
+				case "server/discover":
+					if probes.Add(1) == 1 {
+						fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"supportedVersions":["2026-07-28"],"capabilities":{"tools":{}}}}`, req.ID)
+					} else {
+						fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"error":{"code":%d,"message":"Unsupported protocol version","data":{"supported":["2025-03-26"]}}}`, req.ID, mcp.UNSUPPORTED_PROTOCOL_VERSION)
+					}
+				case "initialize":
+					w.Header().Set(transport.HeaderKeySessionID, "legacy")
+					fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-03-26","capabilities":{}}}`, req.ID)
+				case "notifications/initialized":
+					assert.Equal(t, "legacy", session)
+					w.WriteHeader(status)
+				case "tools/list":
+					assert.Empty(t, session)
+					assert.Equal(t, "2026-07-28", version)
+					fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"tools":[]}}`, req.ID)
+				default:
+					t.Errorf("unexpected method %s", req.Method)
+				}
+			}))
+			defer srv.Close()
+			tr, err := transport.NewStreamableHTTP(srv.URL)
+			require.NoError(t, err)
+			c := NewClient(transport.NewLogging(tr, nil))
+			require.NoError(t, c.Start(t.Context()))
+			defer c.Close()
+			_, err = c.Initialize(t.Context(), mcp.InitializeRequest{})
+			require.NoError(t, err)
+			_, err = c.Initialize(t.Context(), mcp.InitializeRequest{})
+			require.ErrorContains(t, err, "failed to send initialized notification")
+			assert.Equal(t, "2026-07-28", c.protocolVersion)
+			assert.NotNil(t, c.serverCapabilities.Tools)
+			assert.Empty(t, tr.GetSessionId())
+			_, err = c.ListTools(t.Context(), mcp.ListToolsRequest{})
+			assert.NoError(t, err)
+			var want int32 = 1
+			if status == http.StatusNotFound {
+				want = 0
+			}
+			assert.Equal(t, want, deletes.Load())
+			require.NoError(t, c.Close())
+			assert.Equal(t, want, deletes.Load())
 		})
 	}
 }

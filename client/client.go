@@ -454,9 +454,9 @@ func outboundHeader(header http.Header, requestMethod string) http.Header {
 //
 // When the probe fails without identifying a modern server, the server is
 // taken to be legacy, and the classic initialize handshake is performed instead.
-// A successful discovery or an UnsupportedProtocolVersionError with a supported
-// list identifies a modern server; negotiation failures are returned to the
-// caller rather than falling back to the legacy handshake.
+// An initial UnsupportedProtocolVersionError listing only legacy versions
+// permits fallback if a version is shared. A successful discovery, any modern
+// advertisement, or a rejected modern retry rules out legacy fallback.
 func (c *Client) Initialize(
 	ctx context.Context,
 	request mcp.InitializeRequest,
@@ -473,7 +473,7 @@ func (c *Client) Initialize(
 	// earlier revision or configured the transport in a way that rules it out.
 	if !c.legacyOnly && !c.transportRequiresLegacyProtocol() &&
 		(preferred == "" || mcp.IsModernProtocol(preferred)) {
-		discovered, modern, err := c.negotiateModern(ctx, preferred, outboundHeader(request.Header, request.Method))
+		discovered, modern, fallbackVersion, err := c.negotiateModern(ctx, preferred, outboundHeader(request.Header, request.Method))
 		if err == nil {
 			c.serverCapabilities = discovered.Capabilities
 			c.applyNegotiatedVersion(c.protocolVersion)
@@ -482,6 +482,28 @@ func (c *Client) Initialize(
 		}
 		if modern {
 			return nil, err
+		}
+		if fallbackVersion != "" {
+			// On reinitialization, the previous connection may still use modern
+			// request metadata and HTTP headers. Switch both before the handshake.
+			previous, capabilities := c.protocolVersion, c.serverCapabilities
+			var rollback func()
+			if tr, ok := c.transport.(interface {
+				LegacySessionRollback(ctx context.Context) func()
+			}); ok {
+				rollback = tr.LegacySessionRollback(ctx)
+			}
+			c.applyNegotiatedVersion(fallbackVersion)
+			result, err := c.initializeLegacy(ctx, request, fallbackVersion)
+			if err != nil {
+				// A new HTTP session must be terminated while DELETE is still legal.
+				if rollback != nil {
+					rollback()
+				}
+				c.applyNegotiatedVersion(previous)
+				c.serverCapabilities = capabilities
+			}
+			return result, err
 		}
 	}
 
