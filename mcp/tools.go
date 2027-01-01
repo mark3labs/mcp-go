@@ -189,6 +189,19 @@ func (p CallToolParams) MarshalJSON() ([]byte, error) {
 		})
 	}
 
+	if p.Arguments != nil {
+		arguments, err := json.Marshal(p.Arguments)
+		if err != nil {
+			return nil, err
+		}
+		p.Arguments = json.RawMessage(arguments)
+		// A nil map or pointer means no arguments. The specification allows
+		// arguments to be absent or an object, not null.
+		if string(arguments) == "null" {
+			p.Arguments = nil
+		}
+	}
+
 	type alias CallToolParams
 	return json.Marshal(alias(p))
 }
