@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"encoding/json"
 	"errors"
 	"testing"
 
@@ -95,6 +96,39 @@ func TestJSONRPCErrorDetails_AsError(t *testing.T) {
 				require.True(t, errors.Is(result, tc.expectedType),
 					"Expected error to be of type %v", tc.expectedType)
 			}
+		})
+	}
+}
+
+// Since protocol version 2026-07-28 a missing resource has the code of every
+// other invalid parameter. Its data tells them apart.
+func TestJSONRPCErrorDetails_AsError_InvalidParamsForMissingResource(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		data     string
+		notFound bool
+	}{
+		{name: "only the URI", data: `{"uri":"file:///nonexistent.txt"}`, notFound: true},
+		{name: "URI with other details", data: `{"uri":"file:///a b.txt","reason":"malformed"}`},
+		{name: "URI is not a string", data: `{"uri":null}`},
+		{name: "other details", data: `{"param":"name"}`},
+		{name: "not an object", data: `"file:///nonexistent.txt"`},
+		{name: "no data", data: `null`},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var details JSONRPCErrorDetails
+			require.NoError(t, json.Unmarshal([]byte(`{"code":-32602,"message":"No such file","data":`+tc.data+`}`), &details))
+
+			err := details.AsError()
+
+			require.ErrorIs(t, err, ErrInvalidParams)
+			require.Equal(t, tc.notFound, errors.Is(err, ErrResourceNotFound))
+			require.ErrorContains(t, err, "No such file")
 		})
 	}
 }
