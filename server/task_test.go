@@ -97,6 +97,52 @@ func TestMCPServer_TaskCapabilities(t *testing.T) {
 	}
 }
 
+func TestMCPServer_ToolCallIgnoresTaskWithoutCapability(t *testing.T) {
+	tests := []struct {
+		name          string
+		serverOptions []ServerOption
+		taskSupport   mcp.TaskSupport
+	}{
+		{
+			name:        "no task capabilities",
+			taskSupport: mcp.TaskSupportOptional,
+		},
+		{
+			name:          "task management only",
+			serverOptions: []ServerOption{WithTaskCapabilities(true, true, false)},
+			taskSupport:   mcp.TaskSupportOptional,
+		},
+		{
+			name:        "regular tool with required task support",
+			taskSupport: mcp.TaskSupportRequired,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := NewMCPServer("test-server", "1.0.0", tt.serverOptions...)
+			tool := mcp.NewTool("work", mcp.WithTaskSupport(tt.taskSupport))
+			server.AddTool(tool, func(_ context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+				if request.Params.Task != nil {
+					return mcp.NewToolResultError("unexpected task parameters"), nil
+				}
+				return mcp.NewToolResultText("done"), nil
+			})
+
+			response := server.HandleMessage(t.Context(), []byte(`{
+				"jsonrpc": "2.0",
+				"id": 1,
+				"method": "tools/call",
+				"params": {"name": "work", "task": {}}
+			}`))
+
+			resp, ok := response.(mcp.JSONRPCResponse)
+			require.True(t, ok, "expected JSONRPCResponse, got %T", response)
+			assert.Equal(t, mcp.NewToolResultText("done"), resp.Result)
+		})
+	}
+}
+
 func TestMCPServer_TaskLifecycle(t *testing.T) {
 	server := NewMCPServer(
 		"test-server",

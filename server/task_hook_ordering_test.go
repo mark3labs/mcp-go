@@ -13,7 +13,7 @@ import (
 
 func newHookOrderingServer(t *testing.T, hooks *TaskHooks) *MCPServer {
 	t.Helper()
-	server := NewMCPServer("test-server", "1.0.0", WithTaskHooks(hooks), WithTaskCapabilities(true, true, false))
+	server := NewMCPServer("test-server", "1.0.0", WithTaskHooks(hooks), WithTaskCapabilities(true, true, true))
 	server.AddTaskTool(mcp.Tool{Name: "slow", Execution: &mcp.ToolExecution{TaskSupport: mcp.TaskSupportRequired}},
 		func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CreateTaskResult, error) {
 			<-ctx.Done()
