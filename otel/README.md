@@ -24,6 +24,32 @@ Spans:
 | `mcp.<method>` | Client   | outgoing requests |
 | `tool.<name>`  | Internal | tool handler      |
 
+`server.WithSemConvSpanNames()` and `client.WithSemConvSpanNames()` name the
+request spans as the OpenTelemetry MCP semantic conventions do:
+
+```go
+srv := server.NewMCPServer("svc", "1.0",
+    otelmcp.WithServerTracing(tp.Tracer("mcp")),
+    server.WithSemConvSpanNames(),
+)
+cli := client.NewClient(t,
+    otelmcp.WithClientTracing(tp.Tracer("mcp")),
+    client.WithSemConvSpanNames(),
+)
+```
+
+| Default          | With the option            |
+| ---------------- | -------------------------- |
+| `mcp.tools/call`  | `tools/call get_weather`    |
+| `mcp.prompts/get` | `prompts/get code_review`   |
+| `mcp.tools/list`  | `tools/list`                |
+
+The server adds the tool or prompt name once it has found it. A request for an
+unknown or filtered one keeps just the method, `tools/call` or `prompts/get`, so
+rejected names don't end up in server span names. Server samplers see the name
+without the target. Client spans use the requested name as is, and the method
+of an unsupported request is still used as the server span name.
+
 Attributes (string-valued):
 
 | Attribute              | Where                                  |

@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 
 	"github.com/mark3labs/mcp-go/mcp"
@@ -42,6 +43,20 @@ func WithTracer(tracer tracing.Tracer) ServerOption {
 		s.toolMiddlewareMu.Lock()
 		s.toolHandlerMiddlewares = append(s.toolHandlerMiddlewares, toolTracingMiddleware(tracer))
 		s.toolMiddlewareMu.Unlock()
+	}
+}
+
+// WithSemConvSpanNames names the message spans of [WithTracer] as the
+// OpenTelemetry MCP semantic conventions do: "tools/call get_weather" rather
+// than "mcp.tools/call". The tool.<name> spans keep their name.
+//
+// The span starts as "<method>". The tool or prompt name is added once the
+// server has found that tool or prompt, so names a client makes up do not end
+// up in span names. This needs a span that implements [tracing.NameSetter], as
+// those of the otel module do; other spans stay "<method>".
+func WithSemConvSpanNames() ServerOption {
+	return func(s *MCPServer) {
+		s.semConvSpanNames = true
 	}
 }
 
@@ -104,7 +119,11 @@ func (s *MCPServer) startMessageSpan(
 	if tracer == nil {
 		tracer = tracing.NoopTracer()
 	}
-	ctx, span := tracer.Start(ctx, "mcp."+method, tracing.SpanKindServer, attrs...)
+	name := "mcp." + method
+	if s.semConvSpanNames {
+		name = method
+	}
+	ctx, span := tracer.Start(ctx, name, tracing.SpanKindServer, attrs...)
 	ctx = tracing.ContextWithSpan(ctx, span)
 
 	return ctx, func(resp mcp.JSONRPCMessage) {
@@ -113,6 +132,30 @@ func (s *MCPServer) startMessageSpan(
 		}
 		span.End()
 	}
+}
+
+// nameMessageSpan adds the target of the request to the name of the message
+// span in ctx. Call it only with the name of a registered tool or prompt.
+func (s *MCPServer) nameMessageSpan(ctx context.Context, method mcp.MCPMethod, target string) {
+	if !s.semConvSpanNames || target == "" {
+		return
+	}
+	if span, ok := tracing.SpanFromContext(ctx).(tracing.NameSetter); ok {
+		span.SetName(string(method) + " " + target)
+	}
+}
+
+// readableError returns the message of err and err itself. If reading the
+// message panics, as for an error joined with a nil pointer, it returns an
+// error that reports the panic instead, because spans read the message too.
+func readableError(err error) (message string, readable error) {
+	defer func() {
+		if r := recover(); r != nil {
+			readable = fmt.Errorf("reading the handler error panicked: %v", r)
+			message = readable.Error()
+		}
+	}()
+	return err.Error(), err
 }
 
 func toolTracingMiddleware(tracer tracing.Tracer) ToolHandlerMiddleware {
@@ -128,8 +171,9 @@ func toolTracingMiddleware(tracer tracing.Tracer) ToolHandlerMiddleware {
 			result, err := next(ctx, request)
 			switch {
 			case err != nil:
-				span.SetStatus(tracing.StatusError, err.Error())
-				span.RecordError(err)
+				message, recorded := readableError(err)
+				span.SetStatus(tracing.StatusError, message)
+				span.RecordError(recorded)
 			case result != nil && result.IsError:
 				const msg = "tool returned error result"
 				span.SetStatus(tracing.StatusError, msg)

@@ -20,9 +20,22 @@ import (
 type Client struct {
 	transport transport.Interface
 
-	initialized        atomic.Bool
-	notifications      []func(mcp.JSONRPCNotification)
-	notifyMu           sync.RWMutex
+	initialized   atomic.Bool
+	notifications []func(mcp.JSONRPCNotification)
+	notifyMu      sync.RWMutex
+
+	// incomingRequests tracks the server-initiated requests being handled,
+	// keyed by their request ID, so a notifications/cancelled from the
+	// server can end the handler's context early.
+	incomingMu       sync.Mutex
+	incomingRequests map[string]context.CancelFunc
+	// earlyCancels remembers a notifications/cancelled that arrived before
+	// its request was registered: the transports start request handlers in
+	// goroutines, so the notification can beat the registration. Also under
+	// incomingMu; earlyCancelOrder lists its keys oldest first, so a full
+	// buffer evicts the oldest entry instead of dropping the newest.
+	earlyCancels       map[string]bool
+	earlyCancelOrder   []string
 	requestIDGenerator RequestIDGenerator
 	clientCapabilities mcp.ClientCapabilities
 	serverCapabilities mcp.ServerCapabilities
@@ -32,6 +45,7 @@ type Client struct {
 	elicitationHandler ElicitationHandler
 	invalidToolHandler InvalidToolHandler
 	tracer             tracing.Tracer
+	semConvSpanNames   bool
 	propagator         tracing.Propagator
 	metaPropagator     tracing.MetaPropagator
 
@@ -245,6 +259,7 @@ func (c *Client) Start(ctx context.Context) error {
 	}
 
 	c.transport.SetNotificationHandler(func(notification mcp.JSONRPCNotification) {
+		c.cancelIncomingRequest(notification)
 		c.notifyMu.RLock()
 		handlers := slices.Clone(c.notifications)
 		c.notifyMu.RUnlock()
@@ -300,9 +315,12 @@ func (c *Client) sendRequest(
 		return nil, fmt.Errorf("client not initialized")
 	}
 
-	var toolName string
-	if toolParams, ok := params.(mcp.CallToolParams); ok {
-		toolName = toolParams.Name
+	var target string
+	switch p := params.(type) {
+	case mcp.CallToolParams:
+		target = p.Name
+	case mcp.GetPromptParams:
+		target = p.Name
 	}
 
 	// Protocol version 2026-07-28 carries the protocol version, client
@@ -314,7 +332,7 @@ func (c *Client) sendRequest(
 
 	id := c.nextRequestID()
 
-	ctx, header, span := c.startSendSpan(ctx, method, header, toolName)
+	ctx, header, span := c.startSendSpan(ctx, method, header, target)
 
 	request := transport.JSONRPCRequest{
 		JSONRPC: mcp.JSONRPC_VERSION,
@@ -607,31 +625,41 @@ func noteListCursor(seen map[mcp.Cursor]struct{}, next mcp.Cursor) error {
 	return nil
 }
 
+// startCursors returns the seen-cursor set for a list that begins at first.
+// An empty first cursor is not sent, so it does not count as requested.
+func startCursors(first mcp.Cursor) map[mcp.Cursor]struct{} {
+	seen := map[mcp.Cursor]struct{}{}
+	if first != "" {
+		seen[first] = struct{}{}
+	}
+	return seen
+}
+
 // ListResources lists all resources by following paginated responses.
 func (c *Client) ListResources(
 	ctx context.Context,
 	request mcp.ListResourcesRequest,
 ) (*mcp.ListResourcesResult, error) {
-	seen := map[mcp.Cursor]struct{}{request.Params.Cursor: {}}
-	result, err := c.ListResourcesByPage(ctx, request)
+	seen := startCursors(request.Params.Cursor)
+	result, next, err := listPage[mcp.ListResourcesResult](ctx, c, request.PaginatedRequest, nil, request.Header, string(mcp.MethodResourcesList))
 	if err != nil {
 		return nil, err
 	}
-	for result.NextCursor != "" {
-		if err := noteListCursor(seen, result.NextCursor); err != nil {
+	for next != nil {
+		if err := noteListCursor(seen, *next); err != nil {
 			return nil, err
 		}
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		default:
-			request.Params.Cursor = result.NextCursor
-			newPageRes, err := c.ListResourcesByPage(ctx, request)
+			newPageRes, newNext, err := listPage[mcp.ListResourcesResult](ctx, c, request.PaginatedRequest, next, request.Header, string(mcp.MethodResourcesList))
 			if err != nil {
 				return nil, err
 			}
 			result.Resources = append(result.Resources, newPageRes.Resources...)
 			result.NextCursor = newPageRes.NextCursor
+			next = newNext
 		}
 	}
 	return result, nil
@@ -654,26 +682,26 @@ func (c *Client) ListResourceTemplates(
 	ctx context.Context,
 	request mcp.ListResourceTemplatesRequest,
 ) (*mcp.ListResourceTemplatesResult, error) {
-	seen := map[mcp.Cursor]struct{}{request.Params.Cursor: {}}
-	result, err := c.ListResourceTemplatesByPage(ctx, request)
+	seen := startCursors(request.Params.Cursor)
+	result, next, err := listPage[mcp.ListResourceTemplatesResult](ctx, c, request.PaginatedRequest, nil, request.Header, string(mcp.MethodResourcesTemplatesList))
 	if err != nil {
 		return nil, err
 	}
-	for result.NextCursor != "" {
-		if err := noteListCursor(seen, result.NextCursor); err != nil {
+	for next != nil {
+		if err := noteListCursor(seen, *next); err != nil {
 			return nil, err
 		}
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		default:
-			request.Params.Cursor = result.NextCursor
-			newPageRes, err := c.ListResourceTemplatesByPage(ctx, request)
+			newPageRes, newNext, err := listPage[mcp.ListResourceTemplatesResult](ctx, c, request.PaginatedRequest, next, request.Header, string(mcp.MethodResourcesTemplatesList))
 			if err != nil {
 				return nil, err
 			}
 			result.ResourceTemplates = append(result.ResourceTemplates, newPageRes.ResourceTemplates...)
 			result.NextCursor = newPageRes.NextCursor
+			next = newNext
 		}
 	}
 	return result, nil
@@ -711,26 +739,26 @@ func (c *Client) ListPrompts(
 	ctx context.Context,
 	request mcp.ListPromptsRequest,
 ) (*mcp.ListPromptsResult, error) {
-	seen := map[mcp.Cursor]struct{}{request.Params.Cursor: {}}
-	result, err := c.ListPromptsByPage(ctx, request)
+	seen := startCursors(request.Params.Cursor)
+	result, next, err := listPage[mcp.ListPromptsResult](ctx, c, request.PaginatedRequest, nil, request.Header, string(mcp.MethodPromptsList))
 	if err != nil {
 		return nil, err
 	}
-	for result.NextCursor != "" {
-		if err := noteListCursor(seen, result.NextCursor); err != nil {
+	for next != nil {
+		if err := noteListCursor(seen, *next); err != nil {
 			return nil, err
 		}
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		default:
-			request.Params.Cursor = result.NextCursor
-			newPageRes, err := c.ListPromptsByPage(ctx, request)
+			newPageRes, newNext, err := listPage[mcp.ListPromptsResult](ctx, c, request.PaginatedRequest, next, request.Header, string(mcp.MethodPromptsList))
 			if err != nil {
 				return nil, err
 			}
 			result.Prompts = append(result.Prompts, newPageRes.Prompts...)
 			result.NextCursor = newPageRes.NextCursor
+			next = newNext
 		}
 	}
 	return result, nil
@@ -756,15 +784,25 @@ func (c *Client) ListToolsByPage(
 	ctx context.Context,
 	request mcp.ListToolsRequest,
 ) (*mcp.ListToolsResult, error) {
-	result, err := listByPage[mcp.ListToolsResult](ctx, c, request.PaginatedRequest, request.Header, string(mcp.MethodToolsList))
+	result, _, err := c.listToolsPage(ctx, request, nil)
+	return result, err
+}
+
+// listToolsPage is ListToolsByPage with the cursor handling of [listPage].
+func (c *Client) listToolsPage(
+	ctx context.Context,
+	request mcp.ListToolsRequest,
+	cursor *mcp.Cursor,
+) (*mcp.ListToolsResult, *mcp.Cursor, error) {
+	result, next, err := listPage[mcp.ListToolsResult](ctx, c, request.PaginatedRequest, cursor, request.Header, string(mcp.MethodToolsList))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	result.Tools = c.withoutInvalidHeaderTools(ctx, result.Tools)
 	// Cache the definitions so that tools/call requests can mirror
 	// x-mcp-header annotated parameters into HTTP headers (SEP-2243).
 	c.rememberTools(result.Tools)
-	return result, nil
+	return result, next, nil
 }
 
 // ListTools lists all tools by following paginated responses.
@@ -772,26 +810,26 @@ func (c *Client) ListTools(
 	ctx context.Context,
 	request mcp.ListToolsRequest,
 ) (*mcp.ListToolsResult, error) {
-	seen := map[mcp.Cursor]struct{}{request.Params.Cursor: {}}
-	result, err := c.ListToolsByPage(ctx, request)
+	seen := startCursors(request.Params.Cursor)
+	result, next, err := c.listToolsPage(ctx, request, nil)
 	if err != nil {
 		return nil, err
 	}
-	for result.NextCursor != "" {
-		if err := noteListCursor(seen, result.NextCursor); err != nil {
+	for next != nil {
+		if err := noteListCursor(seen, *next); err != nil {
 			return nil, err
 		}
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		default:
-			request.Params.Cursor = result.NextCursor
-			newPageRes, err := c.ListToolsByPage(ctx, request)
+			newPageRes, newNext, err := c.listToolsPage(ctx, request, next)
 			if err != nil {
 				return nil, err
 			}
 			result.Tools = append(result.Tools, newPageRes.Tools...)
 			result.NextCursor = newPageRes.NextCursor
+			next = newNext
 		}
 	}
 	return result, nil
@@ -822,26 +860,26 @@ func (c *Client) ListSkills(
 	ctx context.Context,
 	request mcp.ListSkillsRequest,
 ) (*mcp.ListSkillsResult, error) {
-	seen := map[mcp.Cursor]struct{}{request.Params.Cursor: {}}
-	result, err := c.ListSkillsByPage(ctx, request)
+	seen := startCursors(request.Params.Cursor)
+	result, next, err := listPage[mcp.ListSkillsResult](ctx, c, request.PaginatedRequest, nil, request.Header, string(mcp.MethodSkillsList))
 	if err != nil {
 		return nil, err
 	}
-	for result.NextCursor != "" {
-		if err := noteListCursor(seen, result.NextCursor); err != nil {
+	for next != nil {
+		if err := noteListCursor(seen, *next); err != nil {
 			return nil, err
 		}
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		default:
-			request.Params.Cursor = result.NextCursor
-			newPageRes, err := c.ListSkillsByPage(ctx, request)
+			newPageRes, newNext, err := listPage[mcp.ListSkillsResult](ctx, c, request.PaginatedRequest, next, request.Header, string(mcp.MethodSkillsList))
 			if err != nil {
 				return nil, err
 			}
 			result.Skills = append(result.Skills, newPageRes.Skills...)
 			result.NextCursor = newPageRes.NextCursor
+			next = newNext
 		}
 	}
 	return result, nil
@@ -889,6 +927,9 @@ func (c *Client) ReadSkillResource(
 }
 
 // CallTool invokes a tool on the server.
+// When the server accepts a task-augmented call, CallTool returns immediately.
+// Use result.Task.TaskId with GetTask to check progress or, on protocol
+// version 2025-11-25, with TaskResult to retrieve the tool output.
 func (c *Client) CallTool(
 	ctx context.Context,
 	request mcp.CallToolRequest,
@@ -968,6 +1009,31 @@ func (c *Client) RootListChanges(
 // handleIncomingRequest processes incoming requests from the server.
 // This is the main entry point for server-to-client requests like sampling and elicitation.
 func (c *Client) handleIncomingRequest(ctx context.Context, request transport.JSONRPCRequest) (*transport.JSONRPCResponse, error) {
+	// The server may withdraw this request with notifications/cancelled.
+	// Ending this context when it does lets a long-running handler, an
+	// elicitation dialog for example, return early instead of outliving a
+	// request whose response nobody waits for.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	key := request.ID.String()
+	c.incomingMu.Lock()
+	if c.incomingRequests == nil {
+		c.incomingRequests = make(map[string]context.CancelFunc)
+	}
+	c.incomingRequests[key] = cancel
+	// A cancellation that beat the registration is applied immediately, so
+	// the server's withdrawal holds however the two messages interleaved.
+	cancelledEarly := c.takeEarlyCancelLocked(key)
+	c.incomingMu.Unlock()
+	if cancelledEarly {
+		cancel()
+	}
+	defer func() {
+		c.incomingMu.Lock()
+		delete(c.incomingRequests, key)
+		c.incomingMu.Unlock()
+	}()
+
 	switch request.Method {
 	case string(mcp.MethodSamplingCreateMessage):
 		return c.handleSamplingRequestTransport(ctx, request)
@@ -979,6 +1045,75 @@ func (c *Client) handleIncomingRequest(ctx context.Context, request transport.JS
 		return c.handleListRootsRequestTransport(ctx, request)
 	default:
 		return methodNotSupported(request), nil
+	}
+}
+
+// maxEarlyCancels bounds how many unmatched cancellations the client keeps.
+const maxEarlyCancels = 1024
+
+// rememberEarlyCancelLocked records a cancellation whose request is not
+// registered. A cancellation for a request that already finished never gets
+// consumed, so at the bound the oldest entry is evicted: the newest
+// cancellations are the ones that can still beat a registration, and a server
+// streaming cancellations for unknown IDs cannot grow the buffer without
+// limit. Callers must hold incomingMu.
+func (c *Client) rememberEarlyCancelLocked(key string) {
+	if c.earlyCancels[key] {
+		return
+	}
+	if c.earlyCancels == nil {
+		c.earlyCancels = make(map[string]bool)
+	}
+	if len(c.earlyCancelOrder) >= maxEarlyCancels {
+		delete(c.earlyCancels, c.earlyCancelOrder[0])
+		c.earlyCancelOrder = c.earlyCancelOrder[1:]
+	}
+	c.earlyCancels[key] = true
+	c.earlyCancelOrder = append(c.earlyCancelOrder, key)
+}
+
+// takeEarlyCancelLocked consumes the remembered cancellation for key,
+// reporting whether there was one. Callers must hold incomingMu.
+func (c *Client) takeEarlyCancelLocked(key string) bool {
+	if !c.earlyCancels[key] {
+		return false
+	}
+	delete(c.earlyCancels, key)
+	if i := slices.Index(c.earlyCancelOrder, key); i >= 0 {
+		c.earlyCancelOrder = slices.Delete(c.earlyCancelOrder, i, i+1)
+	}
+	return true
+}
+
+// cancelIncomingRequest ends the context of the in-flight server request
+// that a notifications/cancelled withdraws, so the handler running it can
+// return early.
+func (c *Client) cancelIncomingRequest(notification mcp.JSONRPCNotification) {
+	if notification.Method != string(mcp.MethodNotificationCancelled) {
+		return
+	}
+	var params mcp.CancelledNotificationParams
+	raw, err := json.Marshal(notification.Params)
+	if err != nil {
+		return
+	}
+	if err := json.Unmarshal(raw, &params); err != nil {
+		return
+	}
+	key := params.RequestId.String()
+	c.incomingMu.Lock()
+	cancel, ok := c.incomingRequests[key]
+	if ok {
+		delete(c.incomingRequests, key)
+	} else {
+		// The transports start request handlers in goroutines, so this
+		// notification can arrive before the request is registered.
+		// Remember it: the registration applies it immediately.
+		c.rememberEarlyCancelLocked(key)
+	}
+	c.incomingMu.Unlock()
+	if ok {
+		cancel()
 	}
 }
 
@@ -1024,15 +1159,23 @@ func (c *Client) handleSamplingRequestTransport(ctx context.Context, request tra
 		if err != nil {
 			return nil, fmt.Errorf("failed to marshal params: %w", err)
 		}
-		if err := json.Unmarshal(paramsBytes, &params); err != nil {
-			return invalidParams(request, fmt.Errorf("failed to unmarshal params: %w", err)), nil
+		params, err = mcp.ParseCreateMessageParams(paramsBytes)
+		if err != nil {
+			return invalidParams(request, err), nil
 		}
 		for i := range params.Messages {
-			content, err := mcp.ParseSamplingContent(params.Messages[i].Content)
-			if err != nil {
-				return invalidParams(request, fmt.Errorf("failed to parse content for message %d: %w", i, err)), nil
+			switch content := params.Messages[i].Content.(type) {
+			case mcp.ToolResultContent:
+				content.RawStructuredContent = nil
+				params.Messages[i].Content = content
+			case []mcp.Content:
+				for j, block := range content {
+					if result, ok := block.(mcp.ToolResultContent); ok {
+						result.RawStructuredContent = nil
+						content[j] = result
+					}
+				}
 			}
-			params.Messages[i].Content = content
 		}
 	}
 
@@ -1193,15 +1336,51 @@ func listByPage[T any](
 	header http.Header,
 	method string,
 ) (*T, error) {
-	response, err := client.sendRequest(ctx, method, request.Params, outboundHeader(header, request.Method))
+	result, _, err := listPage[T](ctx, client, request, nil, header, method)
+	return result, err
+}
+
+// emptyCursorParams sends an empty cursor, which [mcp.PaginatedParams] omits.
+type emptyCursorParams struct {
+	Cursor mcp.Cursor `json:"cursor"`
+	Meta   *mcp.Meta  `json:"_meta,omitempty"`
+}
+
+// listPage requests one page. A non-nil cursor replaces the one in request.
+// The returned cursor is nil when nextCursor is missing or null; an empty
+// string is a valid cursor and is returned as such.
+func listPage[T any](
+	ctx context.Context,
+	client *Client,
+	request mcp.PaginatedRequest,
+	cursor *mcp.Cursor,
+	header http.Header,
+	method string,
+) (*T, *mcp.Cursor, error) {
+	var params any = request.Params
+	if cursor != nil {
+		if *cursor == "" {
+			params = emptyCursorParams{Meta: request.Params.Meta}
+		} else {
+			request.Params.Cursor = *cursor
+			params = request.Params
+		}
+	}
+	response, err := client.sendRequest(ctx, method, params, outboundHeader(header, request.Method))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var result T
 	if err := json.Unmarshal(*response, &result); err != nil {
-		return nil, fmt.Errorf("failed to unmarshal response: %w", err)
+		return nil, nil, fmt.Errorf("failed to unmarshal response: %w", err)
 	}
-	return &result, nil
+	var page struct {
+		NextCursor *mcp.Cursor `json:"nextCursor"`
+	}
+	if err := json.Unmarshal(*response, &page); err != nil {
+		return nil, nil, fmt.Errorf("failed to unmarshal response: %w", err)
+	}
+	return &result, page.NextCursor, nil
 }
 
 // Helper methods
@@ -1271,27 +1450,27 @@ func (c *Client) ListTasks(
 	ctx context.Context,
 	request mcp.ListTasksRequest,
 ) (*mcp.ListTasksResult, error) {
-	seen := map[mcp.Cursor]struct{}{request.Params.Cursor: {}}
-	result, err := c.ListTasksByPage(ctx, request)
+	seen := startCursors(request.Params.Cursor)
+	result, next, err := listPage[mcp.ListTasksResult](ctx, c, request.PaginatedRequest, nil, request.Header, string(mcp.MethodTasksList))
 	if err != nil {
 		return nil, err
 	}
-	for result.NextCursor != "" {
-		if _, dup := seen[result.NextCursor]; dup {
-			return nil, fmt.Errorf("%w: %q", ErrRepeatedTaskListCursor, result.NextCursor)
+	for next != nil {
+		if _, dup := seen[*next]; dup {
+			return nil, fmt.Errorf("%w: %q", ErrRepeatedTaskListCursor, *next)
 		}
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		default:
-			seen[result.NextCursor] = struct{}{}
-			request.Params.Cursor = result.NextCursor
-			page, err := c.ListTasksByPage(ctx, request)
+			seen[*next] = struct{}{}
+			page, newNext, err := listPage[mcp.ListTasksResult](ctx, c, request.PaginatedRequest, next, request.Header, string(mcp.MethodTasksList))
 			if err != nil {
 				return nil, err
 			}
 			result.Tasks = append(result.Tasks, page.Tasks...)
 			result.NextCursor = page.NextCursor
+			next = newNext
 		}
 	}
 	return result, nil

@@ -87,10 +87,13 @@ func WithHTTPHeaderFunc(headerFunc HTTPHeaderFunc) StreamableHTTPCOption {
 	}
 }
 
-// WithHTTPTimeout sets the timeout for a HTTP request and stream.
+// WithHTTPTimeout sets the timeout for a HTTP request and stream. Zero means no
+// timeout. It takes precedence over the Timeout of a client set with
+// [WithHTTPBasicClient], whichever option comes first. It is set on a copy, so
+// that client stays unchanged and later changes to it are not seen.
 func WithHTTPTimeout(timeout time.Duration) StreamableHTTPCOption {
 	return func(sc *StreamableHTTP) {
-		sc.httpClient.Timeout = timeout
+		sc.httpTimeout = &timeout
 	}
 }
 
@@ -124,6 +127,7 @@ func WithLogger(logger *slog.Logger) StreamableHTTPCOption {
 func WithSession(sessionID string) StreamableHTTPCOption {
 	return func(sc *StreamableHTTP) {
 		sc.sessionID.Store(sessionID)
+		sc.presetSession = sessionID != ""
 	}
 }
 
@@ -164,11 +168,13 @@ func WithHTTPMaxMessageBytes(n int64) StreamableHTTPCOption {
 type StreamableHTTP struct {
 	serverURL           *url.URL
 	httpClient          *http.Client
+	httpTimeout         *time.Duration
 	headers             map[string]string
 	headerFunc          HTTPHeaderFunc
 	host                string
 	logger              *slog.Logger
 	getListeningEnabled bool
+	presetSession       bool
 	maxMessageBytes     int64
 
 	reconnectInitialDelay time.Duration
@@ -193,6 +199,11 @@ type StreamableHTTP struct {
 	listenSession   string
 	listenCancel    context.CancelFunc
 	listenCancelGen int
+	// handlerCancel ends the handlers of the requests received on the GET
+	// stream of handlerSession. They outlive the stream's connections, but not
+	// the session.
+	handlerSession string
+	handlerCancel  context.CancelFunc
 
 	initialized     chan struct{}
 	initializedOnce sync.Once
@@ -248,6 +259,13 @@ func NewStreamableHTTP(serverURL string, options ...StreamableHTTPCOption) (*Str
 		}
 	}
 
+	// Set the timeout on a copy, because the caller may use its client elsewhere.
+	if smc.httpTimeout != nil {
+		httpClient := *smc.httpClient
+		httpClient.Timeout = *smc.httpTimeout
+		smc.httpClient = &httpClient
+	}
+
 	// If OAuth is configured, set the base URL for metadata discovery
 	if smc.oauthHandler != nil {
 		discoveryURL := *parsedURL
@@ -280,7 +298,7 @@ func (c *StreamableHTTP) Start(ctx context.Context) error {
 
 	// A session adopted with WithSession is not initialized again, so no
 	// initialize request opens the gate the listener waits on.
-	if sessionID, _ := c.sessionID.Load().(string); sessionID != "" {
+	if c.presetSession {
 		c.initializedOnce.Do(func() {
 			close(c.initialized)
 		})
@@ -482,22 +500,19 @@ func (c *StreamableHTTP) SetProtocolVersion(version string) {
 	c.protocolVersion.Store(version)
 }
 
-// markInitializedOnDiscover opens the initialization gate once a
-// server/discover request has actually succeeded.
-//
-// A successful discover marks the connection ready in the same way initialize
-// does for legacy servers: it is the first request of a modern connection
-// (SEP-2575). A server predating the method answers HTTP 200 with a JSON-RPC
-// error, which is a failed probe: the gate must stay shut so the caller can
-// fall back to the initialize handshake before anything treats the transport
-// as ready.
-func (c *StreamableHTTP) markInitializedOnDiscover(request JSONRPCRequest, response *JSONRPCResponse) {
-	if request.Method != string(mcp.MethodServerDiscover) || response.Error != nil {
+// markInitialized releases the continuous listener after a successful
+// handshake. HTTP 200 alone can still carry a JSON-RPC error, including a
+// failed server/discover probe before falling back to initialize.
+func (c *StreamableHTTP) markInitialized(request JSONRPCRequest, response *JSONRPCResponse) {
+	if response.Error != nil {
 		return
 	}
-	c.initializedOnce.Do(func() {
-		close(c.initialized)
-	})
+	switch request.Method {
+	case string(mcp.MethodInitialize), string(mcp.MethodServerDiscover):
+		c.initializedOnce.Do(func() {
+			close(c.initialized)
+		})
+	}
 }
 
 // currentSession returns the session ID to send with a request, and whether
@@ -519,6 +534,9 @@ func (c *StreamableHTTP) endSession(sessionID string) {
 	defer c.sessionMu.Unlock()
 	if c.sessionID.CompareAndSwap(sessionID, "") && c.sessionEnded == nil {
 		c.sessionEnded = make(chan struct{})
+		if c.handlerCancel != nil && c.handlerSession == sessionID {
+			c.handlerCancel()
+		}
 	}
 }
 
@@ -550,6 +568,9 @@ func (c *StreamableHTTP) markSessionStarted(request JSONRPCRequest, response *JS
 	}
 	if c.listenCancel != nil && c.listenSession != session {
 		c.listenCancel()
+	}
+	if c.handlerCancel != nil && c.handlerSession != session {
+		c.handlerCancel()
 	}
 }
 
@@ -596,6 +617,30 @@ func (c *StreamableHTTP) listenDone(gen int) {
 	c.listenSession = ""
 	c.listenCancel = nil
 	c.listenCancelGen = 0
+}
+
+// receivedOnKey is the context key for the session a server request came from.
+type receivedOnKey struct{}
+
+// receivedOn returns the session handlerContext made ctx for, or nil.
+func receivedOn(ctx context.Context) *string {
+	if session, ok := ctx.Value(receivedOnKey{}).(string); ok {
+		return &session
+	}
+	return nil
+}
+
+// handlerContext returns the context for the handlers of the requests received
+// on session's GET stream. It ends with the session, or when cancel is called.
+func (c *StreamableHTTP) handlerContext(ctx context.Context, session string, gen int) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(context.WithValue(ctx, receivedOnKey{}, session))
+	c.sessionMu.Lock()
+	defer c.sessionMu.Unlock()
+	if c.listenerSlotCurrent(gen) {
+		c.handlerSession = session
+		c.handlerCancel = cancel
+	}
+	return ctx, cancel
 }
 
 // negotiatedProtocolVersion returns the protocol version in effect, or "" when
@@ -886,7 +931,10 @@ func (c *StreamableHTTP) SendRequest(
 
 	// After the session has ended, only the requests that start a new
 	// connection go out.
-	resp, err := c.sendHTTP(ctx, http.MethodPost, bytes.NewReader(requestBody), "application/json, text/event-stream", request.Header, c.startsConnection(request))
+	resp, err := c.sendHTTP(ctx, http.MethodPost, bytes.NewReader(requestBody), "application/json, text/event-stream", request.Header, sendHTTPOptions{
+		startsSession:       c.startsConnection(request),
+		allowModernNotFound: true,
+	})
 	if err != nil {
 		cancel()
 		if closedErr := c.errIfClosed(); closedErr != nil {
@@ -943,9 +991,14 @@ func (c *StreamableHTTP) SendRequest(
 		}
 
 		// Per the MCP spec's backwards compatibility section: if an initialize
-		// POST receives an HTTP 4xx (e.g. 405 Method Not Allowed, 404 Not Found),
-		// the server likely only supports the legacy HTTP+SSE transport.
-		if request.Method == string(mcp.MethodInitialize) && resp.StatusCode >= 400 && resp.StatusCode < 500 {
+		// POST receives a 400, 404 or 405, the server likely only supports the
+		// legacy HTTP+SSE transport. sendHTTP reports a 404 as an error, handled
+		// above, unless a modern protocol version is stored. Any other status
+		// says nothing about the transport, so it is reported as it is.
+		if request.Method == string(mcp.MethodInitialize) &&
+			(resp.StatusCode == http.StatusBadRequest ||
+				resp.StatusCode == http.StatusNotFound ||
+				resp.StatusCode == http.StatusMethodNotAllowed) {
 			return nil, ErrLegacySSEServer
 		}
 
@@ -962,19 +1015,18 @@ func (c *StreamableHTTP) SendRequest(
 				return &errResponse, nil
 			}
 		}
+		if resp.StatusCode == http.StatusNotFound {
+			return nil, fmt.Errorf("failed to send request: %w", ErrSessionTerminated)
+		}
 		return nil, fmt.Errorf("request failed with status %d: %s", resp.StatusCode, body)
 	}
 
 	if request.Method == string(mcp.MethodInitialize) {
-		// saved the received session ID in the response
-		// empty session ID is allowed
+		// Make the ID available for SSE resumption and Close while the
+		// response is read, without signaling a successful handshake yet.
 		if sessionID := resp.Header.Get(HeaderKeySessionID); sessionID != "" {
 			c.publishSessionID(sessionID)
 		}
-
-		c.initializedOnce.Do(func() {
-			close(c.initialized)
-		})
 	}
 	// The session ID this response leaves in place, for markSessionStarted.
 	session, _ := c.sessionID.Load().(string)
@@ -997,19 +1049,19 @@ func (c *StreamableHTTP) SendRequest(
 			return nil, fmt.Errorf("response ID mismatch: got %s, want %s", response.ID, request.ID)
 		}
 
-		c.markInitializedOnDiscover(request, &response)
+		c.markInitialized(request, &response)
 		c.markSessionStarted(request, &response, session)
 
 		return &response, nil
 
 	case "text/event-stream":
 		// Server is using SSE for streaming responses
-		sseResponse, err := c.handleSSEResponse(ctx, resp.Body, &request.ID)
+		sseResponse, err := c.handleSSEResponse(ctx, ctx, resp.Body, &request.ID)
 		if err != nil {
 			return nil, err
 		}
 		if sseResponse != nil {
-			c.markInitializedOnDiscover(request, sseResponse)
+			c.markInitialized(request, sseResponse)
 			c.markSessionStarted(request, sseResponse, session)
 		}
 		return sseResponse, nil
@@ -1046,18 +1098,25 @@ func isJSONRPCErrorBody(body []byte) bool {
 	return true
 }
 
+type sendHTTPOptions struct {
+	startsSession       bool
+	allowModernNotFound bool
+	// onSession, if set, is the only session the request may go out on.
+	onSession *string
+}
+
 // sendHTTP sends an HTTP request to the server. Once the session has ended,
-// it refuses to, unless startsSession is set.
+// it refuses to, unless opts.startsSession is set.
 func (c *StreamableHTTP) sendHTTP(
 	ctx context.Context,
 	method string,
 	body io.Reader,
 	acceptType string,
 	header http.Header,
-	startsSession bool,
+	opts sendHTTPOptions,
 ) (resp *http.Response, err error) {
 	sessionID, ended := c.currentSession()
-	if ended && !startsSession {
+	if ended && !opts.startsSession || opts.onSession != nil && *opts.onSession != sessionID {
 		return nil, ErrSessionTerminated
 	}
 
@@ -1076,18 +1135,20 @@ func (c *StreamableHTTP) sendHTTP(
 	// Set headers
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", acceptType)
+	// Read the negotiated protocol version once for the session header,
+	// protocol-version header, and 404 handling in this send.
+	version := c.negotiatedProtocolVersion()
+	modern := mcp.IsModernProtocol(version)
 	// Protocol version 2026-07-28 retired the session header: a modern client
 	// neither sends nor stores one (SEP-2567).
 	sentSession := ""
-	if sessionID != "" && !c.isModern() {
+	if sessionID != "" && !modern {
 		sentSession = sessionID
 		req.Header.Set(HeaderKeySessionID, sessionID)
 	}
 	// Set protocol version header if negotiated
-	if v := c.protocolVersion.Load(); v != nil {
-		if version, ok := v.(string); ok && version != "" {
-			req.Header.Set(HeaderKeyProtocolVersion, version)
-		}
+	if version != "" {
+		req.Header.Set(HeaderKeyProtocolVersion, version)
 	}
 	for k, v := range c.headers {
 		req.Header.Set(k, v)
@@ -1130,6 +1191,13 @@ func (c *StreamableHTTP) sendHTTP(
 
 	// universal handling for session terminated
 	if resp.StatusCode == http.StatusNotFound {
+		// In 2026-07-28, JSON-RPC METHOD_NOT_FOUND responses use HTTP 404.
+		// Hand the response back to SendRequest so it can decode a JSON-RPC
+		// error body or fall back to ErrSessionTerminated without ending a
+		// sessionless modern connection.
+		if opts.allowModernNotFound && modern {
+			return resp, nil
+		}
 		// A 404 on the GET stream may only mean the server doesn't offer it,
 		// so the caller decides. Hand the body back: Close can block until
 		// the request context is canceled, and the caller cancels first.
@@ -1149,7 +1217,8 @@ func (c *StreamableHTTP) sendHTTP(
 // handleSSEResponse processes an SSE stream for a specific request.
 // It returns the final result for the request once received, or an error.
 // A nil expectedID ignores responses for continuous listening.
-func (c *StreamableHTTP) handleSSEResponse(ctx context.Context, reader io.ReadCloser, expectedID *mcp.RequestId) (*JSONRPCResponse, error) {
+// Handlers of server requests received on the stream run under handlerCtx.
+func (c *StreamableHTTP) handleSSEResponse(ctx, handlerCtx context.Context, reader io.ReadCloser, expectedID *mcp.RequestId) (*JSONRPCResponse, error) {
 	// Create a channel for this specific request
 	responseChan := make(chan *JSONRPCResponse, 1)
 	// readErrChan reports how the SSE stream ended: nil means a clean EOF.
@@ -1200,7 +1269,7 @@ func (c *StreamableHTTP) handleSSEResponse(ctx context.Context, reader io.ReadCl
 					request, err := unmarshalIncomingRequest([]byte(data), rawMessage["params"])
 					if err == nil {
 						// This is a request from the server
-						c.handleIncomingRequest(ctx, request)
+						c.handleIncomingRequest(handlerCtx, request)
 						return
 					}
 				}
@@ -1283,7 +1352,7 @@ func (c *StreamableHTTP) resumeSSE(ctx context.Context, cursor *sseCursor, handl
 	ctx, cancel := context.WithCancel(ctx)
 	header := make(http.Header)
 	header.Set("Last-Event-ID", cursor.lastEventID)
-	resp, err := c.sendHTTP(ctx, http.MethodGet, nil, "text/event-stream", header, false)
+	resp, err := c.sendHTTP(ctx, http.MethodGet, nil, "text/event-stream", header, sendHTTPOptions{})
 	if err != nil {
 		cancel()
 		// A GET 404 comes back with the body still open.
@@ -1444,7 +1513,7 @@ func (c *StreamableHTTP) SendNotification(ctx context.Context, notification mcp.
 	// Create HTTP request
 	ctx, cancel := c.contextAwareOfClientClose(ctx)
 
-	resp, err := c.sendHTTP(ctx, http.MethodPost, bytes.NewReader(requestBody), "application/json, text/event-stream", nil, false)
+	resp, err := c.sendHTTP(ctx, http.MethodPost, bytes.NewReader(requestBody), "application/json, text/event-stream", nil, sendHTTPOptions{})
 	if err != nil {
 		cancel()
 		if closedErr := c.errIfClosed(); closedErr != nil {
@@ -1533,6 +1602,12 @@ func (c *StreamableHTTP) listenForever(ctx context.Context, gen int) {
 	delay := baseDelay
 	// openedOn is the last session the stream opened on.
 	openedOn := ""
+	// A request the server sent on the stream is still pending on the server
+	// when the connection drops, so its handler runs until the session ends.
+	var handlerCtx context.Context
+	cancelHandlers := func() {}
+	defer func() { cancelHandlers() }()
+	handlerSession := ""
 	for {
 		// No per-connection timeout - persistent SSE connections are meant to
 		// stay open indefinitely:
@@ -1548,10 +1623,18 @@ func (c *StreamableHTTP) listenForever(ctx context.Context, gen int) {
 			cancelConn()
 			return
 		}
-		opened, err := c.createGETConnectionToServer(connCtx)
+		if handlerCtx == nil || handlerCtx.Err() != nil || session != handlerSession {
+			cancelHandlers()
+			handlerCtx, cancelHandlers = c.handlerContext(ctx, session, gen)
+			handlerSession = session
+		}
+		opened, err := c.createGETConnectionToServer(connCtx, handlerCtx)
 		c.listenDone(gen)
 		moved := connCtx.Err() != nil
 		cancelConn()
+		if moved || errors.Is(err, ErrSessionTerminated) {
+			cancelHandlers()
+		}
 		if opened {
 			openedOn = session
 		}
@@ -1633,11 +1716,14 @@ var (
 )
 
 // createGETConnectionToServer opens the GET stream and reads it until it
-// ends. opened reports whether the server accepted the stream.
-func (c *StreamableHTTP) createGETConnectionToServer(ctx context.Context) (opened bool, err error) {
+// ends. opened reports whether the server accepted the stream. Handlers of
+// server requests received on it run under handlerCtx.
+func (c *StreamableHTTP) createGETConnectionToServer(ctx, handlerCtx context.Context) (opened bool, err error) {
 	ctx, cancel := c.contextAwareOfClientClose(ctx)
 
-	resp, err := c.sendHTTP(ctx, http.MethodGet, nil, "text/event-stream", nil, false)
+	// If a new session has started since, handlerCtx is not for its requests:
+	// the caller has to connect again.
+	resp, err := c.sendHTTP(ctx, http.MethodGet, nil, "text/event-stream", nil, sendHTTPOptions{onSession: receivedOn(handlerCtx)})
 	if err != nil {
 		cancel()
 		// A GET 404 comes back with the body still open.
@@ -1674,7 +1760,7 @@ func (c *StreamableHTTP) createGETConnectionToServer(ctx context.Context) (opene
 	// messages. To be more compatible, we should handle this response, however, as the transport layer is message-based,
 	// currently, there is no convenient way to handle this response.
 	// So we ignore the response here. It's not a bug, but may be not compatible with other SDKs.
-	_, err = c.handleSSEResponse(ctx, resp.Body, nil)
+	_, err = c.handleSSEResponse(ctx, handlerCtx, resp.Body, nil)
 	if err != nil {
 		return true, fmt.Errorf("failed to handle SSE response: %w", err)
 	}
@@ -1789,9 +1875,11 @@ func (c *StreamableHTTP) sendResponseToServer(ctx context.Context, response *JSO
 		return
 	}
 
+	// The next session did not send the request, so it must not get the answer.
+	onSession := receivedOn(ctx)
 	ctx, cancel := c.contextAwareOfClientClose(ctx)
 
-	resp, err := c.sendHTTP(ctx, http.MethodPost, bytes.NewReader(responseBody), "application/json, text/event-stream", nil, false)
+	resp, err := c.sendHTTP(ctx, http.MethodPost, bytes.NewReader(responseBody), "application/json, text/event-stream", nil, sendHTTPOptions{onSession: onSession})
 	if err != nil {
 		cancel()
 		c.logger.Error("failed to send response to server", "err", err)

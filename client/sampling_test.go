@@ -160,7 +160,7 @@ func TestStdioSamplingPreservesStructuredContent(t *testing.T) {
 	t.Cleanup(func() { _ = client.Close() })
 
 	const toolResult = `{"type":"tool_result","toolUseId":"lookup","content":[{"type":"text","text":"found"}],"structuredContent":{"recordId":9007199254740993,"count":2},"StructuredContent":{"recordId":0}}`
-	const toolUse = `{"role":"assistant","content":{"type":"tool_use","name":"lookup","id":"lookup","input":{"count":2}}}`
+	const toolUse = `{"role":"assistant","content":{"type":"tool_use","name":"lookup","id":"lookup","input":{"count":2,"recordId":9007199254740993}}}`
 	for _, content := range []string{toolResult, "[" + toolResult + "]"} {
 		_, err := fmt.Fprintf(serverPipe, `{"jsonrpc":"2.0","id":1,"method":"sampling/createMessage","params":{"messages":[%s,{"role":"user","content":%s}],"maxTokens":3}}`+"\n", toolUse, content)
 		require.NoError(t, err)
@@ -170,7 +170,9 @@ func TestStdioSamplingPreservesStructuredContent(t *testing.T) {
 
 		messages := handler.request.Messages
 		require.Len(t, messages, 2)
-		assert.Equal(t, float64(2), messages[0].Content.(mcp.ToolUseContent).Input.(map[string]any)["count"])
+		input := messages[0].Content.(mcp.ToolUseContent).Input.(map[string]any)
+		assert.Equal(t, float64(2), input["count"])
+		assert.Equal(t, json.Number("9007199254740993"), input["recordId"])
 		block := messages[1].Content
 		if blocks, ok := block.([]mcp.Content); ok {
 			require.Len(t, blocks, 1)
@@ -202,22 +204,36 @@ func TestStdioSamplingPreservesStructuredContent(t *testing.T) {
 func TestSamplingHandlerCanEditStructuredContentFromCustomTransport(t *testing.T) {
 	handler := &mockSamplingHandler{result: &mcp.CreateMessageResult{}}
 	client := &Client{samplingHandler: handler}
-	params := map[string]any{"messages": []mcp.SamplingMessage{{
-		Role: mcp.RoleUser, Content: mcp.ToolResultContent{
-			Type: mcp.ContentTypeToolResult, ToolUseID: "lookup",
-			Content: []mcp.Content{mcp.NewTextContent("found")}, StructuredContent: map[string]any{"count": 2},
-		},
-	}}}
+	block := mcp.ToolResultContent{
+		Type: mcp.ContentTypeToolResult, ToolUseID: "lookup",
+		Content: []mcp.Content{mcp.NewEmbeddedResource(mcp.TextResourceContents{
+			URI: "file:///records", Text: "found", Meta: map[string]any{"id": int64(9007199254740993)},
+		})},
+		StructuredContent: map[string]any{"count": 2},
+	}
+	params := map[string]any{"messages": []mcp.SamplingMessage{
+		{Role: mcp.RoleUser, Content: block},
+		{Role: mcp.RoleUser, Content: []mcp.Content{block}},
+	}}
 	reply, err := client.handleIncomingRequest(t.Context(), transport.JSONRPCRequest{
 		JSONRPC: mcp.JSONRPC_VERSION, ID: mcp.NewRequestId(1), Method: string(mcp.MethodSamplingCreateMessage), Params: params,
 	})
 	require.NoError(t, err)
 	require.Nil(t, reply.Error)
-	result := handler.request.Messages[0].Content.(mcp.ToolResultContent)
-	result.StructuredContent.(map[string]any)["count"] = 3
-	encoded, err := json.Marshal(result)
-	require.NoError(t, err)
-	assert.Contains(t, string(encoded), `"count":3`)
+	require.Len(t, handler.request.Messages, 2)
+	for _, message := range handler.request.Messages {
+		content := message.Content
+		if blocks, ok := content.([]mcp.Content); ok {
+			require.Len(t, blocks, 1)
+			content = blocks[0]
+		}
+		result := content.(mcp.ToolResultContent)
+		result.StructuredContent.(map[string]any)["count"] = 3
+		encoded, err := json.Marshal(result)
+		require.NoError(t, err)
+		assert.Contains(t, string(encoded), `"count":3`)
+		assert.Contains(t, string(encoded), `"id":9007199254740993`)
+	}
 }
 
 func TestWithSamplingHandler(t *testing.T) {
@@ -234,9 +250,10 @@ func TestWithSamplingHandler(t *testing.T) {
 
 // mockTransport implements transport.Interface for testing
 type mockTransport struct {
-	requestChan  chan transport.JSONRPCRequest
-	responseChan chan *transport.JSONRPCResponse
-	started      bool
+	requestChan         chan transport.JSONRPCRequest
+	responseChan        chan *transport.JSONRPCResponse
+	started             bool
+	notificationHandler func(notification mcp.JSONRPCNotification)
 }
 
 func newMockTransport() *mockTransport {
@@ -266,6 +283,7 @@ func (m *mockTransport) SendNotification(ctx context.Context, notification mcp.J
 }
 
 func (m *mockTransport) SetNotificationHandler(handler func(notification mcp.JSONRPCNotification)) {
+	m.notificationHandler = handler
 }
 
 func (m *mockTransport) Close() error {

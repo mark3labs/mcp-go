@@ -207,7 +207,12 @@ func (m *serverMetrics) onSuccess(ctx context.Context, _ any, method mcp.MCPMeth
 	m.recordRequest(ctx, message, method, outcomeOK)
 }
 
-func (m *serverMetrics) onError(ctx context.Context, _ any, method mcp.MCPMethod, message any, err error) {
+func (m *serverMetrics) onError(ctx context.Context, id any, method mcp.MCPMethod, message any, err error) {
+	// The server also reports a notification it could not deliver through
+	// OnError, with a nil id. That is not a request.
+	if id == nil {
+		return
+	}
 	m.recordRequest(ctx, message, method, outcomeError)
 	if method != mcp.MethodToolsCall {
 		return
@@ -306,13 +311,15 @@ type jsonRPCError interface {
 // error chain. Such a provider can report INVALID_PARAMS and unwrap to
 // server.ErrToolNotFound, which would otherwise look exactly like a lookup
 // rejection. A handler-provided error is the only case whose chain contains a
-// server.JSONRPCErrorProvider, so check for that first.
+// server.JSONRPCErrorProvider, so check for that first. This also keeps
+// errors.Is from calling the Is method of a nil pointer joined with it, which
+// can panic.
 func lookupRejected(err error) bool {
-	if !errors.Is(err, server.ErrToolNotFound) {
-		return false
-	}
 	var provider server.JSONRPCErrorProvider
 	if errors.As(err, &provider) {
+		return false
+	}
+	if !errors.Is(err, server.ErrToolNotFound) {
 		return false
 	}
 	var rpcErr jsonRPCError

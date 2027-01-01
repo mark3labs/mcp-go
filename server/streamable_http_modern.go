@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"slices"
-
 	"github.com/mark3labs/mcp-go/mcp"
 )
 
@@ -78,13 +77,21 @@ type requestEra struct {
 // SDK does not know is modern too: only clients on 2026-07-28 or later declare
 // one there, and they expect UnsupportedProtocolVersionError for it.
 func detectRequestEra(header http.Header, meta *mcp.Meta) requestEra {
+	headerVersions := header.Values(mcp.HeaderProtocolVersion)
+	headerVersion := ""
+	if len(headerVersions) > 0 {
+		headerVersion = headerVersions[0]
+	}
+
 	era := requestEra{
-		headerVersion: header.Get(mcp.HeaderProtocolVersion),
+		headerVersion: headerVersion,
 		metaVersion:   meta.ProtocolVersion(),
 	}
 
 	unknownMetaVersion := era.metaVersion != "" && !mcp.IsValidProtocolVersion(era.metaVersion)
-	era.modern = mcp.IsModernProtocol(era.metaVersion) || mcp.IsModernProtocol(era.headerVersion) || unknownMetaVersion
+	era.modern = mcp.IsModernProtocol(era.metaVersion) ||
+		slices.ContainsFunc(headerVersions, mcp.IsModernProtocol) ||
+		unknownMetaVersion
 	return era
 }
 
@@ -105,6 +112,21 @@ func (s *StreamableHTTPServer) validateModernRequest(
 				": streams are not resumable, re-issue the request with a new ID",
 			http.StatusBadRequest)
 		return false
+	}
+
+	// Header.Get ignores repeated values, so reject repeats outright.
+	for _, name := range []string{
+		mcp.HeaderProtocolVersion,
+		mcp.HeaderMethod,
+		mcp.HeaderName,
+		mcp.HeaderSessionID,
+	} {
+		if len(r.header().Values(name)) > 1 {
+			s.writeJSONRPCErrorStatus(w, id, mcp.HEADER_MISMATCH,
+				name+" header must not be repeated",
+				http.StatusBadRequest)
+			return false
+		}
 	}
 
 	// Over HTTP, the protocol version must be stated in both the header and

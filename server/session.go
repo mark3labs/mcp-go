@@ -1,7 +1,9 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
 	"maps"
@@ -252,10 +254,7 @@ func (s *MCPServer) broadcastToSession(session ClientSession, notification mcp.J
 	if sessionWithStreamableHTTPConfig, ok := session.(SessionWithStreamableHTTPConfig); ok {
 		sessionWithStreamableHTTPConfig.UpgradeToSSEWhenReceiveNotification()
 	}
-	select {
-	case session.NotificationChannel() <- notification:
-		// Successfully sent notification
-	default:
+	if !queueNotification(context.Background(), session, notification) {
 		// Channel is blocked, if there's an error hook, use it
 		if s.hooks != nil && len(s.hooks.OnError) > 0 {
 			err := ErrNotificationChannelBlocked
@@ -302,10 +301,7 @@ func (s *MCPServer) sendNotificationToSpecificClient(session ClientSession, noti
 	if sessionWithStreamableHTTPConfig, ok := session.(SessionWithStreamableHTTPConfig); ok {
 		sessionWithStreamableHTTPConfig.UpgradeToSSEWhenReceiveNotification()
 	}
-	select {
-	case session.NotificationChannel() <- notification:
-		return nil
-	default:
+	if !queueNotification(context.Background(), session, notification) {
 		// Channel is blocked, if there's an error hook, use it
 		if s.hooks != nil && len(s.hooks.OnError) > 0 {
 			err := ErrNotificationChannelBlocked
@@ -327,6 +323,7 @@ func (s *MCPServer) sendNotificationToSpecificClient(session ClientSession, noti
 		}
 		return ErrNotificationChannelBlocked
 	}
+	return nil
 }
 
 func (s *MCPServer) SendLogMessageToSpecificClient(sessionID string, notification mcp.LoggingMessageNotification) error {
@@ -362,21 +359,72 @@ func (s *MCPServer) UnregisterSession(
 	}
 }
 
+// newNotification builds a notification from the params object given to one of
+// the SendNotification methods. A "_meta" object among the params becomes the
+// Meta of the notification, because [mcp.NotificationParams] doesn't encode it
+// as one of the AdditionalFields. The params of the caller aren't modified.
+func newNotification(method string, params map[string]any) mcp.JSONRPCNotification {
+	meta := notificationMeta(params["_meta"])
+	if meta != nil {
+		params = maps.Clone(params)
+		delete(params, "_meta")
+	}
+	return mcp.JSONRPCNotification{
+		JSONRPC: mcp.JSONRPC_VERSION,
+		Notification: mcp.Notification{
+			Method: method,
+			Params: mcp.NotificationParams{
+				Meta:             meta,
+				AdditionalFields: params,
+			},
+		},
+	}
+}
+
+// notificationMeta returns a copy of value as a _meta object, because the
+// notification is encoded later and the caller may reuse its map. The copy is
+// made by way of JSON, with numbers intact, so it includes nested values and
+// accepts other types, such as [mcp.Meta]. The result is nil when value doesn't
+// encode as an object.
+func notificationMeta(value any) map[string]any {
+	if value == nil {
+		return nil
+	}
+	data, err := json.Marshal(value)
+	if err != nil {
+		return nil
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	var meta map[string]any
+	if err := decoder.Decode(&meta); err != nil {
+		return nil
+	}
+	return meta
+}
+
 // SendNotificationToAllClients sends a notification to all the currently active clients.
 func (s *MCPServer) SendNotificationToAllClients(
 	method string,
 	params map[string]any,
 ) {
-	notification := mcp.JSONRPCNotification{
+	s.sendNotificationToAllClients(newNotification(method, params))
+}
+
+// newCancelledNotification builds the notifications/cancelled that withdraws
+// the server request requestID, abandoned because its wait ended with err.
+// Without it the client keeps the request open, an elicitation dialog for
+// example, and the answer it eventually sends has nobody waiting for it.
+func newCancelledNotification(requestID int64, err error) mcp.JSONRPCNotification {
+	return mcp.JSONRPCNotification{
 		JSONRPC: mcp.JSONRPC_VERSION,
 		Notification: mcp.Notification{
-			Method: method,
+			Method: string(mcp.MethodNotificationCancelled),
 			Params: mcp.NotificationParams{
-				AdditionalFields: params,
+				AdditionalFields: map[string]any{"requestId": requestID, "reason": err.Error()},
 			},
 		},
 	}
-	s.sendNotificationToAllClients(notification)
 }
 
 // SendNotificationToClient sends a notification to the current client
@@ -395,10 +443,7 @@ func (s *MCPServer) sendNotificationCore(
 	if scoped, ok := ctx.Value(requestScopedSSEKey{}).(*requestScopedSSE); ok && scoped.session == session && scoped.trySendNotification(ctx, notification) {
 		return nil
 	}
-	select {
-	case session.NotificationChannel() <- notification:
-		return nil
-	default:
+	if !queueNotification(ctx, session, notification) {
 		// Channel is blocked, if there's an error hook, use it
 		if s.hooks != nil && len(s.hooks.OnError) > 0 {
 			method := notification.Method
@@ -420,6 +465,7 @@ func (s *MCPServer) sendNotificationCore(
 		}
 		return ErrNotificationChannelBlocked
 	}
+	return nil
 }
 
 // SendNotificationToClient sends a notification to the current client
@@ -432,16 +478,7 @@ func (s *MCPServer) SendNotificationToClient(
 	if session == nil || !session.Initialized() {
 		return ErrNotificationNotInitialized
 	}
-	notification := mcp.JSONRPCNotification{
-		JSONRPC: mcp.JSONRPC_VERSION,
-		Notification: mcp.Notification{
-			Method: method,
-			Params: mcp.NotificationParams{
-				AdditionalFields: params,
-			},
-		},
-	}
-	return s.sendNotificationCore(ctx, session, notification)
+	return s.sendNotificationCore(ctx, session, newNotification(method, params))
 }
 
 // SendProgressNotificationToClient sends a progress notification, such as one
@@ -487,16 +524,7 @@ func (s *MCPServer) SendNotificationToSpecificClient(
 }
 
 func (s *MCPServer) sendSessionNotification(session ClientSession, method string, params map[string]any) error {
-	notification := mcp.JSONRPCNotification{
-		JSONRPC: mcp.JSONRPC_VERSION,
-		Notification: mcp.Notification{
-			Method: method,
-			Params: mcp.NotificationParams{
-				AdditionalFields: params,
-			},
-		},
-	}
-	return s.sendNotificationToSpecificClient(session, notification)
+	return s.sendNotificationToSpecificClient(session, newNotification(method, params))
 }
 
 // AddSessionTool adds a tool for a specific session
@@ -549,7 +577,7 @@ func (s *MCPServer) AddSessionTools(sessionID string, tools ...ServerTool) error
 	// For initialized sessions, honor tools.listChanged, which is specifically
 	// about whether notifications will be sent or not.
 	// see <https://modelcontextprotocol.io/specification/2025-03-26/server/tools#capabilities>
-	if session.Initialized() && s.capabilities.tools != nil && s.capabilities.tools.listChanged {
+	if session.Initialized() && s.toolsListChanged() {
 		// Send notification only to this session
 		if err := s.SendNotificationToSpecificClient(sessionID, "notifications/tools/list_changed", nil); err != nil {
 			// Log the error but don't fail the operation
@@ -617,7 +645,7 @@ func (s *MCPServer) DeleteSessionTools(sessionID string, names ...string) error 
 	// For initialized sessions, honor tools.listChanged, which is specifically
 	// about whether notifications will be sent or not.
 	// see <https://modelcontextprotocol.io/specification/2025-03-26/server/tools#capabilities>
-	if session.Initialized() && s.capabilities.tools != nil && s.capabilities.tools.listChanged {
+	if session.Initialized() && s.toolsListChanged() {
 		// Send notification only to this session
 		if err := s.SendNotificationToSpecificClient(sessionID, "notifications/tools/list_changed", nil); err != nil {
 			// Log the error but don't fail the operation
@@ -741,7 +769,7 @@ func (s *MCPServer) AddSessionResources(sessionID string, resources ...ServerRes
 	// For initialized sessions, honor resources.listChanged, which is specifically
 	// about whether notifications will be sent or not.
 	// see <https://modelcontextprotocol.io/specification/2025-03-26/server/resources#capabilities>
-	if session.Initialized() && s.capabilities.resources != nil && s.capabilities.resources.listChanged {
+	if session.Initialized() && s.resourcesListChanged() {
 		// Send notification only to this session
 		if err := s.SendNotificationToSpecificClient(sessionID, "notifications/resources/list_changed", nil); err != nil {
 			// Log the error but don't fail the operation
@@ -790,7 +818,7 @@ func (s *MCPServer) DeleteSessionResources(sessionID string, uris ...string) err
 	// For initialized sessions, honor resources.listChanged, which is specifically
 	// about whether notifications will be sent or not.
 	// see <https://modelcontextprotocol.io/specification/2025-03-26/server/resources#capabilities>
-	if session.Initialized() && s.capabilities.resources != nil && s.capabilities.resources.listChanged {
+	if session.Initialized() && s.resourcesListChanged() {
 		// Send notification only to this session
 		if err := s.SendNotificationToSpecificClient(sessionID, "notifications/resources/list_changed", nil); err != nil {
 			// Log the error but don't fail the operation
@@ -861,7 +889,7 @@ func (s *MCPServer) AddSessionResourceTemplates(sessionID string, templates ...S
 	updateSessionResourceTemplates(session, add, nil)
 
 	// Send notification if the session is initialized and listChanged is enabled
-	if session.Initialized() && s.capabilities.resources != nil && s.capabilities.resources.listChanged {
+	if session.Initialized() && s.resourcesListChanged() {
 		if err := s.SendNotificationToSpecificClient(sessionID, "notifications/resources/list_changed", nil); err != nil {
 			// Log the error but don't fail the operation
 			if s.hooks != nil && len(s.hooks.OnError) > 0 {
@@ -901,7 +929,7 @@ func (s *MCPServer) DeleteSessionResourceTemplates(sessionID string, uriTemplate
 
 	if deletedAny {
 		// Send notification if the session is initialized and listChanged is enabled
-		if session.Initialized() && s.capabilities.resources != nil && s.capabilities.resources.listChanged {
+		if session.Initialized() && s.resourcesListChanged() {
 			if err := s.SendNotificationToSpecificClient(sessionID, "notifications/resources/list_changed", nil); err != nil {
 				// Log the error but don't fail the operation
 				if s.hooks != nil && len(s.hooks.OnError) > 0 {

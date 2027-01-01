@@ -378,6 +378,17 @@ func (c *SSE) start(ctx context.Context) error {
 		// Endpoint received, proceed
 	case <-ctx.Done():
 		return fmt.Errorf("context cancelled while waiting for endpoint: %w", ctx.Err())
+	case <-streamCtx.Done():
+		// Cancelling ctx also ends the stream.
+		if ctx.Err() != nil {
+			return fmt.Errorf("context cancelled while waiting for endpoint: %w", ctx.Err())
+		}
+		// The endpoint may have arrived just before the stream ended.
+		select {
+		case <-endpointChan:
+		default:
+			return fmt.Errorf("failed to receive endpoint: %w", streamEndErr(streamCtx))
+		}
 	case <-timer.C:
 		cancel()
 		return fmt.Errorf("timeout waiting for endpoint after %v", endpointTimeout)
@@ -746,7 +757,8 @@ func (c *SSE) SendRequest(
 
 	if err != nil {
 		deleteResponseChan()
-		if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusAccepted {
+		if resp.StatusCode == http.StatusOK || resp.StatusCode == http.StatusAccepted ||
+			resp.StatusCode == http.StatusNoContent {
 			if response, ok := deliveredBeforeStreamEnd(); ok {
 				return response, nil
 			}
@@ -755,7 +767,8 @@ func (c *SSE) SendRequest(
 	}
 
 	// Check if we got an error response
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted {
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted &&
+		resp.StatusCode != http.StatusNoContent {
 		deleteResponseChan()
 
 		// Handle unauthorized error
@@ -992,7 +1005,8 @@ func (c *SSE) SendNotification(ctx context.Context, notification mcp.JSONRPCNoti
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted {
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted &&
+		resp.StatusCode != http.StatusNoContent {
 		// Handle unauthorized error
 		if resp.StatusCode == http.StatusUnauthorized {
 			// Extract discovered metadata URL per RFC9728

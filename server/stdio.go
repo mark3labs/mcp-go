@@ -165,6 +165,7 @@ type stdioSession struct {
 	done                chan struct{}                       // closed when this writer stops serving requests
 	closed              bool                                // input processing ended for the active generation
 	generation          uint64                              // bumped by every SetWriter
+	notifications       chan mcp.JSONRPCNotification        // the active Listen's queue, for cancelling abandoned requests; protected by mu
 	pendingRequests     map[int64]chan *samplingResponse    // for tracking pending sampling requests
 	pendingElicitations map[int64]chan *elicitationResponse // for tracking pending elicitation requests
 	pendingRoots        map[int64]chan *rootsResponse       // for tracking pending list roots requests
@@ -273,6 +274,9 @@ func (s *stdioSession) RequestSampling(ctx context.Context, request mcp.CreateMe
 			return nil, ErrStdioServerClosed
 		default:
 		}
+		if len(responseChan) == 0 {
+			s.cancelRequest(ctx, id)
+		}
 		return nil, ctx.Err()
 	case response := <-responseChan:
 		if response.err != nil {
@@ -337,6 +341,9 @@ func (s *stdioSession) ListRoots(ctx context.Context, request mcp.ListRootsReque
 		case <-done:
 			return nil, ErrStdioServerClosed
 		default:
+		}
+		if len(responseChan) == 0 {
+			s.cancelRequest(ctx, id)
 		}
 		return nil, ctx.Err()
 	case response := <-responseChan:
@@ -405,6 +412,9 @@ func (s *stdioSession) RequestElicitation(ctx context.Context, request mcp.Elici
 			return nil, ErrStdioServerClosed
 		default:
 		}
+		if len(responseChan) == 0 {
+			s.cancelRequest(ctx, id)
+		}
 		return nil, ctx.Err()
 	case response := <-responseChan:
 		if response.err != nil {
@@ -412,6 +422,29 @@ func (s *stdioSession) RequestElicitation(ctx context.Context, request mcp.Elici
 		}
 		return response.result, nil
 	}
+}
+
+// cancelRequest tells the client, with a notifications/cancelled, that the
+// request id was abandoned because ctx ended before a response arrived. Best
+// effort: the notification is dropped rather than waited on when the queue
+// is full.
+func (s *stdioSession) cancelRequest(ctx context.Context, id int64) {
+	s.mu.RLock()
+	queue := s.notifications
+	s.mu.RUnlock()
+	select {
+	case queue <- newCancelledNotification(id, ctx.Err()):
+	default:
+	}
+}
+
+// setNotifications sets the queue cancelRequest sends to. Listen calls it
+// with its own queue before SetWriter, and markStopped clears it, so a late
+// cancellation is never consumed by a later Listen.
+func (s *stdioSession) setNotifications(queue chan mcp.JSONRPCNotification) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.notifications = queue
 }
 
 // SetWriter sets the writer for sending requests to the client and returns
@@ -458,6 +491,7 @@ func (s *stdioSession) markStopped(gen uint64) {
 	}
 	s.closed = true
 	s.writer = nil
+	s.notifications = nil
 }
 
 var (
@@ -504,7 +538,8 @@ func (s *StdioServer) SetContextFunc(fn StdioContextFunc) {
 }
 
 // handleNotifications continuously processes notifications from the session's notification channel
-// and writes them to the provided output. It runs until the context is cancelled.
+// and writes them to the provided output. On cancellation it finishes any write or
+// flush already in progress so queued notifications in that flush precede the response.
 // Any errors encountered while writing notifications are logged but do not stop the handler.
 func (s *StdioServer) handleNotifications(ctx context.Context, stdout io.Writer, notifications <-chan mcp.JSONRPCNotification, flusher *notificationFlusher) {
 	defer close(flusher.stopped)
@@ -514,6 +549,9 @@ func (s *StdioServer) handleNotifications(ctx context.Context, stdout io.Writer,
 		}
 	}
 	for {
+		if ctx.Err() != nil {
+			return
+		}
 		select {
 		case notification := <-notifications:
 			write(notification)
@@ -626,6 +664,10 @@ func (s *StdioServer) readNextLine(ctx context.Context, reader *bufio.Reader) (s
 // is observed. Once closure is observed, ErrStdioServerClosed takes precedence
 // over context cancellation. Tasks started over the listener are cancelled
 // when Listen returns.
+//
+// Listen waits for the notification writer to stop. A flush already in progress
+// can write its queued notifications after cancellation. If stdout blocks, the
+// caller must unblock it before Listen can return.
 func (s *StdioServer) Listen(
 	ctx context.Context,
 	stdin io.Reader,
@@ -677,6 +719,7 @@ func (s *StdioServer) Listen(
 	ctx = withTaskLifetime(ctx, tasksCtx)
 
 	// Set the writer for sending requests to the client
+	stdioSessionInstance.setNotifications(session.notifications)
 	writeGen = stdioSessionInstance.SetWriter(&lockedWriter{mu: &s.writeMu, w: stdout})
 	armed = true
 
@@ -716,6 +759,8 @@ func (s *StdioServer) Listen(
 	close(s.toolCallQueue)
 	s.workerWg.Wait()
 	s.requestWg.Wait()
+	// A notification write may still be using the caller's stdout.
+	<-flusher.stopped
 
 	return err
 }
@@ -916,19 +961,7 @@ func (s *stdioSession) handleSamplingResponse(rawMessage json.RawMessage) bool {
 	if response.Error != nil {
 		samplingResp.err = fmt.Errorf("sampling request failed: %s", response.Error.Message)
 	} else {
-		var result mcp.CreateMessageResult
-		if err := json.Unmarshal(response.Result, &result); err != nil {
-			samplingResp.err = fmt.Errorf("failed to unmarshal sampling response: %w", err)
-		} else {
-			// Parse content from map[string]any to proper Content type (TextContent, ImageContent, AudioContent)
-			content, err := mcp.ParseSamplingContent(result.Content)
-			if err != nil {
-				samplingResp.err = fmt.Errorf("failed to parse sampling response content: %w", err)
-			} else {
-				result.Content = content
-				samplingResp.result = &result
-			}
-		}
+		samplingResp.result, samplingResp.err = mcp.ParseCreateMessageResult(response.Result)
 	}
 
 	// Send the response (non-blocking)
@@ -1101,7 +1134,7 @@ func (lw *lockedWriter) Write(p []byte) (int, error) {
 }
 
 // ServeStdio is a convenience function that creates and starts a StdioServer with os.Stdin and os.Stdout.
-// It sets up signal handling for graceful shutdown on SIGTERM and SIGINT.
+// It sets up signal handling for graceful shutdown on SIGTERM and SIGINT, and removes it before returning.
 // Returns an error if the server encounters any issues during operation.
 func ServeStdio(server *MCPServer, opts ...StdioOption) error {
 	s := NewStdioServer(server)
@@ -1110,17 +1143,10 @@ func ServeStdio(server *MCPServer, opts ...StdioOption) error {
 		opt(s)
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	// Set up signal handling
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, syscall.SIGTERM, syscall.SIGINT)
-
-	go func() {
-		<-sigChan
-		cancel()
-	}()
+	// stop restores the previous signal behavior, so once ServeStdio has
+	// returned, SIGTERM and SIGINT reach the program as they did before.
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
 
 	return s.Listen(ctx, os.Stdin, os.Stdout)
 }

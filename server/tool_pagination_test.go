@@ -69,6 +69,34 @@ func TestToolPagesFollowRegistryChanges(t *testing.T) {
 	require.Empty(t, last.NextCursor)
 }
 
+func TestDeleteToolsRemovesTaskTools(t *testing.T) {
+	s := NewMCPServer("test", "1", WithPaginationLimit(1))
+	s.AddTaskTool(mcp.NewTool("export", mcp.WithTaskSupport(mcp.TaskSupportRequired)), nil)
+	s.AddTool(mcp.NewTool("read"), nil)
+	ctx := t.Context()
+	first, err := s.handleListTools(ctx, 1, mcp.ListToolsRequest{})
+	require.Nil(t, err)
+	require.Equal(t, "export", first.Tools[0].Name)
+	require.NotEmpty(t, first.NextCursor)
+
+	notifications := make(chan mcp.JSONRPCNotification, 2)
+	require.NoError(t, s.RegisterSession(ctx, fakeSess{sessionID: "test", notifyChan: notifications}))
+	s.DeleteTools("export")
+	s.DeleteTools("export")
+
+	page, err := s.handleListTools(ctx, 2, mcp.ListToolsRequest{})
+	require.Nil(t, err)
+	require.Len(t, page.Tools, 1)
+	require.Equal(t, "read", page.Tools[0].Name)
+	require.Empty(t, page.NextCursor)
+	require.NotContains(t, s.toolHeaderBindings, "export")
+	require.Len(t, notifications, 1)
+	require.Equal(t, mcp.MethodNotificationToolsListChanged, (<-notifications).Method)
+
+	s.AddTool(mcp.NewTool("export"), nil)
+	require.NotNil(t, s.GetTool("export"))
+}
+
 func TestToolPagesWithSessionOverridesAndFilters(t *testing.T) {
 	s := NewMCPServer("test", "1", WithPaginationLimit(1))
 	s.AddTool(mcp.NewTool("a"), nil)

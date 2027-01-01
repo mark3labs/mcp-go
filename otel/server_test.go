@@ -29,7 +29,11 @@ const (
 func newTestTracer(t *testing.T) (trace.Tracer, *tracetest.SpanRecorder) {
 	t.Helper()
 	rec := tracetest.NewSpanRecorder()
-	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(rec))
+	// Keep the SDK's default parent-based behavior regardless of the host sampler.
+	tp := sdktrace.NewTracerProvider(
+		sdktrace.WithSampler(sdktrace.ParentBased(sdktrace.AlwaysSample())),
+		sdktrace.WithSpanProcessor(rec),
+	)
 	t.Cleanup(func() { _ = tp.Shutdown(t.Context()) })
 	return tp.Tracer("test"), rec
 }
@@ -308,4 +312,86 @@ func TestServerTracing_UnknownMethodMarksParentErrored(t *testing.T) {
 	require.Len(t, spans, 1)
 	assert.Equal(t, "mcp.does/not/exist", spans[0].Name())
 	assert.Equal(t, codes.Error, spans[0].Status().Code)
+}
+
+func TestNewTestTracer_IgnoresHostSamplerEnv(t *testing.T) {
+	tests := []struct {
+		name       string
+		sampler    string
+		samplerArg string
+	}{
+		{name: "always_off", sampler: "always_off"},
+		{name: "traceidratio_zero", sampler: "traceidratio", samplerArg: "0"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("OTEL_TRACES_SAMPLER", tt.sampler)
+			t.Setenv("OTEL_TRACES_SAMPLER_ARG", tt.samplerArg)
+
+			tracer, rec := newTestTracer(t)
+
+			// Root span must be recorded regardless of host OTEL_TRACES_SAMPLER.
+			_, root := tracer.Start(t.Context(), "root")
+			root.End()
+			require.Len(t, rec.Ended(), 1)
+			assert.Equal(t, "root", rec.Ended()[0].Name())
+
+			// Parent-based behavior is retained for an unsampled remote parent.
+			unsampledParent := trace.NewSpanContext(trace.SpanContextConfig{
+				TraceID: trace.TraceID{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16},
+				SpanID:  trace.SpanID{1, 2, 3, 4, 5, 6, 7, 8},
+				Remote:  true,
+			})
+			ctx := trace.ContextWithRemoteSpanContext(t.Context(), unsampledParent)
+			_, child := tracer.Start(ctx, "unsampled-child")
+			child.End()
+			require.Len(t, rec.Ended(), 1)
+		})
+	}
+}
+
+// exposedError is a JSON-RPC error a handler exposes to the client.
+type exposedError struct{}
+
+// Error returns the internal message.
+func (exposedError) Error() string { return "private diagnostic" }
+
+// JSONRPCError returns the error for the client.
+func (exposedError) JSONRPCError() mcp.JSONRPCError {
+	return mcp.JSONRPCError{Error: mcp.NewJSONRPCErrorDetails(mcp.INVALID_PARAMS, "invalid customer ID", "customer_id")}
+}
+
+// Error and Is of a nil *mcp.URLElicitationRequiredError panic. Neither tracing
+// nor metrics may let that replace the error the handler exposed.
+func TestServerInstrumentationKeepsMarkedErrorJoinedWithNilPointer(t *testing.T) {
+	tracer, recorder := newTestTracer(t)
+	_, meter := newManualMeter(t)
+	options := map[string]server.ServerOption{
+		"tracing": otelmcp.WithServerTracing(tracer),
+		"metrics": otelmcp.WithServerMetrics(meter),
+	}
+	for name, option := range options {
+		t.Run(name, func(t *testing.T) {
+			spans := spansSince(recorder)
+			srv := server.NewMCPServer("trace-srv", "1.0", option)
+			srv.AddTool(mcp.NewTool("action"), func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+				return nil, errors.Join(server.NewHandlerError(exposedError{}), (*mcp.URLElicitationRequiredError)(nil))
+			})
+
+			response := srv.HandleMessage(t.Context(), []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"action"}}`))
+			rpcError, ok := response.(mcp.JSONRPCError)
+			require.True(t, ok, "expected an error response, got %T", response)
+			assert.Equal(t, mcp.INVALID_PARAMS, rpcError.Error.Code)
+			assert.Equal(t, "invalid customer ID", rpcError.Error.Message)
+			assert.Equal(t, "customer_id", rpcError.Error.Data)
+
+			if name == "tracing" {
+				span := findSpan(spans(), "tool.action")
+				require.NotNil(t, span)
+				assert.Equal(t, codes.Error, span.Status().Code)
+				assert.Len(t, span.Events(), 1)
+			}
+		})
+	}
 }

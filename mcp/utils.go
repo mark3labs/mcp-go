@@ -472,6 +472,9 @@ func NewListResourcesResult(
 	resources []Resource,
 	nextCursor Cursor,
 ) *ListResourcesResult {
+	if resources == nil {
+		resources = []Resource{}
+	}
 	return &ListResourcesResult{
 		PaginatedResult: PaginatedResult{
 			NextCursor: nextCursor,
@@ -485,6 +488,9 @@ func NewListResourceTemplatesResult(
 	templates []ResourceTemplate,
 	nextCursor Cursor,
 ) *ListResourceTemplatesResult {
+	if templates == nil {
+		templates = []ResourceTemplate{}
+	}
 	return &ListResourceTemplatesResult{
 		PaginatedResult: PaginatedResult{
 			NextCursor: nextCursor,
@@ -504,11 +510,27 @@ func NewReadResourceResult(text string) *ReadResourceResult {
 	}
 }
 
+// NewReadResourceResultWithURI creates a text result for the given resource URI.
+// Resource handlers should pass request.Params.URI to preserve the URI across reads.
+func NewReadResourceResultWithURI(uri, text string) *ReadResourceResult {
+	return &ReadResourceResult{
+		Contents: []ResourceContents{
+			TextResourceContents{
+				URI:  uri,
+				Text: text,
+			},
+		},
+	}
+}
+
 // NewListPromptsResult creates a new ListPromptsResult
 func NewListPromptsResult(
 	prompts []Prompt,
 	nextCursor Cursor,
 ) *ListPromptsResult {
+	if prompts == nil {
+		prompts = []Prompt{}
+	}
 	return &ListPromptsResult{
 		PaginatedResult: PaginatedResult{
 			NextCursor: nextCursor,
@@ -522,6 +544,9 @@ func NewGetPromptResult(
 	description string,
 	messages []PromptMessage,
 ) *GetPromptResult {
+	if messages == nil {
+		messages = []PromptMessage{}
+	}
 	return &GetPromptResult{
 		Description: description,
 		Messages:    messages,
@@ -530,6 +555,9 @@ func NewGetPromptResult(
 
 // NewListToolsResult creates a new ListToolsResult
 func NewListToolsResult(tools []Tool, nextCursor Cursor) *ListToolsResult {
+	if tools == nil {
+		tools = []Tool{}
+	}
 	return &ListToolsResult{
 		PaginatedResult: PaginatedResult{
 			NextCursor: nextCursor,
@@ -803,29 +831,61 @@ func ParseSamplingContent(content any) (any, error) {
 // ParseCreateMessageParams decodes a sampling request from the wire, keeping
 // the original structured tool results alongside the decoded values.
 func ParseCreateMessageParams(data json.RawMessage) (CreateMessageParams, error) {
-	var params CreateMessageParams
-	if err := json.Unmarshal(data, &params); err != nil {
-		return CreateMessageParams{}, fmt.Errorf("failed to unmarshal params: %w", err)
-	}
 	var wire struct {
+		CreateMessageParams
 		Messages []struct {
+			Role    Role            `json:"role"`
 			Content json.RawMessage `json:"content"`
 		} `json:"messages"`
 	}
 	if err := json.Unmarshal(data, &wire); err != nil {
-		return CreateMessageParams{}, err
+		return CreateMessageParams{}, fmt.Errorf("failed to unmarshal params: %w", err)
 	}
-	for i := range params.Messages {
-		content, err := parseWireSamplingContent(params.Messages[i].Content, wire.Messages[i].Content)
+	params := wire.CreateMessageParams
+	if wire.Messages != nil {
+		params.Messages = make([]SamplingMessage, len(wire.Messages))
+	}
+	for i, message := range wire.Messages {
+		content, err := parseWireSamplingContent(message.Content)
 		if err != nil {
 			return CreateMessageParams{}, fmt.Errorf("messages[%d]: %w", i, err)
 		}
-		params.Messages[i].Content = content
+		params.Messages[i] = SamplingMessage{Role: message.Role, Content: content}
 	}
 	return params, nil
 }
 
-func parseWireSamplingContent(value any, raw json.RawMessage) (any, error) {
+// ParseCreateMessageResult decodes a sampling response from the wire, keeping
+// the original structured tool results alongside the decoded values.
+func ParseCreateMessageResult(data json.RawMessage) (*CreateMessageResult, error) {
+	var wire struct {
+		CreateMessageResult
+		Content json.RawMessage `json:"content"`
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal sampling response: %w", err)
+	}
+	content, err := parseWireSamplingContent(wire.Content)
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse sampling response content: %w", err)
+	}
+	result := wire.CreateMessageResult
+	result.Content = content
+	return &result, nil
+}
+
+func parseWireSamplingContent(raw json.RawMessage) (any, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	var value any
+	if err := decodeWireContent(raw, &value); err != nil {
+		return nil, err
+	}
+	if number, ok := value.(json.Number); ok {
+		return number.Float64()
+	}
+	normalizeContentNumbers(value)
 	content, err := ParseSamplingContent(value)
 	if err != nil {
 		return nil, err
@@ -857,6 +917,105 @@ func parseWireSamplingContent(value any, raw json.RawMessage) (any, error) {
 		}
 	}
 	return content, nil
+}
+
+func contentDecoder(raw json.RawMessage) *json.Decoder {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	return decoder
+}
+
+// decodeWireContent keeps the original number tokens for resource metadata
+// without widening the range accepted by the old generic JSON decoder.
+func decodeWireContent[T any](raw json.RawMessage, dst *T) error {
+	if err := contentDecoder(raw).Decode(dst); err != nil {
+		return err
+	}
+	return checkNumberRange(*dst)
+}
+
+func checkNumberRange(v any) error {
+	switch value := v.(type) {
+	case json.Number:
+		if _, err := value.Float64(); err != nil {
+			var f float64
+			return json.Unmarshal([]byte(value), &f)
+		}
+	case []any:
+		for _, item := range value {
+			if err := checkNumberRange(item); err != nil {
+				return err
+			}
+		}
+	case map[string]any:
+		for _, item := range value {
+			if err := checkNumberRange(item); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// decodeToolUseInput preserves integers outside the safe float64 range,
+// including numbers nested in objects or arrays.
+func decodeToolUseInput(raw json.RawMessage) (any, error) {
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	var input any
+	if err := contentDecoder(raw).Decode(&input); err != nil {
+		return nil, err
+	}
+	return normalizeNumbers(input, true), nil
+}
+
+// normalizeContentNumbers runs only on freshly decoded wire blocks. Tool inputs
+// and resource metadata keep wide integers. Other fields retain the usual
+// encoding/json representation, including structuredContent with its raw copy.
+func normalizeContentNumbers(content any) {
+	switch block := content.(type) {
+	case []any:
+		for _, item := range block {
+			normalizeContentNumbers(item)
+		}
+	case map[string]any:
+		for key, value := range block {
+			if key == "content" && block["type"] == ContentTypeToolResult {
+				normalizeContentNumbers(value)
+				continue
+			}
+			preserve := key == "resource" && block["type"] == ContentTypeResource ||
+				key == "input" && block["type"] == ContentTypeToolUse
+			block[key] = normalizeNumbers(value, preserve)
+		}
+	}
+}
+
+func normalizeNumbers(input any, preserveWide bool) any {
+	switch value := input.(type) {
+	case json.Number:
+		if preserveWide {
+			if integer, ok := integerRequestNumber(value); ok {
+				n, ok := integer.(int64)
+				if !ok || n < minSafeInteger || n > maxSafeInteger {
+					return value
+				}
+			}
+		}
+		if f, err := value.Float64(); err == nil {
+			return f
+		}
+	case map[string]any:
+		for key, member := range value {
+			value[key] = normalizeNumbers(member, preserveWide)
+		}
+	case []any:
+		for i, member := range value {
+			value[i] = normalizeNumbers(member, preserveWide)
+		}
+	}
+	return input
 }
 
 // resultEnvelope holds the fields a result carries outside its payload: the
@@ -899,7 +1058,7 @@ func ParseGetPromptResult(rawMessage *json.RawMessage) (*GetPromptResult, error)
 	}
 
 	var jsonContent map[string]any
-	if err := json.Unmarshal(*rawMessage, &jsonContent); err != nil {
+	if err := decodeWireContent(*rawMessage, &jsonContent); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal response: %w", err)
 	}
 
@@ -956,6 +1115,7 @@ func ParseGetPromptResult(rawMessage *json.RawMessage) (*GetPromptResult, error)
 			}
 
 			// Process content
+			normalizeContentNumbers(contentMap)
 			content, err := ParseContent(contentMap)
 			if err != nil {
 				return nil, err
@@ -976,24 +1136,21 @@ func ParseCallToolResult(rawMessage *json.RawMessage) (*CallToolResult, error) {
 	}
 
 	var probe struct {
-		Content           json.RawMessage `json:"content"`
-		StructuredContent json.RawMessage `json:"structuredContent"`
-		ResultType        ResultType      `json:"resultType"`
+		Content json.RawMessage `json:"content"`
 	}
 	if err := json.Unmarshal(*rawMessage, &probe); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal response: %w", err)
-	}
-	// A structured-only result, and a result asking for more input (SEP-2322)
-	// that carries only the input requests and the request state, legitimately
-	// have no content. A null structuredContent counts as missing.
-	hasStructured := len(probe.StructuredContent) > 0 && !bytes.Equal(bytes.TrimSpace(probe.StructuredContent), []byte("null"))
-	if probe.Content == nil && !hasStructured && probe.ResultType != ResultTypeInputRequired {
-		return nil, fmt.Errorf("content is missing")
 	}
 
 	var result CallToolResult
 	if err := json.Unmarshal(*rawMessage, &result); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal response: %w", err)
+	}
+
+	// Structured-only results, input requests and task acknowledgements
+	// can omit content. A null structuredContent counts as missing.
+	if probe.Content == nil && result.StructuredContent == nil && result.ResultType != ResultTypeInputRequired && result.Task == nil {
+		return nil, fmt.Errorf("content is missing")
 	}
 
 	return &result, nil
@@ -1044,7 +1201,7 @@ func ParseReadResourceResult(rawMessage *json.RawMessage) (*ReadResourceResult, 
 	}
 
 	var jsonContent map[string]any
-	if err := json.Unmarshal(*rawMessage, &jsonContent); err != nil {
+	if err := decodeWireContent(*rawMessage, &jsonContent); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal response: %w", err)
 	}
 
@@ -1091,6 +1248,7 @@ func ParseReadResourceResult(rawMessage *json.RawMessage) (*ReadResourceResult, 
 		}
 
 		// Process content
+		normalizeNumbers(contentMap["_meta"], true)
 		content, err := ParseResourceContents(contentMap)
 		if err != nil {
 			return nil, err
@@ -1111,13 +1269,32 @@ func ParseArgument(request CallToolRequest, key string, defaultVal any) any {
 	}
 }
 
+// parseOrDefault converts an argument with convert. A missing, null or
+// unconvertible argument returns defaultValue. The null check is separate
+// because the cast functions convert nil to the zero value without an error.
+func parseOrDefault[T any](
+	request CallToolRequest,
+	key string,
+	defaultValue T,
+	convert func(any) (T, error),
+) T {
+	value := request.GetArguments()[key]
+	if value == nil {
+		return defaultValue
+	}
+	converted, err := convert(value)
+	if err != nil {
+		return defaultValue
+	}
+	return converted
+}
+
 // ParseBoolean extracts and converts a boolean parameter from a CallToolRequest.
-// If the key is not found in the Arguments map, the defaultValue is returned.
-// The function uses cast.ToBool for conversion which handles various string representations
-// such as "true", "yes", "1", etc.
+// Numbers are true when they are not zero, and strings are read with
+// strconv.ParseBool, such as "true", "T" or "1".
+// Missing, null or invalid values return defaultValue.
 func ParseBoolean(request CallToolRequest, key string, defaultValue bool) bool {
-	v := ParseArgument(request, key, defaultValue)
-	return cast.ToBool(v)
+	return parseOrDefault(request, key, defaultValue, cast.ToBoolE)
 }
 
 // checkedSignedInteger validates before narrowing or crossing signedness. Float
@@ -1377,27 +1554,31 @@ func ParseUInt8(request CallToolRequest, key string, defaultValue uint8) uint8 {
 }
 
 // ParseFloat32 extracts and converts a float32 parameter from a CallToolRequest.
+// Missing, null or invalid values return defaultValue.
 func ParseFloat32(request CallToolRequest, key string, defaultValue float32) float32 {
-	v := ParseArgument(request, key, defaultValue)
-	return cast.ToFloat32(v)
+	return parseOrDefault(request, key, defaultValue, cast.ToFloat32E)
 }
 
 // ParseFloat64 extracts and converts a float64 parameter from a CallToolRequest.
+// Missing, null or invalid values return defaultValue.
 func ParseFloat64(request CallToolRequest, key string, defaultValue float64) float64 {
-	v := ParseArgument(request, key, defaultValue)
-	return cast.ToFloat64(v)
+	return parseOrDefault(request, key, defaultValue, cast.ToFloat64E)
 }
 
 // ParseString extracts and converts a string parameter from a CallToolRequest.
+// Missing, null or invalid values, such as objects, return defaultValue.
 func ParseString(request CallToolRequest, key string, defaultValue string) string {
-	v := ParseArgument(request, key, defaultValue)
-	return cast.ToString(v)
+	return parseOrDefault(request, key, defaultValue, cast.ToStringE)
 }
 
 // ParseStringMap extracts and converts a string map parameter from a CallToolRequest.
+// Missing or null values return defaultValue, and invalid values an empty map.
 func ParseStringMap(request CallToolRequest, key string, defaultValue map[string]any) map[string]any {
 	v := ParseArgument(request, key, defaultValue)
-	return cast.ToStringMap(v)
+	if m := cast.ToStringMap(v); v != nil && m != nil {
+		return m
+	}
+	return defaultValue
 }
 
 // ToBoolPtr returns a pointer to the given boolean value

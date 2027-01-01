@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"slices"
@@ -72,10 +73,10 @@ type OAuthConfig struct {
 	// return ErrPKCERequired for an empty code challenge or code verifier.
 	PKCEEnabled bool
 	// SkipIssuerMetadataValidation turns off the check that authorization
-	// server metadata found through protected resource metadata declares the
-	// issuer it was requested for (RFC 8414 §3.3). Turning it off weakens
-	// security; it is meant only for authorization servers known to publish
-	// a mismatched issuer.
+	// server metadata found through protected resource metadata, or at the root
+	// of the MCP server's host, declares the issuer it was requested for (RFC
+	// 8414 §3.3). Turning it off weakens security; it is meant only for
+	// authorization servers known to publish a mismatched issuer.
 	SkipIssuerMetadataValidation bool
 	// HTTPClient is an optional HTTP client to use for requests.
 	// If nil, a default HTTP client with a 30 second timeout is used. It
@@ -164,20 +165,21 @@ func (t *Token) expiryDelta() time.Duration {
 // tokenResponse is a token endpoint response as it arrives on the wire
 // (RFC 6749 §5.1). It is kept apart from Token, whose expires_at is the
 // stored form: some servers add a non-standard expires_at of their own, as
-// Unix seconds, which must not fail the exchange.
+// Unix seconds, and some send expires_in as a string. Neither must fail the
+// exchange.
 type tokenResponse struct {
 	AccessToken  string          `json:"access_token"`
 	TokenType    string          `json:"token_type"`
 	RefreshToken string          `json:"refresh_token,omitempty"`
-	ExpiresIn    int64           `json:"expires_in,omitempty"`
+	ExpiresIn    json.RawMessage `json:"expires_in,omitempty"`
 	Scope        string          `json:"scope,omitempty"`
 	ExpiresAt    json.RawMessage `json:"expires_at,omitempty"`
 }
 
 // decodeTokenResponse decodes a token endpoint response and sets the
-// token's expiry. expires_in decides it; failing that, a server's own
-// expires_at, as Unix seconds or an RFC 3339 string, is used when it can be
-// read and ignored when it can't.
+// token's expiry. expires_in decides it when it can be read; failing that, a
+// server's own expires_at, as Unix seconds or an RFC 3339 string, is used when
+// it can be read and ignored when it can't.
 func decodeTokenResponse(body []byte) (*Token, error) {
 	var resp tokenResponse
 	if err := json.Unmarshal(body, &resp); err != nil {
@@ -187,20 +189,38 @@ func decodeTokenResponse(body []byte) (*Token, error) {
 		AccessToken:  resp.AccessToken,
 		TokenType:    resp.TokenType,
 		RefreshToken: resp.RefreshToken,
-		ExpiresIn:    resp.ExpiresIn,
+		ExpiresIn:    parseExpiresIn(resp.ExpiresIn),
 		Scope:        resp.Scope,
 	}
-	if resp.ExpiresIn > 0 {
-		token.ExpiresAt = time.Now().Add(time.Duration(resp.ExpiresIn) * time.Second)
+	if token.ExpiresIn > 0 {
+		token.ExpiresAt = time.Now().Add(time.Duration(token.ExpiresIn) * time.Second)
 	} else {
 		token.ExpiresAt = parseExpiresAt(resp.ExpiresAt)
-		// Record the lifetime the token was issued with, rounded up to a
-		// second, which expiryDelta caps the refresh margin with.
+		// Record the lifetime the token was issued with, rounded up and
+		// capped like expires_in, which expiryDelta caps the refresh margin
+		// with.
 		if lifetime := time.Until(token.ExpiresAt); !token.ExpiresAt.IsZero() && lifetime > 0 {
-			token.ExpiresIn = int64((lifetime + time.Second - 1) / time.Second)
+			token.ExpiresIn = int64(min((lifetime-1)/time.Second+1, math.MaxInt32))
 		}
 	}
 	return token, nil
+}
+
+// parseExpiresIn reads a server's expires_in, a number or a string holding
+// one, or returns 0. A fraction is rounded up, so that a short lifetime does
+// not become no expiry. It is capped at math.MaxInt32 seconds, as in
+// golang.org/x/oauth2, so that it does not overflow a time.Duration.
+func parseExpiresIn(raw json.RawMessage) int64 {
+	var number json.Number
+	if err := json.Unmarshal(raw, &number); err != nil {
+		return 0
+	}
+	// On an error, seconds is 0, or infinite if the number is out of range.
+	seconds, _ := number.Float64()
+	if seconds <= 0 {
+		return 0
+	}
+	return int64(min(math.Ceil(seconds), math.MaxInt32))
 }
 
 // parseExpiresAt reads a server's expires_at, or returns the zero time.
@@ -323,23 +343,32 @@ func (t AuthorizationTransaction) GoString() string {
 	return t.String()
 }
 
+type metadataDiscoveryFlight struct {
+	done       chan struct{}
+	gen        uint64
+	waiters    int
+	cancel     context.CancelFunc
+	metadata   *AuthServerMetadata
+	err        error
+	panicValue any
+	panicked   bool
+}
+
 // OAuthHandler handles OAuth authentication for HTTP requests
 type OAuthHandler struct {
 	config           OAuthConfig
 	httpClient       *http.Client
 	serverMetadata   *AuthServerMetadata
 	metadataFetchErr error
-	// metadataOnce gates the discovery RPCs so they run once per
-	// OAuthHandler, or again after a discovery that failed. It is a pointer
-	// (rather than an embedded value) so SetProtectedResourceMetadataURL
-	// can swap in a fresh sync.Once without racing against a concurrently
-	// running Do on the previous instance. The pointer itself is protected by metadataMu; callers
-	// snapshot the pointer under the lock and then invoke Do without
-	// holding the lock.
-	metadataOnce *sync.Once
-	baseURL      string
+	// metadataGen increments whenever SetProtectedResourceMetadataURL invalidates
+	// cached or in-flight discovery state. metadataFlight deduplicates concurrent
+	// discovery calls without tying waiters to another caller's context.
+	metadataGen    uint64
+	metadataFlight *metadataDiscoveryFlight
+	baseURL        string
 	// metadataMu protects baseURL, serverMetadata, metadataFetchErr,
-	// metadataOnce, config.ProtectedResourceMetadataURL, knownIssuer, and resourceURL.
+	// metadataGen, metadataFlight, config.ProtectedResourceMetadataURL,
+	// knownIssuer, and resourceURL.
 	// It MUST NOT be held across HTTP I/O — see getServerMetadata for the
 	// snapshot/publish discipline that keeps network round trips out of
 	// the critical section (#871).
@@ -646,11 +675,13 @@ func (h *OAuthHandler) SetProtectedResourceMetadataURL(u string) {
 	h.config.ProtectedResourceMetadataURL = u
 	h.serverMetadata = nil
 	h.metadataFetchErr = nil
-	// Install a fresh sync.Once so the next getServerMetadata call
-	// triggers re-discovery. Replacing the pointer (rather than mutating
-	// the pointed-to value) keeps this safe against concurrent Do calls
-	// that captured the previous instance.
-	h.metadataOnce = &sync.Once{}
+	// Advance the generation and cancel any in-flight discovery so subsequent
+	// getServerMetadata calls discover against the updated URL.
+	h.metadataGen++
+	if h.metadataFlight != nil {
+		h.metadataFlight.cancel()
+		h.metadataFlight = nil
+	}
 	h.resourceURL = ""
 }
 
@@ -708,7 +739,7 @@ func (h *OAuthHandler) validateAdvertisedPRMURL(candidate string) error {
 	}
 	// url.Parse accepts relative references (empty Scheme and Host)
 	// without error. Reject those explicitly so two empty values do not
-	// EqualFold-match each other and bypass origin validation.
+	// match each other and bypass origin validation.
 	if base.Scheme == "" || base.Host == "" {
 		return fmt.Errorf("base URL %q is not absolute (missing scheme or host)", baseURL)
 	}
@@ -719,11 +750,8 @@ func (h *OAuthHandler) validateAdvertisedPRMURL(candidate string) error {
 	if parsed.Scheme == "" || parsed.Host == "" {
 		return fmt.Errorf("advertised PRM URL %q is not absolute (missing scheme or host)", candidate)
 	}
-	if !strings.EqualFold(parsed.Scheme, base.Scheme) {
-		return fmt.Errorf("advertised PRM URL scheme %q does not match base %q", parsed.Scheme, base.Scheme)
-	}
-	if !strings.EqualFold(parsed.Host, base.Host) {
-		return fmt.Errorf("advertised PRM URL host %q does not match base %q", parsed.Host, base.Host)
+	if !sameOrigin(parsed, base) {
+		return fmt.Errorf("advertised PRM URL origin %s://%s does not match base %s://%s", parsed.Scheme, parsed.Host, base.Scheme, base.Host)
 	}
 	return nil
 }
@@ -851,91 +879,143 @@ type metadataDiscoveryResult struct {
 
 // getServerMetadata fetches the OAuth server metadata.
 //
-// Discovery is gated by metadataOnce so the network round trips happen
-// once per OAuthHandler, or again after a discovery that failed. metadataMu
-// is taken only to snapshot configuration inputs before the fetch and to
-// publish the result afterwards; it is intentionally NOT held while HTTP
-// requests are in flight so that concurrent callers of other
-// metadataMu-guarded methods (e.g. SetProtectedResourceMetadataURL,
-// getResourceURL, validateAdvertisedPRMURL) are not blocked on network I/O.
-// See #871.
+// Concurrent calls share a single in-flight discovery whose HTTP requests run
+// on a context detached from any individual caller's deadline/cancellation so
+// one caller cancelling does not poison live peers, while each waiter still
+// honors its own ctx cancellation. The underlying discovery is cancelled when
+// the last waiter leaves or when SetProtectedResourceMetadataURL invalidates
+// the current generation. metadataMu is taken only to snapshot configuration
+// inputs before the fetch and to publish the result afterwards; it is
+// intentionally NOT held while HTTP requests are in flight (#871).
 func (h *OAuthHandler) getServerMetadata(ctx context.Context) (*AuthServerMetadata, error) {
-	// Snapshot (and lazily initialize) the current sync.Once under the
-	// lock. Using a pointer means SetProtectedResourceMetadataURL can
-	// install a fresh once without racing with a Do already in flight on
-	// the previous instance.
-	h.metadataMu.Lock()
-	if h.metadataOnce == nil {
-		h.metadataOnce = &sync.Once{}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	once := h.metadataOnce
+
+	h.metadataMu.Lock()
+	if h.serverMetadata != nil {
+		md := h.serverMetadata
+		h.metadataMu.Unlock()
+		return md, nil
+	}
+	flight := h.metadataFlight
+	if flight == nil {
+		fetchCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+		flight = &metadataDiscoveryFlight{
+			done:   make(chan struct{}),
+			gen:    h.metadataGen,
+			cancel: cancel,
+		}
+		h.metadataFlight = flight
+		go h.runMetadataDiscovery(fetchCtx, flight)
+	}
+	flight.waiters++
 	h.metadataMu.Unlock()
 
-	once.Do(func() {
-		result, err := h.fetchServerMetadata(ctx)
+	select {
+	case <-ctx.Done():
 		h.metadataMu.Lock()
-		defer h.metadataMu.Unlock()
-		// If SetProtectedResourceMetadataURL swapped in a fresh sync.Once
-		// while the fetch was in flight, the configuration that produced
-		// `result` is now stale. Discard the result instead of letting it
-		// clobber the newer state; the next getServerMetadata call will
-		// drive re-discovery through the new once.
-		if h.metadataOnce != once {
-			return
-		}
-		// A failed discovery is reported to the callers waiting on it, but
-		// not kept: it may come from the first caller's context ending or
-		// from a network error, so the next call discovers again. Each
-		// discovery reports its own failure, not one left by the last.
-		h.metadataFetchErr = nil
-		defer func() {
-			if h.metadataFetchErr != nil {
-				h.metadataOnce = &sync.Once{}
+		flight.waiters--
+		if flight.waiters == 0 {
+			if h.metadataFlight == flight {
+				h.metadataFlight = nil
 			}
-		}()
-		if err != nil {
-			h.metadataFetchErr = err
-			return
+			flight.cancel()
 		}
-		// Only overwrite serverMetadata on a positive result. Preserving the
-		// existing value on a no-op fetch (nil metadata, nil error) matches
-		// the prior behavior where fetchMetadataFromURL silently returned on
-		// non-200 responses without touching shared state.
-		if result.metadata != nil {
-			h.serverMetadata = result.metadata
-			h.knownIssuer = result.metadata.Issuer
-			h.metadataFetchErr = nil
-		}
-		if result.resourceURL != "" {
-			h.resourceURL = result.resourceURL
-		}
-		// Discovery completed without producing metadata or an error (e.g. a
-		// non-2xx response handled by fetchMetadataFromURL). Record an explicit
-		// error — including the discovery target — so callers receive an
-		// error instead of a nil *AuthServerMetadata, which they would
-		// dereference and panic on. Skip when serverMetadata is already
-		// populated: a no-op re-discovery preserves the prior value.
-		if h.serverMetadata == nil && h.metadataFetchErr == nil {
-			if h.config.AuthServerMetadataURL != "" {
-				h.metadataFetchErr = fmt.Errorf("authorization server metadata unavailable: discovery at %q returned no metadata", h.config.AuthServerMetadataURL)
-			} else {
-				h.metadataFetchErr = errors.New("authorization server metadata unavailable: auto-discovery from the server base URL returned no metadata")
-			}
-		}
-	})
-
-	h.metadataMu.Lock()
-	defer h.metadataMu.Unlock()
-	if h.metadataFetchErr != nil {
-		return nil, h.metadataFetchErr
+		h.metadataMu.Unlock()
+		return nil, ctx.Err()
+	case <-flight.done:
 	}
-	// Defensive backstop: a concurrent SetProtectedResourceMetadataURL may have
-	// reset state after our once ran. Never return (nil, nil) — every caller
-	// dereferences the returned metadata.
-	if h.serverMetadata == nil {
+
+	if flight.panicked {
+		panic(flight.panicValue)
+	}
+	if flight.err != nil {
+		return nil, flight.err
+	}
+	h.metadataMu.Lock()
+	stale := h.metadataGen != flight.gen
+	h.metadataMu.Unlock()
+	if stale {
 		return nil, errors.New("authorization server metadata unavailable")
 	}
-	return h.serverMetadata, nil
+	if flight.metadata != nil {
+		return flight.metadata, nil
+	}
+	return nil, errors.New("authorization server metadata unavailable")
+}
+
+func (h *OAuthHandler) runMetadataDiscovery(ctx context.Context, flight *metadataDiscoveryFlight) {
+	completed := false
+	var result metadataDiscoveryResult
+	var fetchErr error
+
+	defer func() {
+		flight.cancel()
+		if r := recover(); r != nil {
+			flight.panicValue = r
+			flight.panicked = true
+		} else if !completed {
+			fetchErr = errors.New("authorization server metadata discovery exited unexpectedly")
+		}
+
+		h.metadataMu.Lock()
+		active := h.metadataFlight == flight
+		if active {
+			h.metadataFlight = nil
+		}
+		if !flight.panicked {
+			if active && h.metadataGen == flight.gen {
+				h.publishMetadataDiscoveryLocked(result, fetchErr, flight)
+			} else {
+				flight.err = errors.New("authorization server metadata unavailable")
+			}
+		}
+		h.metadataMu.Unlock()
+		close(flight.done)
+	}()
+
+	result, fetchErr = h.fetchServerMetadata(ctx)
+	completed = true
+}
+
+func (h *OAuthHandler) publishMetadataDiscoveryLocked(
+	result metadataDiscoveryResult,
+	err error,
+	flight *metadataDiscoveryFlight,
+) {
+	h.metadataFetchErr = nil
+	if err != nil {
+		h.metadataFetchErr = err
+		flight.err = err
+		return
+	}
+	// Only overwrite serverMetadata on a positive result. Preserving the
+	// existing value on a no-op fetch (nil metadata, nil error) matches
+	// the prior behavior where fetchMetadataFromURL silently returned on
+	// non-200 responses without touching shared state.
+	if result.metadata != nil {
+		h.serverMetadata = result.metadata
+		h.knownIssuer = result.metadata.Issuer
+	}
+	if result.resourceURL != "" {
+		h.resourceURL = result.resourceURL
+	}
+	// Discovery completed without producing metadata or an error (e.g. a
+	// non-2xx response handled by fetchMetadataFromURL). Record an explicit
+	// error — including the discovery target — so callers receive an
+	// error instead of a nil *AuthServerMetadata, which they would
+	// dereference and panic on.
+	if h.serverMetadata == nil {
+		if h.config.AuthServerMetadataURL != "" {
+			h.metadataFetchErr = fmt.Errorf("authorization server metadata unavailable: discovery at %q returned no metadata", h.config.AuthServerMetadataURL)
+		} else {
+			h.metadataFetchErr = errors.New("authorization server metadata unavailable: auto-discovery from the server base URL returned no metadata")
+		}
+		flight.err = h.metadataFetchErr
+		return
+	}
+	flight.metadata = h.serverMetadata
 }
 
 // fetchServerMetadata performs OAuth server metadata discovery without
@@ -950,6 +1030,7 @@ func (h *OAuthHandler) fetchServerMetadata(ctx context.Context) (metadataDiscove
 	authServerMetadataURL := h.config.AuthServerMetadataURL
 	protectedResourceMetadataURL := h.config.ProtectedResourceMetadataURL
 	validateIssuer := !h.config.SkipIssuerMetadataValidation
+	serverURL := h.baseURL
 	baseURL, baseURLErr := h.extractBaseURL()
 	h.metadataMu.Unlock()
 
@@ -959,7 +1040,7 @@ func (h *OAuthHandler) fetchServerMetadata(ctx context.Context) (metadataDiscove
 		if err != nil {
 			return metadataDiscoveryResult{}, err
 		}
-		return metadataDiscoveryResult{metadata: metadata}, nil
+		return metadataDiscoveryResult{metadata: metadata, resourceURL: configuredResourceURL(serverURL)}, nil
 	}
 
 	// Always extract base URL for fallback scenarios
@@ -1000,12 +1081,24 @@ func (h *OAuthHandler) fetchServerMetadata(ctx context.Context) (metadataDiscove
 	defer resp.Body.Close()
 
 	var protectedResource OAuthProtectedResource
+	found := resp.StatusCode == http.StatusOK
+	if found {
+		if err := json.NewDecoder(newBoundedReader(resp.Body, maxOAuthBodyBytes)).Decode(&protectedResource); err != nil {
+			return metadataDiscoveryResult{}, fmt.Errorf("failed to decode protected resource response: %w", err)
+		}
+		// A host may answer unknown paths with JSON such as {}. At a URL the
+		// server didn't advertise, a document that names neither a resource nor
+		// an authorization server therefore counts as no document.
+		if !explicitMetadataURL && protectedResource.Resource == "" && len(protectedResource.AuthorizationServers) == 0 {
+			found = false
+		}
+	}
 
 	// If we can't get the protected resource metadata, try OAuth Authorization Server discovery.
 	// However, if the resource_metadata URL was explicitly provided (via RFC 9728), don't
 	// fall back to baseURL-derived discovery — the server specifically indicated where to
 	// find metadata, so falling back would mask the signal.
-	if resp.StatusCode != http.StatusOK {
+	if !found {
 		if explicitMetadataURL {
 			return metadataDiscoveryResult{}, fmt.Errorf("protected resource metadata discovery failed for explicit URL %q: status %d", protectedResourceURL, resp.StatusCode)
 		}
@@ -1017,9 +1110,14 @@ func (h *OAuthHandler) fetchServerMetadata(ctx context.Context) (metadataDiscove
 				// Intermediate fetch errors are intentionally discarded so the caller
 				// can fall through to the next candidate URL, mirroring the prior
 				// behavior where metadataFetchErr was cleared on the first success.
-				if metadata, _ := h.fetchMetadataFromURL(ctx, u); metadata != nil {
+				// A host may also answer unknown paths with JSON such as {}. No
+				// later step accepts metadata without an issuer, so skip that too.
+				if metadata, _ := h.fetchMetadataFromURL(ctx, u); metadata != nil && metadata.Issuer != "" {
 					return metadataDiscoveryResult{metadata: metadata}, nil
 				}
+			}
+			if metadata := h.fetchRootServerMetadata(ctx, baseURL, validateIssuer); metadata != nil {
+				return metadataDiscoveryResult{metadata: metadata}, nil
 			}
 			// The errors discarded above may come from a caller that gave up.
 			// Default endpoints are kept, so they must not stand in for that.
@@ -1034,8 +1132,6 @@ func (h *OAuthHandler) fetchServerMetadata(ctx context.Context) (metadataDiscove
 			return metadataDiscoveryResult{metadata: metadata}, nil
 		}
 		protectedResource = *rootResource
-	} else if err := json.NewDecoder(newBoundedReader(resp.Body, maxOAuthBodyBytes)).Decode(&protectedResource); err != nil {
-		return metadataDiscoveryResult{}, fmt.Errorf("failed to decode protected resource response: %w", err)
 	}
 
 	// RFC 9728 §3.3/§7.3: the resource identifier a protected resource
@@ -1137,6 +1233,28 @@ func (h *OAuthHandler) fetchServerMetadata(ctx context.Context) (metadataDiscove
 	return metadataDiscoveryResult{metadata: metadata, resourceURL: resourceURL}, nil
 }
 
+// configuredResourceURL returns the RFC 8707 resource indicator for the MCP
+// server at serverURL when the authorization server is configured and no
+// protected resource metadata names the resource. The host is in lower case and
+// a bare origin has no trailing slash, as in the canonical URI of the MCP
+// authorization spec. Only ASCII letters are lowercased, as in origin, and the
+// port and an IPv6 zone identifier are kept as they are. Credentials and the
+// query are left out, because the indicator is sent to the authorization
+// server. It returns "" when serverURL is not an absolute URL.
+func configuredResourceURL(serverURL string) string {
+	u, err := url.Parse(serverURL)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return ""
+	}
+	// A parsed host contains "%" only before an IPv6 zone identifier.
+	address, _, _ := strings.Cut(u.Host, "%")
+	resource := url.URL{Scheme: u.Scheme, Host: asciiLower(address) + u.Host[len(address):]}
+	if u.Path != "/" {
+		resource.Path, resource.RawPath = u.Path, u.RawPath
+	}
+	return resource.String()
+}
+
 // fetchRootProtectedResource fetches the protected resource metadata at the
 // root of baseURL's origin, the second well-known URI the MCP authorization
 // spec has clients try. triedURL is the one already requested; nothing is
@@ -1192,6 +1310,48 @@ func (h *OAuthHandler) fetchRootProtectedResource(ctx context.Context, baseURL, 
 	return &doc
 }
 
+// fetchRootServerMetadata fetches the authorization server metadata at the root
+// of baseURL's origin. Protocol version 2025-03-26 discards the path of the MCP
+// server URL to find it. Nothing is fetched when baseURL has no path, because
+// its own discovery URLs are the ones at the root.
+//
+// RFC 8414 §3.3: the issuer in the document must be the one its URL was built
+// from, which is the origin here. Without the check, whoever controls the root
+// could name the issuer of a token that was issued elsewhere and receive its
+// refresh token. A document that names another issuer is skipped, not an error,
+// because a host may serve another server's metadata at its root.
+func (h *OAuthHandler) fetchRootServerMetadata(ctx context.Context, baseURL string, validateIssuer bool) *AuthServerMetadata {
+	u, err := url.Parse(baseURL)
+	if err != nil || strings.Trim(u.Path, "/") == "" {
+		return nil
+	}
+	root := &url.URL{Scheme: u.Scheme, Host: u.Host}
+	for _, metadataURL := range authorizationServerMetadataURLs(root.String()) {
+		metadata, _ := h.fetchMetadataFromURL(ctx, metadataURL)
+		if metadata == nil || metadata.Issuer == "" {
+			continue
+		}
+		if validateIssuer && !issuerIsRoot(metadata.Issuer, root) {
+			continue
+		}
+		return metadata
+	}
+	return nil
+}
+
+// issuerIsRoot reports whether issuer names root, the origin of an MCP server,
+// and nothing beyond it. Only the origin is normalized (via sameOrigin), since
+// root is spelled the way the application configured it. A path or userinfo
+// makes it another issuer, and an issuer has no query or fragment (RFC 8414
+// §2). A single trailing slash is ignored.
+func issuerIsRoot(issuer string, root *url.URL) bool {
+	u, err := url.Parse(issuer)
+	if err != nil || !sameOrigin(u, root) {
+		return false
+	}
+	return (u.Path == "" || u.Path == "/") && u.User == nil && !strings.ContainsAny(issuer, "?#")
+}
+
 // buildWellKnownURL constructs a well-known discovery URL by inserting the
 // given suffix between the authority and path of baseURL (RFC 8414 §3 /
 // RFC 9728 path-insertion semantics).
@@ -1216,13 +1376,11 @@ func buildWellKnownURL(baseURL string, suffix string) (string, error) {
 
 // resourceComponentsEqual reports whether two parsed resource identifiers
 // agree on every component an RFC 9728 §3.3 binding check compares outside
-// the path: scheme and host case-insensitively per RFC 3986 §3.1 / §3.2.2,
-// and query, fragment, and userinfo, which are significant.
+// the path: origin (via sameOrigin, avoiding Unicode case-folding mismatches
+// and normalizing default ports and IP literals), plus query, fragment, and
+// userinfo, which are significant.
 func resourceComponentsEqual(a, b *url.URL) bool {
-	if !strings.EqualFold(a.Scheme, b.Scheme) {
-		return false
-	}
-	if !strings.EqualFold(a.Host, b.Host) {
+	if !sameOrigin(a, b) {
 		return false
 	}
 	if a.RawQuery != b.RawQuery {
@@ -1492,7 +1650,12 @@ func (h *OAuthHandler) performRegistration(ctx context.Context, metadata *AuthSe
 		"token_endpoint_auth_method": "none", // For public clients
 		"grant_types":                []string{"authorization_code", "refresh_token"},
 		"response_types":             []string{"code"},
-		"scope":                      strings.Join(h.config.Scopes, " "),
+	}
+
+	// RFC 7591 §2: a server may give the client default scopes only when scope
+	// is omitted, so an empty one must not be sent.
+	if len(h.config.Scopes) > 0 {
+		regRequest["scope"] = strings.Join(h.config.Scopes, " ")
 	}
 
 	if h.config.ClientURI != "" {

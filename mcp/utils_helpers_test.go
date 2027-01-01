@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -120,6 +121,28 @@ func TestNewToolResultErrorf(t *testing.T) {
 	assert.Equal(t, "error code: 404, message: not found", textContent.Text)
 }
 
+// TestNewListResultsNilSlices checks that empty pages encode as arrays.
+func TestNewListResultsNilSlices(t *testing.T) {
+	tests := []struct {
+		name   string
+		result any
+		want   string
+	}{
+		{"resources", NewListResourcesResult(nil, "next"), `{"resources":[],"nextCursor":"next"}`},
+		{"resource templates", NewListResourceTemplatesResult(nil, "next"), `{"resourceTemplates":[],"nextCursor":"next"}`},
+		{"prompts", NewListPromptsResult(nil, "next"), `{"prompts":[],"nextCursor":"next"}`},
+		{"tasks", NewListTasksResult(nil), `{"tasks":[]}`},
+		{"tools", NewListToolsResult(nil, "next"), `{"tools":[],"nextCursor":"next"}`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			data, err := json.Marshal(tt.result)
+			require.NoError(t, err)
+			assert.JSONEq(t, tt.want, string(data))
+		})
+	}
+}
+
 func TestNewListResourcesResult(t *testing.T) {
 	resources := []Resource{
 		{URI: "file:///test1.txt", Name: "test1.txt"},
@@ -154,7 +177,34 @@ func TestNewReadResourceResult(t *testing.T) {
 	require.Len(t, result.Contents, 1)
 	textContents, ok := result.Contents[0].(TextResourceContents)
 	require.True(t, ok)
+	assert.Empty(t, textContents.URI)
 	assert.Equal(t, text, textContents.Text)
+}
+
+func TestNewReadResourceResultRoundTrip(t *testing.T) {
+	const uri = "file:///notes.txt"
+	tests := []struct {
+		name string
+		text string
+	}{
+		{"text", "hello"},
+		{"empty text", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			payload, err := json.Marshal(NewReadResourceResultWithURI(uri, tt.text))
+			require.NoError(t, err)
+
+			raw := json.RawMessage(payload)
+			parsed, err := ParseReadResourceResult(&raw)
+			require.NoError(t, err)
+			require.Len(t, parsed.Contents, 1)
+			content, ok := AsTextResourceContents(parsed.Contents[0])
+			require.True(t, ok)
+			assert.Equal(t, tt.text, content.Text)
+			assert.Equal(t, uri, content.URI)
+		})
+	}
 }
 
 func TestNewListPromptsResult(t *testing.T) {
@@ -180,6 +230,10 @@ func TestNewGetPromptResult(t *testing.T) {
 
 	assert.Equal(t, description, result.Description)
 	assert.Equal(t, messages, result.Messages)
+
+	data, err := json.Marshal(NewGetPromptResult("empty", nil))
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"description":"empty","messages":[]}`, string(data))
 }
 
 func TestNewListToolsResult(t *testing.T) {

@@ -262,6 +262,27 @@ func TestOutputSchemaValidation_TypedHandler(t *testing.T) {
 	requireToolErrorContaining(t, resp, "temperature")
 }
 
+func TestOutputSchemaValidation_EmbeddedPointer(t *testing.T) {
+	type Details struct {
+		Summary string `json:"summary"`
+	}
+	type Report struct {
+		ID string `json:"id"`
+		*Details
+	}
+
+	srv := NewMCPServer("test", "1.0.0", WithOutputSchemaValidation())
+	srv.AddTool(mcp.NewTool("report", mcp.WithOutputSchema[Report]()), mcp.NewStructuredToolHandler(
+		func(_ context.Context, _ mcp.CallToolRequest, _ struct{}) (Report, error) {
+			return Report{ID: "42"}, nil
+		},
+	))
+	result := requireToolSuccess(t, callTool(t, srv, "report", map[string]any{}))
+	data, err := json.Marshal(result.StructuredContent)
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"id":"42"}`, string(data))
+}
+
 // waitForTaskTerminal polls the server until the named task reaches a
 // terminal status or the deadline elapses, returning the latest observed
 // status. It exists to keep the task-validation tests focused on the

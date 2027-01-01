@@ -315,6 +315,8 @@ func WithHTTPServer(srv *http.Server) SSEOption {
 	}
 }
 
+// WithKeepAliveInterval turns on keep-alive pings and sets how often they are
+// sent. No pings are sent when the interval is zero or negative.
 func WithKeepAliveInterval(keepAliveInterval time.Duration) SSEOption {
 	return func(s *SSEServer) {
 		s.keepAlive = true
@@ -670,7 +672,7 @@ func (s *SSEServer) handleSSE(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	// Start keep alive : ping
-	if s.keepAlive {
+	if s.keepAlive && s.keepAliveInterval > 0 {
 		go func() {
 			ticker := time.NewTicker(s.keepAliveInterval)
 			defer ticker.Stop()
@@ -831,15 +833,16 @@ func (s *SSEServer) handleMessage(w http.ResponseWriter, r *http.Request) {
 				// carries the request's id, as that is how the client matches
 				// a response to the call waiting for it. A message without an
 				// id is a notification, as in HandleMessage, and gets no reply.
+				// mcp.RequestId keeps a large numeric id exact, where
+				// decoding into any would round it through float64.
 				var request struct {
-					ID any `json:"id"`
+					ID mcp.RequestId `json:"id"`
 				}
-				_ = json.Unmarshal(rawMessage, &request)
-				if request.ID == nil {
+				if json.Unmarshal(rawMessage, &request) != nil || request.ID.IsNil() {
 					return
 				}
 				session.notifyFlush.flush()
-				errResp := createErrorResponse(request.ID, mcp.INTERNAL_ERROR, fmt.Sprintf("internal panic: %v", r))
+				errResp := createErrorResponse(request.ID.Value(), mcp.INTERNAL_ERROR, fmt.Sprintf("internal panic: %v", r))
 				if eventData, err := json.Marshal(errResp); err == nil {
 					message := fmt.Sprintf("event: message\ndata: %s\n\n", eventData)
 					select {
