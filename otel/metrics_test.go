@@ -1,8 +1,10 @@
 package otel_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -96,6 +98,35 @@ func callTool(t *testing.T, s *server.MCPServer, name string) {
 	t.Helper()
 	body := []byte(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"` + name + `","arguments":{}}}`)
 	require.NotNil(t, s.HandleMessage(t.Context(), body))
+}
+
+func TestServerMetrics_PromptPanicRecordsErrorAndDuration(t *testing.T) {
+	reader, meter := newManualMeter(t)
+	s := server.NewMCPServer("metrics-srv", "1.0", server.WithRecovery(), server.WithResourceRecovery(), otelmcp.WithServerMetrics(meter))
+	s.AddPrompt(mcp.NewPrompt("boom"), func(context.Context, mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+		panic("boom")
+	})
+
+	input := strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"prompts/get","params":{"name":"boom"}}` + "\n" +
+		`{"jsonrpc":"2.0","id":2,"method":"prompts/get","params":{"name":"boom"}}` + "\n")
+	var output bytes.Buffer
+	require.NoError(t, server.NewStdioServer(s).Listen(t.Context(), input, &output))
+
+	rm := collectMetrics(t, reader)
+	calls, ok := findInt64Sum(t, rm, "mcp.request.calls")
+	require.True(t, ok, "missing mcp.request.calls")
+	require.Len(t, calls.DataPoints, 1)
+	assert.EqualValues(t, 2, calls.DataPoints[0].Value)
+	method, _ := attrString(calls.DataPoints[0].Attributes, attrMethodName)
+	assert.Equal(t, string(mcp.MethodPromptsGet), method)
+	outcome, _ := attrString(calls.DataPoints[0].Attributes, attrOutcome)
+	assert.Equal(t, "error", outcome)
+
+	duration, ok := findFloat64Histogram(t, rm, "mcp.request.duration")
+	require.True(t, ok, "missing mcp.request.duration")
+	require.Len(t, duration.DataPoints, 1)
+	assert.Equal(t, calls.DataPoints[0].Attributes, duration.DataPoints[0].Attributes)
+	assert.EqualValues(t, 2, duration.DataPoints[0].Count)
 }
 
 func TestServerMetrics_ToolCallRecordsCounters(t *testing.T) {

@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -122,6 +123,38 @@ func stdioResponses(t *testing.T, stdioServer *StdioServer, input string) map[fl
 		responses[id] = json.RawMessage(scanner.Text())
 	}
 	return responses
+}
+
+func TestStdioServer_PromptPanicFiresErrorHook(t *testing.T) {
+	panicErr := errors.New("boom")
+	hooks := &Hooks{}
+	var calls []string
+	var beforeMessage any
+	hooks.AddBeforeAny(func(_ context.Context, id any, method mcp.MCPMethod, message any) {
+		calls = append(calls, "before")
+		assert.Equal(t, float64(7), id)
+		assert.Equal(t, mcp.MethodPromptsGet, method)
+		beforeMessage = message
+	})
+	hooks.AddOnSuccess(func(context.Context, any, mcp.MCPMethod, any, any) {
+		calls = append(calls, "success")
+	})
+	hooks.AddOnError(func(_ context.Context, id any, method mcp.MCPMethod, message any, err error) {
+		calls = append(calls, "error")
+		assert.Equal(t, float64(7), id)
+		assert.Equal(t, mcp.MethodPromptsGet, method)
+		assert.Same(t, beforeMessage, message)
+		assert.ErrorIs(t, err, panicErr)
+	})
+	s := NewMCPServer("test", "1.0.0", WithHooks(hooks), WithRecovery(), WithResourceRecovery())
+	s.AddPrompt(mcp.NewPrompt("boom"), func(context.Context, mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+		panic(panicErr)
+	})
+
+	responses := stdioResponses(t, NewStdioServer(s),
+		`{"jsonrpc":"2.0","id":7,"method":"prompts/get","params":{"name":"boom"}}`+"\n")
+	assert.JSONEq(t, `{"jsonrpc":"2.0","id":7,"error":{"code":-32603,"message":"internal panic: boom"}}`, string(responses[7]))
+	assert.Equal(t, []string{"before", "error"}, calls)
 }
 
 // Notifications are handled on the read loop. A panicking notification handler

@@ -264,8 +264,7 @@ func (s *MCPServer) handleMessage(
 			}
 		} else {
             request.Header = headers
-			s.hooks.before{{.HookName}}(ctx, baseMessage.ID, &request)
-			result, err = s.{{.HandlerFunc}}(ctx, baseMessage.ID, request)
+			result, err = invokeRequestHandler(ctx, baseMessage.ID, &request, s.hooks.before{{.HookName}}, s.{{.HandlerFunc}})
 		}
 		if err != nil {
 			s.hooks.onError(ctx, baseMessage.ID, baseMessage.Method, &request, err)
@@ -281,4 +280,28 @@ func (s *MCPServer) handleMessage(
 			fmt.Sprintf("Method %s not found", baseMessage.Method),
 		)
 	}
+}
+
+// invokeRequestHandler recovers panics during dispatch so the caller can run
+// the error hooks with the same request passed to the before hooks.
+func invokeRequestHandler[Request, Result any](
+	ctx context.Context,
+	id any,
+	request *Request,
+	before func(context.Context, any, *Request),
+	handle func(context.Context, any, Request) (Result, *requestError),
+) (result Result, err *requestError) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			var cause error
+			if panicErr, ok := recovered.(error); ok {
+				cause = fmt.Errorf("internal panic: %w", panicErr)
+			} else {
+				cause = fmt.Errorf("internal panic: %v", recovered)
+			}
+			err = &requestError{id: id, code: mcp.INTERNAL_ERROR, err: cause}
+		}
+	}()
+	before(ctx, id, request)
+	return handle(ctx, id, *request)
 }
