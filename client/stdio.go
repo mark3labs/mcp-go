@@ -54,14 +54,13 @@ func NewStdioMCPClientWithOptions(
 // transport.WithCommandStderrWriter instead.
 //
 // It works with any transport that exposes a Stderr() io.Reader method,
-// including *transport.Stdio and *transport.CommandTransport.
+// including *transport.Stdio and *transport.CommandTransport, also when it is
+// wrapped by transport.NewLogging.
 func GetStderr(c *Client) (io.Reader, bool) {
-	t := c.GetTransport()
-
 	type stderrer interface {
 		Stderr() io.Reader
 	}
-	if s, ok := t.(stderrer); ok {
+	if s, ok := findTransport[stderrer](c.GetTransport()); ok {
 		return s.Stderr(), true
 	}
 	return nil, false

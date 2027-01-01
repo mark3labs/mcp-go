@@ -53,9 +53,12 @@ func NewSSEMCPClient(baseURL string, options ...transport.ClientOption) (*Client
 
 // GetEndpoint returns the current endpoint URL for the SSE connection.
 //
-// Note: This method only works with SSE transport, or it will panic.
+// Note: This method only works with SSE transport, which may be wrapped by
+// transport.NewLogging, or it will panic.
 func GetEndpoint(c *Client) *url.URL {
-	t := c.GetTransport()
-	sse := t.(*transport.SSE)
+	sse, ok := findTransport[*transport.SSE](c.GetTransport())
+	if !ok {
+		panic(fmt.Sprintf("GetEndpoint requires an SSE transport, got %T", c.GetTransport()))
+	}
 	return sse.GetEndpoint()
 }

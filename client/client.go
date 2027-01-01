@@ -1391,6 +1391,22 @@ func (c *Client) GetTransport() transport.Interface {
 	return c.transport
 }
 
+// findTransport returns the first transport that is a T, starting with t and
+// continuing inside any wrappers, such as the one transport.NewLogging returns.
+func findTransport[T any](t transport.Interface) (T, bool) {
+	for {
+		if found, ok := t.(T); ok {
+			return found, true
+		}
+		wrapper, ok := t.(interface{ Unwrap() transport.Interface })
+		if !ok {
+			var zero T
+			return zero, false
+		}
+		t = wrapper.Unwrap()
+	}
+}
+
 // GetServerCapabilities returns the server capabilities.
 func (c *Client) GetServerCapabilities() mcp.ServerCapabilities {
 	return c.serverCapabilities
