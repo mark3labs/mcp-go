@@ -378,7 +378,7 @@ func TestModernProtocol_HeaderValidation(t *testing.T) {
 		errDetails := decodeJSONRPC(t, resp)["error"].(map[string]any)
 		assert.Equal(t, float64(mcp.HEADER_MISMATCH), errDetails["code"])
 	})
-	//
+
 	t.Run("repeated Mcp-Name is refused in any order", func(t *testing.T) {
 		for _, names := range [][]string{
 			{"greet", "farewell"},

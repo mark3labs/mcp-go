@@ -107,9 +107,7 @@ func (s *StreamableHTTPServer) validateModernRequest(
 		return false
 	}
 
-	// These headers may appear only once. Header.Get returns just the first
-	// value, so a repeated header would make validation depend on header
-	// order.
+	// Header.Get ignores repeated values, so reject repeats outright.
 	for _, name := range []string{
 		mcp.HeaderProtocolVersion,
 		mcp.HeaderMethod,
