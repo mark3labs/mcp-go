@@ -1917,7 +1917,7 @@ func (s *MCPServer) handleReadResource(
 
 		contents, err := finalHandler(ctx, request)
 		if err != nil {
-			return nil, handlerError(ctx, id, err)
+			return nil, resourceHandlerError(ctx, id, request.Params.URI, err)
 		}
 		return readResourceResult(contents), nil
 	}
@@ -2006,7 +2006,7 @@ func (s *MCPServer) handleReadResource(
 		s.resourceMiddlewareMu.RUnlock()
 		contents, err := finalHandler(ctx, request)
 		if err != nil {
-			return nil, handlerError(ctx, id, err)
+			return nil, resourceHandlerError(ctx, id, request.Params.URI, err)
 		}
 		return readResourceResult(contents), nil
 	}

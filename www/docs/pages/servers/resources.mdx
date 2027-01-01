@@ -449,7 +449,8 @@ func handleResourceWithErrors(ctx context.Context, req mcp.ReadResourceRequest) 
     data, err := fetchResourceData(req.Params.URI)
     if err != nil {
         if errors.Is(err, ErrResourceNotFound) {
-            return nil, fmt.Errorf("resource not found: %s", req.Params.URI)
+            // Reported as a missing resource. Other errors are internal errors.
+            return nil, fmt.Errorf("%w: %s", server.ErrResourceNotFound, req.Params.URI)
         }
         return nil, fmt.Errorf("failed to fetch resource: %w", err)
     }
