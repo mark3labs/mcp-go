@@ -413,6 +413,44 @@ func TestModernProtocol_HeaderValidation(t *testing.T) {
 	}
 }
 
+// Treat the request as modern if any protocol-version header specifies it,
+// even when _meta is missing, so duplicate headers are rejected consistently.
+func TestModernProtocol_RepeatedProtocolVersionHeaderWithoutModernMeta(t *testing.T) {
+	srv := newModernTestServer(t)
+
+	for _, versions := range [][]string{
+		{mcp.ProtocolVersion20251125, mcp.ProtocolVersion20260728},
+		{mcp.ProtocolVersion20260728, mcp.ProtocolVersion20251125},
+	} {
+		t.Run(strings.Join(versions, "+"), func(t *testing.T) {
+			body, err := json.Marshal(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      1,
+				"method":  mcp.MethodToolsList,
+				"params":  map[string]any{}, // deliberately no _meta
+			})
+			require.NoError(t, err)
+
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, srv.URL, bytes.NewReader(body))
+			require.NoError(t, err)
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Accept", "application/json, text/event-stream")
+			req.Header.Set(mcp.HeaderMethod, string(mcp.MethodToolsList))
+			for _, v := range versions {
+				req.Header.Add(mcp.HeaderProtocolVersion, v)
+			}
+
+			resp, err := http.DefaultClient.Do(req)
+			require.NoError(t, err)
+			defer resp.Body.Close()
+
+			assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
+			errDetails := decodeJSONRPC(t, resp)["error"].(map[string]any)
+			assert.Equal(t, float64(mcp.HEADER_MISMATCH), errDetails["code"])
+		})
+	}
+}
+
 // A request missing a required _meta field is malformed, and over HTTP it is
 // refused with 400 Bad Request and Invalid params.
 func TestModernProtocol_ClientCapabilitiesRequired(t *testing.T) {

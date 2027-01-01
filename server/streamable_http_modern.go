@@ -78,13 +78,27 @@ type requestEra struct {
 // SDK does not know is modern too: only clients on 2026-07-28 or later declare
 // one there, and they expect UnsupportedProtocolVersionError for it.
 func detectRequestEra(header http.Header, meta *mcp.Meta) requestEra {
+	headerVersions := header.Values(mcp.HeaderProtocolVersion)
+	headerVersion := ""
+	if len(headerVersions) > 0 {
+		headerVersion = headerVersions[0]
+	}
+
 	era := requestEra{
-		headerVersion: header.Get(mcp.HeaderProtocolVersion),
+		headerVersion: headerVersion,
 		metaVersion:   meta.ProtocolVersion(),
 	}
 
 	unknownMetaVersion := era.metaVersion != "" && !mcp.IsValidProtocolVersion(era.metaVersion)
-	era.modern = mcp.IsModernProtocol(era.metaVersion) || mcp.IsModernProtocol(era.headerVersion) || unknownMetaVersion
+	hasModernHeader := false
+	for _, v := range headerVersions {
+		if mcp.IsModernProtocol(v) {
+			hasModernHeader = true
+			break
+		}
+	}
+
+	era.modern = mcp.IsModernProtocol(era.metaVersion) || hasModernHeader || unknownMetaVersion
 	return era
 }
 
