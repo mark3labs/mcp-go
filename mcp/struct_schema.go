@@ -31,7 +31,9 @@ func schemaFor[T any]() (*jsonschema.Schema, error) {
 		}
 		schema, err = state.schemaForFieldType(reflect.TypeFor[T](), opts, false)
 	} else if schema == nil { // native inference does not support T
-		schema, err = state.schemaForFieldType(reflect.TypeFor[T](), opts, false)
+		if !hasCustomJSONEncoding(reflect.TypeFor[T](), false) {
+			schema, err = state.schemaForFieldType(reflect.TypeFor[T](), opts, false)
+		}
 		if schema != nil && reflect.TypeFor[T]().Kind() == reflect.Map {
 			schema.Type, schema.Types = "object", nil
 		}
@@ -185,9 +187,10 @@ func (s *schemaFallbackState) schemaForFieldType(
 		return s.reconcileNativeSchema(t, schema, opts, addressable)
 	case err == nil:
 		// Native inference leaves out maps without string keys and every type
-		// built from them. The cases below describe those; the rest stay out.
+		// built from them. The cases below describe those; the rest stay out,
+		// unless they write their own JSON, which can be any value.
 		if hasCustomJSONEncoding(t, addressable) {
-			return nil, nil
+			return &jsonschema.Schema{}, nil
 		}
 	case !isJSONSchemaTagOptionError(err) || !supportsSchemaTagFallback(t):
 		return schema, err

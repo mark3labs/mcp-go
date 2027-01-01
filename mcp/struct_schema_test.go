@@ -2,6 +2,8 @@ package mcp
 
 import (
 	"encoding/json"
+	"maps"
+	"slices"
 	"strconv"
 	"testing"
 
@@ -403,6 +405,7 @@ func TestSchemaFor_NilMaps(t *testing.T) {
 func TestSchemaFor_UnsupportedRoot(t *testing.T) {
 	for name, schemaForRaw := range map[string]func() (json.RawMessage, error){
 		"map with struct keys": SchemaForRaw[map[struct{}]int],
+		"custom encoded map":   SchemaForRaw[seatSet],
 		"func":                 SchemaForRaw[func()],
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -429,6 +432,24 @@ type floorPlan struct {
 
 type seatTree map[int]seatTree
 
+type seatSet map[int]bool
+
+func (s seatSet) MarshalJSON() ([]byte, error) {
+	return json.Marshal(slices.Sorted(maps.Keys(s)))
+}
+
+func (s *seatSet) UnmarshalJSON(data []byte) error {
+	var seats []int
+	if err := json.Unmarshal(data, &seats); err != nil || seats == nil {
+		return err
+	}
+	*s = make(seatSet, len(seats))
+	for _, seat := range seats {
+		(*s)[seat] = true
+	}
+	return nil
+}
+
 type queueEntry struct {
 	Name string      `json:"name"`
 	Next *queueEntry `json:"next,omitempty"`
@@ -452,6 +473,8 @@ func TestSchemaFor_NonStringMapKeys(t *testing.T) {
 		Tree     seatTree                  `json:"tree"`
 		Plan     floorPlan                 `json:"plan"`
 		Queues   map[int][]queueEntry      `json:"queues"`
+		Set      seatSet                   `json:"set" jsonschema:"Free seats"`
+		Sets     map[int]seatSet           `json:"sets"`
 		Last     string                    `json:"last"`
 	}
 
@@ -473,6 +496,8 @@ func TestSchemaFor_NonStringMapKeys(t *testing.T) {
 			Tree:     seatTree{1: {2: nil}},
 			Plan:     floorPlan{Floors: map[int]*floorPlan{1: {Name: "a"}, 2: nil}},
 			Queues:   map[int][]queueEntry{1: {{Name: "a", Next: &queueEntry{Name: "b"}}}},
+			Set:      seatSet{2: true, 1: true},
+			Sets:     map[int]seatSet{1: {3: true}},
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -502,11 +527,12 @@ func TestSchemaFor_NonStringMapKeys(t *testing.T) {
 			"name": map[string]any{"type": "string", "description": "Guest name"},
 			"age":  map[string]any{"type": "string"},
 		}, schema.Properties["guests"]["additionalProperties"].(map[string]any)["properties"])
+		assert.Equal(t, map[string]any{"description": "Free seats"}, schema.Properties["set"])
 	})
 
 	t.Run("keeps field order and omitempty", func(t *testing.T) {
 		assert.Equal(t, []string{
-			"first", "seats", "text", "pointer", "slice", "array", "nested", "guests", "tree", "plan", "queues", "last",
+			"first", "seats", "text", "pointer", "slice", "array", "nested", "guests", "tree", "plan", "queues", "set", "sets", "last",
 		}, schema.Required)
 	})
 
