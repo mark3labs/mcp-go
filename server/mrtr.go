@@ -234,6 +234,74 @@ func resolveMultiRoundTrip[T any](
 	}
 }
 
+// undeclaredInputError rejects input requests that need a capability the client
+// did not declare for this request. Protocol version 2026-07-28 forbids sending
+// them. Requests of earlier versions carry no capabilities and are not checked.
+func undeclaredInputError(ctx context.Context, id any, requests mcp.InputRequests) *requestError {
+	if len(requests) == 0 {
+		return nil
+	}
+	info := RequestProtocolInfoFromContext(ctx)
+	if info == nil || info.ClientCapabilities == nil {
+		return nil
+	}
+	missing := missingInputCapabilities(requests, info.ClientCapabilities)
+	if len(missing) == 0 {
+		return nil
+	}
+	details := mcp.JSONRPCErrorDetails{
+		Code: mcp.MISSING_REQUIRED_CLIENT_CAPABILITY,
+		Data: map[string]any{"requiredCapabilities": missing},
+	}
+	return &requestError{id: id, code: details.Code, err: details.AsError(), data: details.Data}
+}
+
+// A result can ask for both forms and URLs, or for sampling with and
+// without tools. Collect the requirements before comparing them.
+func missingInputCapabilities(requests mcp.InputRequests, declared *mcp.ClientCapabilities) map[string]any {
+	missing := map[string]any{}
+	var needsForm, needsURL, needsSampling, needsTools bool
+	for _, request := range requests {
+		switch request.Method {
+		case mcp.MethodElicitationCreate:
+			if request.Elicitation != nil && request.Elicitation.Mode == mcp.ElicitationModeURL {
+				needsURL = true
+			} else {
+				needsForm = true
+			}
+		case mcp.MethodSamplingCreateMessage:
+			needsSampling = true
+			params := request.Sampling
+			if params != nil && (len(params.Tools) > 0 || params.ToolChoice != nil) {
+				needsTools = true
+			}
+		case mcp.MethodListRoots:
+			if declared.Roots == nil {
+				missing["roots"] = struct{}{}
+			}
+		}
+	}
+	if needsTools && (declared.Sampling == nil || declared.Sampling.Tools == nil) {
+		missing["sampling"] = mcp.SamplingCapability{Tools: &struct{}{}}
+	} else if needsSampling && declared.Sampling == nil {
+		missing["sampling"] = struct{}{}
+	}
+	// An empty elicitation declaration means form only.
+	caps := declared.Elicitation
+	if needsURL && (caps == nil || caps.URL == nil) {
+		required := mcp.ElicitationCapability{URL: &struct{}{}}
+		if needsForm && caps == nil {
+			required.Form = &struct{}{}
+		}
+		missing["elicitation"] = required
+	} else if needsForm && caps == nil {
+		missing["elicitation"] = struct{}{}
+	} else if needsForm && caps != nil && caps.URL != nil && caps.Form == nil {
+		missing["elicitation"] = mcp.ElicitationCapability{Form: &struct{}{}}
+	}
+	return missing
+}
+
 // fulfillInputRequests answers a handler's input requests by issuing the
 // server-initiated requests that protocol versions before 2026-07-28 used.
 func (s *MCPServer) fulfillInputRequests(

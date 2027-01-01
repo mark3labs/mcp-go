@@ -2,7 +2,10 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/mark3labs/mcp-go/mcp"
@@ -349,4 +352,129 @@ func TestMultiRoundTrip_URLElicitationIsGatedOnModernClients(t *testing.T) {
 	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrServerInitiatedRequestUnsupported)
 	assert.Equal(t, 0, session.calls, "nothing should have been sent to the client")
+}
+
+func nameInput() mcp.ElicitationParams {
+	return mcp.ElicitationParams{
+		Message: "What is your name?",
+		RequestedSchema: map[string]any{
+			"type":       "object",
+			"properties": map[string]any{"name": map[string]any{"type": "string"}},
+		},
+	}
+}
+
+func greetingInput() mcp.CreateMessageParams {
+	return mcp.CreateMessageParams{
+		Messages:  []mcp.SamplingMessage{{Role: mcp.RoleUser, Content: mcp.NewTextContent("Say hello")}},
+		MaxTokens: 10,
+	}
+}
+
+func TestMultiRoundTrip_UndeclaredCapabilityIsRejected(t *testing.T) {
+	ask := NewInputRequestBuilder("state").
+		Elicit("name", nameInput()).
+		Sample("greeting", greetingInput()).
+		Roots("roots")
+	srv := NewMCPServer("test", "1.0.0", WithToolCapabilities(true), WithPromptCapabilities(true))
+	srv.AddTool(mcp.NewTool("ask"), func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		return ask.ToolResult(), nil
+	})
+	srv.AddPrompt(mcp.NewPrompt("ask"), func(context.Context, mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+		return ask.PromptResult(), nil
+	})
+	httpServer := httptest.NewServer(NewStreamableHTTPServer(srv))
+	t.Cleanup(httpServer.Close)
+
+	type caps = map[string]any
+	tests := []struct {
+		name     string
+		method   mcp.MCPMethod
+		declared caps
+		missing  caps
+	}{
+		{"tool, nothing declared", mcp.MethodToolsCall, caps{}, caps{"elicitation": caps{}, "roots": caps{}, "sampling": caps{}}},
+		{"tool, some declared", mcp.MethodToolsCall, caps{"elicitation": caps{}, "roots": caps{}}, caps{"sampling": caps{}}},
+		{"tool, all declared", mcp.MethodToolsCall, caps{"elicitation": caps{}, "roots": caps{}, "sampling": caps{}}, nil},
+		{"prompt, some declared", mcp.MethodPromptsGet, caps{"elicitation": caps{}, "sampling": caps{}}, caps{"roots": caps{}}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			meta := modernMeta()
+			meta[mcp.MetaKeyClientCapabilities] = tt.declared
+			resp := postModernWithMeta(t, httpServer.URL, tt.method, map[string]any{"name": "ask"}, meta)
+			message := decodeJSONRPC(t, resp)
+
+			if tt.missing == nil {
+				assert.Equal(t, http.StatusOK, resp.StatusCode)
+				assert.Equal(t, string(mcp.ResultTypeInputRequired), message["result"].(map[string]any)["resultType"])
+				return
+			}
+			require.Equal(t, http.StatusBadRequest, resp.StatusCode)
+			errDetails := message["error"].(map[string]any)
+			assert.Equal(t, float64(mcp.MISSING_REQUIRED_CLIENT_CAPABILITY), errDetails["code"])
+			assert.Equal(t, map[string]any{"requiredCapabilities": tt.missing}, errDetails["data"])
+		})
+	}
+}
+
+func TestMultiRoundTrip_InputCapabilities(t *testing.T) {
+	form := nameInput()
+	form.Mode = mcp.ElicitationModeForm
+	url := mcp.ElicitationParams{
+		Mode: mcp.ElicitationModeURL, Message: "Authorize access",
+		URL: "https://example.com", ElicitationID: "id",
+	}
+	tools, choice, empty := greetingInput(), greetingInput(), greetingInput()
+	tools.Tools = []mcp.Tool{mcp.NewTool("lookup")}
+	choice.ToolChoice = &mcp.ToolChoice{Mode: mcp.ToolChoiceModeAuto}
+	empty.Tools = []mcp.Tool{}
+
+	basic := mcp.ClientCapabilities{Elicitation: &mcp.ElicitationCapability{}, Sampling: &mcp.SamplingCapability{}}
+	extended := mcp.ClientCapabilities{
+		Elicitation: &mcp.ElicitationCapability{URL: &struct{}{}},
+		Sampling:    &mcp.SamplingCapability{Tools: &struct{}{}},
+	}
+	both := mcp.ClientCapabilities{
+		Elicitation: &mcp.ElicitationCapability{Form: &struct{}{}, URL: &struct{}{}},
+		Sampling:    extended.Sampling,
+	}
+	formOnly := mcp.ClientCapabilities{Elicitation: &mcp.ElicitationCapability{Form: &struct{}{}}}
+	askURL := NewInputRequestBuilder("").Elicit("auth", url)
+	askForm := NewInputRequestBuilder("").Elicit("name", nameInput())
+	mixed := NewInputRequestBuilder("").Elicit("name", form).Elicit("auth", url).
+		Sample("simple", greetingInput()).Sample("lookup", tools)
+	for _, tt := range []struct {
+		name    string
+		ask     *InputRequestBuilder
+		caps    mcp.ClientCapabilities
+		missing string
+	}{
+		{"default form", askForm, basic, ""},
+		{"explicit form", NewInputRequestBuilder("").Elicit("name", form), basic, ""},
+		{"form only rejects URL", askURL, formOnly, `{"elicitation":{"url":{}}}`},
+		{"URL without parent", askURL, mcp.ClientCapabilities{}, `{"elicitation":{"url":{}}}`},
+		{"URL only rejects default form", askForm, extended, `{"elicitation":{"form":{}}}`},
+		{"tools alone", NewInputRequestBuilder("").Sample("lookup", tools), basic, `{"sampling":{"tools":{}}}`},
+		{"toolChoice alone", NewInputRequestBuilder("").Sample("choice", choice), basic, `{"sampling":{"tools":{}}}`},
+		{"empty tools omitted", NewInputRequestBuilder("").Sample("empty", empty), basic, ""},
+		{"both modes and tools", mixed, both, ""},
+		{"missing extensions", mixed, basic, `{"elicitation":{"url":{}},"sampling":{"tools":{}}}`},
+		{"missing parents", mixed, mcp.ClientCapabilities{}, `{"elicitation":{"form":{},"url":{}},"sampling":{"tools":{}}}`},
+		{"declared extensions", NewInputRequestBuilder("").Elicit("auth", url).Sample("choice", choice), extended, ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := WithRequestProtocolInfo(t.Context(), &RequestProtocolInfo{Modern: true, ClientCapabilities: &tt.caps})
+			err := undeclaredInputError(ctx, 1, tt.ask.requests)
+			if tt.missing == "" {
+				require.Nil(t, err)
+				return
+			}
+			require.NotNil(t, err)
+			assert.Equal(t, mcp.MISSING_REQUIRED_CLIENT_CAPABILITY, err.code)
+			data, marshalErr := json.Marshal(err.data)
+			require.NoError(t, marshalErr)
+			assert.JSONEq(t, `{"requiredCapabilities":`+tt.missing+"}", string(data))
+		})
+	}
 }
