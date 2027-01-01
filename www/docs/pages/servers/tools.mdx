@@ -1120,6 +1120,48 @@ func handleCustomer(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallTool
 Unmarked Go errors, including errors from another JSON-RPC server, are returned
 as internal errors.
 
+### Timeouts
+
+`WithToolTimeout` limits how long any tool handler may run:
+
+```go
+s := server.NewMCPServer("my-server", "1.0.0",
+    server.WithToolTimeout(30*time.Second),
+)
+```
+
+When the timeout passes, the handler's context is cancelled and the client gets
+an error result the model can read and act on:
+
+```json
+{
+  "content": [{ "type": "text", "text": "tool 'search_database' timed out after 30s" }],
+  "isError": true
+}
+```
+
+- **Respect `ctx.Done()`.** The call is answered on time either way, but Go cannot
+  stop a goroutine from outside. A handler that ignores its context keeps running
+  in the background and holds its resources until it returns. Pass `ctx` to
+  database queries, HTTP requests and other blocking calls.
+- **Abandoned handlers are not limited.** They do not count against the stdio worker
+  pool, so repeated calls to a tool that never returns accumulate goroutines.
+- **Once `ctx` is done,** a handler must not modify the request's arguments, which
+  hooks and middleware may be reading, or send progress notifications.
+- **Panics** are logged with the handler's stack. One that happens before the timeout
+  is then handled as usual, for example by `WithRecovery`.
+- **Waiting for the user counts.** Time spent inside `RequestElicitation` or
+  `RequestSampling` uses up the timeout. A handler that returns an
+  `InputRequestBuilder` result instead is not running while the user answers, and
+  gets the full timeout again when it is re-invoked.
+- **Middleware runs outside the timeout.** It sees the error result, so logging and
+  tracing record the timed-out call.
+- **Tasks.** The timeout also applies when a tool added with `AddTool` runs as a
+  task. Tools added with `AddTaskTool` are not limited.
+
+The timeout is the same for every tool. For a shorter one in a single tool, use
+`context.WithTimeout` in its handler.
+
 ## Tool Annotations
 
 Provide hints to help LLMs use your tools effectively:
