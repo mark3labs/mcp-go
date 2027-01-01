@@ -7,17 +7,18 @@ This example demonstrates how to create an MCP client using HTTP transport that 
 This client:
 - Connects to an MCP server via HTTP/HTTPS transport
 - Declares sampling capability during initialization
+- Calls the server's `ask_llm` tool, which sends a sampling request back to the client
 - Handles incoming sampling requests from the server
 - Uses a mock LLM to generate responses (replace with real LLM integration)
 
 ## Usage
 
-1. Start an MCP server that supports sampling (e.g., using the `sampling_server` example)
+1. Start an MCP server that supports sampling (e.g., using the `sampling_http_server` example)
 
-2. Update the server URL in `main.go`:
+2. If your server is not at `http://localhost:8080/mcp`, update the server URL in `main.go`:
    ```go
-   httpClient, err := client.NewStreamableHttpClient(
-       "http://your-server:port", // Replace with your server URL
+   httpTransport, err := transport.NewStreamableHTTP(
+       "http://your-server:port/mcp", // Replace with your server URL
    )
    ```
 
@@ -32,7 +33,7 @@ This client:
 The client creates the HTTP transport directly and then wraps it with a client that supports sampling:
 
 ```go
-httpTransport, err := transport.NewStreamableHTTP("http://localhost:8080")
+httpTransport, err := transport.NewStreamableHTTP("http://localhost:8080/mcp")
 mcpClient := client.NewClient(httpTransport, client.WithSamplingHandler(samplingHandler))
 ```
 
@@ -58,6 +59,8 @@ mcpClient := client.NewClient(
 )
 // Sampling capability is automatically declared when a handler is provided
 ```
+
+The client initializes with protocol version `2025-11-25`, because servers cannot send sampling requests on `2026-07-28` or later.
 
 ## Real Implementation
 

@@ -596,9 +596,23 @@ mcpClient, err := client.NewInProcessClientWithSamplingHandler(
 
 In-process sampling uses direct method calls instead of JSON-RPC serialization.
 
+### StreamableHTTP Transport
+
+StreamableHTTP supports sampling on sessions that use a protocol version before `2026-07-28`. Create the transport, register a sampling handler, and see [StreamableHTTP sampling](/transports/http#sampling-support) for the client and server setup. The repository includes `examples/sampling_http_client` and `examples/sampling_http_server`.
+
+```go
+httpTransport, err := transport.NewStreamableHTTP(serverURL)
+if err != nil {
+    log.Fatal(err)
+}
+mcpClient := client.NewClient(httpTransport, client.WithSamplingHandler(&MySamplingHandler{}))
+```
+
+From protocol version `2026-07-28`, `RequestSampling` returns `server.ErrServerInitiatedRequestUnsupported` by default, and sampling goes through [multi round-trip requests](/protocol-2026-07-28#multi-round-trip-requests). `RequestSampling` is deprecated as of that version.
+
 ### Unsupported Transports
 
-SSE and StreamableHTTP transports do not support sampling due to their one-way or stateless nature.
+The SSE client transport does not handle requests from the server, so SSE sampling is unavailable.
 
 ## Next Steps
 

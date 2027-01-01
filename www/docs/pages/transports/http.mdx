@@ -916,7 +916,9 @@ The headers are automatically populated by the transport layer and are available
 
 ## Sampling Support
 
-StreamableHTTP transport now supports bidirectional sampling, allowing servers to request LLM completions from clients. This enables advanced scenarios where servers can leverage client-side LLM capabilities.
+StreamableHTTP transport supports bidirectional sampling on sessions that use a protocol version before `2026-07-28`, allowing servers to request LLM completions from clients. This enables advanced scenarios where servers can leverage client-side LLM capabilities.
+
+From protocol version `2026-07-28`, `RequestSampling` returns `server.ErrServerInitiatedRequestUnsupported` by default, and sampling goes through [multi round-trip requests](/protocol-2026-07-28#multi-round-trip-requests). `RequestSampling` is deprecated as of that version.
 
 :::warning[Security: Human-in-the-Loop Required]
 Per the [MCP specification](https://modelcontextprotocol.io/specification/2025-06-18/client/sampling), implementations **SHOULD** always include a human in the loop with the ability to deny sampling requests.
@@ -938,13 +940,15 @@ See the [example implementation](#example-with-approval-flow) below for a refere
 
 ### Requirements for Sampling
 
-To enable sampling with StreamableHTTP transport, the client **must** use the `WithContinuousListening()` option:
+This section applies to sessions before protocol version `2026-07-28`. Sessions on `2026-07-28` or later use [multi round-trip requests](/protocol-2026-07-28#multi-round-trip-requests) and do not need this option.
+
+To receive sampling requests at any time, enable the `WithContinuousListening()` option. It keeps the connection on an earlier protocol version:
 
 ```go
 // Client setup with sampling support
 httpTransport, err := transport.NewStreamableHTTP(
     serverURL,
-    transport.WithContinuousListening(), // Required for sampling
+    transport.WithContinuousListening(), // Receive sampling requests at any time
 )
 
 // Create client with sampling handler
@@ -952,7 +956,7 @@ mcpClient := client.NewClient(httpTransport,
     client.WithSamplingHandler(samplingHandler))
 ```
 
-Without `WithContinuousListening()`, the client won't maintain a persistent connection to receive sampling requests from the server.
+Without `WithContinuousListening()`, the client won't maintain a persistent connection. It can then receive sampling requests only while one of its own requests is in flight, such as a call to a tool that uses sampling, and it must initialize with a protocol version before `2026-07-28`.
 
 ### Server-Side Implementation
 
@@ -1016,8 +1020,7 @@ mcpServer.AddTool(mcp.Tool{
 
 ### Limitations
 
-- Sampling requires `WithContinuousListening()` to maintain the SSE connection
-- Without continuous listening, the transport operates in stateless request/response mode only
+- On sessions before `2026-07-28`, sampling outside an in-flight client request requires `WithContinuousListening()` to maintain the SSE connection
 - Network interruptions may require reconnection and re-establishment of the sampling channel
 
 ### Example with Approval Flow
