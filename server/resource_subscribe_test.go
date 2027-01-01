@@ -268,6 +268,7 @@ func TestMCPServer_Subscribe_SessionCanRejectURI(t *testing.T) {
 	errResponse, ok := response.(mcp.JSONRPCError)
 	require.True(t, ok, "expected JSONRPCError, got %T: %#v", response, response)
 	assert.Equal(t, mcp.RESOURCE_NOT_FOUND, errResponse.Error.Code)
+	assert.Equal(t, map[string]any{"uri": "file:///not-found"}, errResponse.Error.Data)
 	assert.False(t, session.IsSubscribedToResource("file:///not-found"))
 
 	response = request("file:///allowed")

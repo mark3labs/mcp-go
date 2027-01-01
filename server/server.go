@@ -1567,6 +1567,7 @@ func (s *MCPServer) handleSubscribe(
 					id:   id,
 					code: resourceNotFoundCode(ctx),
 					err:  err,
+					data: resourceNotFoundData(request.Params.URI),
 				}
 			}
 		case SessionWithResourceSubscriptions:
@@ -2018,6 +2019,7 @@ func (s *MCPServer) handleReadResource(
 			request.Params.URI,
 			ErrResourceNotFound,
 		),
+		data: resourceNotFoundData(request.Params.URI),
 	}
 }
 

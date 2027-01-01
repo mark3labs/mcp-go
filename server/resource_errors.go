@@ -19,3 +19,12 @@ func resourceNotFoundCode(ctx context.Context) int {
 	}
 	return mcp.RESOURCE_NOT_FOUND
 }
+
+// resourceNotFoundData returns the data member of a resource-not-found error,
+// which names the requested URI.
+//
+// Protocol version 2026-07-28 shares the code of this error with every other
+// invalid parameter, so clients need the URI to recognize it.
+func resourceNotFoundData(uri string) any {
+	return map[string]any{"uri": uri}
+}
