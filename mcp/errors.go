@@ -258,10 +258,16 @@ func (e *JSONRPCErrorDetails) AsError() error {
 // error for a missing resource: the requested URI and nothing else. With more
 // details in it, the error may be about something else, such as a malformed URI.
 func isResourceNotFoundData(data any) bool {
-	members, ok := data.(map[string]any)
-	if !ok || len(members) != 1 {
+	// Round-trip through JSON, so that data of any Go type is judged by what
+	// it looks like on the wire.
+	dataBytes, err := json.Marshal(data)
+	if err != nil {
 		return false
 	}
-	_, ok = members["uri"].(string)
+	var members map[string]any
+	if err := json.Unmarshal(dataBytes, &members); err != nil || len(members) != 1 {
+		return false
+	}
+	_, ok := members["uri"].(string)
 	return ok
 }

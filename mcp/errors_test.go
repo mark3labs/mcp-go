@@ -1,7 +1,6 @@
 package mcp
 
 import (
-	"encoding/json"
 	"errors"
 	"testing"
 
@@ -107,22 +106,22 @@ func TestJSONRPCErrorDetails_AsError_InvalidParamsForMissingResource(t *testing.
 
 	tests := []struct {
 		name     string
-		data     string
+		data     any
 		notFound bool
 	}{
-		{name: "only the URI", data: `{"uri":"file:///nonexistent.txt"}`, notFound: true},
-		{name: "URI with other details", data: `{"uri":"file:///a b.txt","reason":"malformed"}`},
-		{name: "URI is not a string", data: `{"uri":null}`},
-		{name: "other details", data: `{"param":"name"}`},
-		{name: "not an object", data: `"file:///nonexistent.txt"`},
-		{name: "no data", data: `null`},
+		{name: "only the URI", data: map[string]any{"uri": "file:///nonexistent.txt"}, notFound: true},
+		{name: "only the URI in another type", data: map[string]string{"uri": "file:///nonexistent.txt"}, notFound: true},
+		{name: "URI with other details", data: map[string]any{"uri": "file:///a b.txt", "reason": "malformed"}},
+		{name: "URI is not a string", data: map[string]any{"uri": nil}},
+		{name: "other details", data: map[string]any{"param": "name"}},
+		{name: "not an object", data: "file:///nonexistent.txt"},
+		{name: "no data"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
-			var details JSONRPCErrorDetails
-			require.NoError(t, json.Unmarshal([]byte(`{"code":-32602,"message":"No such file","data":`+tc.data+`}`), &details))
+			details := NewJSONRPCErrorDetails(INVALID_PARAMS, "No such file", tc.data)
 
 			err := details.AsError()
 
