@@ -865,6 +865,12 @@ func (s *StreamableHTTPServer) handlePost(w HTTPResponseWriter, r *HTTPRequest) 
 	sessionOwnerBound := false
 	var lifetime *sessionLifetime
 	listening := false
+	var releasePOST func()
+	defer func() {
+		if releasePOST != nil {
+			releasePOST()
+		}
+	}()
 	if era.modern {
 		if !s.validateModernRequest(w, r, era, requestID) {
 			return
@@ -894,7 +900,7 @@ func (s *StreamableHTTPServer) handlePost(w HTTPResponseWriter, r *HTTPRequest) 
 			sessionID = sessionIdManager.Generate()
 			if sessionID != "" {
 				s.pendingRequests.beginPOST(sessionID)
-				defer s.pendingRequests.endPOST(sessionID)
+				releasePOST = func() { s.pendingRequests.endPOST(sessionID) }
 			}
 			// Bind the owner before the session ID leaves the server, so no
 			// later request can claim it. A collision with an ID already owned
@@ -930,7 +936,7 @@ func (s *StreamableHTTPServer) handlePost(w HTTPResponseWriter, r *HTTPRequest) 
 			lifetime = s.pendingRequests.lifetime(sessionID)
 			if sessionID != "" {
 				s.pendingRequests.beginPOST(sessionID)
-				defer s.pendingRequests.endPOST(sessionID)
+				releasePOST = func() { s.pendingRequests.endPOST(sessionID) }
 			}
 			isTerminated, err := sessionIdManager.Validate(sessionID)
 			if err != nil {
@@ -1046,6 +1052,53 @@ func (s *StreamableHTTPServer) handlePost(w HTTPResponseWriter, r *HTTPRequest) 
 	}
 
 	ctx = context.WithValue(ctx, requestHeader, r.header())
+
+	// Per the MCP Streamable HTTP specification, an accepted client
+	// notification MUST be answered with 202 Accepted and no body — never
+	// upgraded to an SSE stream. Anything a notification handler emits
+	// (notifications or server-initiated requests such as roots/list) goes
+	// out on the session's standalone GET stream instead.
+	//
+	// Valid notifications with a user handler run asynchronously after the
+	// 202 is sent, with a context detached from the POST's completion (and
+	// still cancelled on server Shutdown), so a handler that waits on the
+	// client (e.g. RequestRoots inside notifications/initialized) does not
+	// deadlock a client that opens its GET stream only after receiving 202.
+	if !isInitializeRequest && len(jsonMessage.ID) == 0 {
+		if notification, ok := parseValidNotification(rawData); ok {
+			if notification.Method == string(mcp.MethodNotificationCancelled) {
+				s.server.handleNotification(context.WithValue(ctx, serverKey{}, s.server), notification)
+				w.WriteHeader(http.StatusAccepted)
+				return
+			}
+			handler := s.server.notificationHandler(notification.Method)
+			if handler == nil {
+				w.WriteHeader(http.StatusAccepted)
+				return
+			}
+			handlerCtx, cancelHandler := context.WithCancel(context.WithoutCancel(ctx))
+			handlerCtx = context.WithValue(handlerCtx, requestHeader, r.header().Clone())
+			handlerCtx = context.WithValue(handlerCtx, serverKey{}, s.server)
+			stopTasksCancel := context.AfterFunc(s.tasksCtx, cancelHandler)
+			release := releasePOST
+			releasePOST = nil
+			w.WriteHeader(http.StatusAccepted)
+			go func() {
+				defer func() {
+					if rec := recover(); rec != nil {
+						s.logger.Error("panic in notification handler", "method", notification.Method, "panic", rec)
+					}
+					stopTasksCancel()
+					cancelHandler()
+					if release != nil {
+						release()
+					}
+				}()
+				handler(handlerCtx, notification)
+			}()
+			return
+		}
+	}
 
 	// SSE upgrades require a streaming-capable response writer; if the
 	// underlying transport can't stream, we still attempt the request but
@@ -1463,6 +1516,23 @@ drainLoop:
 		// owner record is only rolled back when no live session is left.
 		ownerKept = s.registerInitializedSession(ctx, sessionID, session)
 	}
+}
+
+// parseValidNotification validates a raw JSON-RPC message that carries no id
+// using the same envelope checks as MCPServer.handleMessage so invalid
+// notifications still fall through to HandleMessage and return JSON-RPC errors.
+func parseValidNotification(rawData []byte) (mcp.JSONRPCNotification, bool) {
+	if validateProtocolMemberNames(rawData) != nil {
+		return mcp.JSONRPCNotification{}, false
+	}
+	var notification mcp.JSONRPCNotification
+	if err := json.Unmarshal(rawData, &notification); err != nil {
+		return mcp.JSONRPCNotification{}, false
+	}
+	if notification.JSONRPC != mcp.JSONRPC_VERSION {
+		return mcp.JSONRPCNotification{}, false
+	}
+	return notification, true
 }
 
 // registerInitializedSession registers the session an initialize request

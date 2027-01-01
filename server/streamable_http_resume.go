@@ -299,19 +299,36 @@ func (st *resumableStream) serve(w HTTPResponseWriter, r *HTTPRequest, conn *res
 // ensureListeningStream returns the session's standalone listening stream,
 // creating it, along with the pump that feeds it, on first use.
 func (s *StreamableHTTPServer) ensureListeningStream(sessionID string, session *streamableHttpSession) *resumableStream {
+	st, _ := s.attachListeningStream(sessionID, session, false)
+	return st
+}
+
+// attachListeningStream returns the session's standalone listening stream and,
+// when attach is true, installs a fresh connection before the listening pump
+// starts draining queued session messages so nothing queued ahead of the first
+// GET is missed.
+func (s *StreamableHTTPServer) attachListeningStream(sessionID string, session *streamableHttpSession, attach bool) (*resumableStream, *resumableConn) {
 	session.lifecycleMu.Lock()
 	defer session.lifecycleMu.Unlock()
 	select {
 	case <-session.done:
-		return &resumableStream{
+		closed := &resumableStream{
 			sessionID: sessionID,
 			server:    s,
 			closed:    true,
 		}
+		if attach {
+			return closed, closed.attach()
+		}
+		return closed, nil
 	default:
 	}
 	if v, ok := s.listeningStreams.Load(sessionID); ok {
-		return v.(*resumableStream)
+		st := v.(*resumableStream)
+		if attach {
+			return st, st.attach()
+		}
+		return st, nil
 	}
 	st := &resumableStream{
 		server:    s,
@@ -320,13 +337,21 @@ func (s *StreamableHTTPServer) ensureListeningStream(sessionID string, session *
 	}
 	actual, loaded := s.listeningStreams.LoadOrStore(sessionID, st)
 	if loaded {
-		return actual.(*resumableStream)
+		existing := actual.(*resumableStream)
+		if attach {
+			return existing, existing.attach()
+		}
+		return existing, nil
+	}
+	var conn *resumableConn
+	if attach {
+		conn = st.attach()
 	}
 	s.resumableStreams.Store(st.id, st)
 	stop := make(chan struct{})
 	s.listeningPumpStops.Store(sessionID, stop)
 	s.startListeningPump(session, st, stop)
-	return st
+	return st, conn
 }
 
 // startListeningPump moves messages bound for the session's listening stream
@@ -415,12 +440,11 @@ func (s *StreamableHTTPServer) startListeningPump(session *streamableHttpSession
 // store is configured: it attaches the connection to the session's listening
 // stream, superseding any previous one.
 func (s *StreamableHTTPServer) serveListeningStream(w HTTPResponseWriter, r *HTTPRequest, sessionID string, session *streamableHttpSession) {
-	st := s.ensureListeningStream(sessionID, session)
-
-	// Attach before writing headers: anything delivered from now on queues on
-	// the connection and is written once serve starts, so a message can't
-	// slip through unseen between the response starting and the attach.
-	conn := st.attach()
+	// Attach before starting the pump or writing headers: anything already
+	// queued on the session or delivered from now on queues on the connection
+	// and is written once serve starts, so a message can't slip through unseen
+	// between pump startup and attach.
+	st, conn := s.attachListeningStream(sessionID, session, true)
 
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")

@@ -179,55 +179,304 @@ func TestRequestScopedSSE_CloseDoesNotWaitOnABlockedSend(t *testing.T) {
 	assert.False(t, <-sent, "a send that never queued must report failure")
 }
 
-// TestStreamableHTTP_NotificationHandlerNotificationsReachThePOSTStream proves
-// that notifications a client-notification handler sends are written to the
-// POST that carried the client notification, including those still queued
-// when the forwarder stops.
-func TestStreamableHTTP_NotificationHandlerNotificationsReachThePOSTStream(t *testing.T) {
+// TestStreamableHTTP_NotificationHandlerReturns202AndDeliversOnGETStream proves
+// that a client notification POST always returns 202 Accepted with an empty
+// body (per the Streamable HTTP spec), and notifications emitted by its handler
+// are delivered over the session's standalone GET stream — both when the GET
+// stream is opened after receiving 202 and when it is already open.
+func TestStreamableHTTP_NotificationHandlerReturns202AndDeliversOnGETStream(t *testing.T) {
 	const (
-		iterations = 30
-		perCall    = 5
-		trigger    = "notifications/test"
-		method     = "test/progress"
+		perCall = 5
+		method  = "notifications/message"
 	)
 
+	for _, tc := range []struct {
+		name           string
+		withEventStore bool
+		openGETBefore  bool
+	}{
+		{name: "get_after_202_without_event_store", withEventStore: false, openGETBefore: false},
+		{name: "get_after_202_with_event_store", withEventStore: true, openGETBefore: false},
+		{name: "get_before_post_without_event_store", withEventStore: false, openGETBefore: true},
+		{name: "get_before_post_with_event_store", withEventStore: true, openGETBefore: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mcpServer := NewMCPServer("test-mcp-server", "1.0", WithToolCapabilities(true), WithLogging())
+			mcpServer.AddNotificationHandler("notifications/initialized", func(ctx context.Context, _ mcp.JSONRPCNotification) {
+				srv := ServerFromContext(ctx)
+				for i := range perCall {
+					_ = srv.SendNotificationToClient(ctx, method, map[string]any{"level": "info", "data": i})
+				}
+			})
+
+			var opts []StreamableHTTPOption
+			if tc.withEventStore {
+				opts = append(opts, WithEventStore(NewInMemoryEventStore()))
+			}
+			ts := NewTestStreamableHTTPServer(mcpServer, opts...)
+			defer ts.Close()
+
+			initResp, err := postJSON(ts.URL, initRequest)
+			require.NoError(t, err, "initialize")
+			sessionID := initResp.Header.Get(HeaderKeySessionID)
+			initResp.Body.Close()
+			require.NotEmpty(t, sessionID)
+
+			var (
+				getMu     sync.Mutex
+				getBuf    bytes.Buffer
+				getCancel context.CancelFunc
+				getDone   chan struct{}
+			)
+			defer func() {
+				if getCancel != nil {
+					getCancel()
+					<-getDone
+				}
+			}()
+			openGET := func() {
+				getCtx, cancel := context.WithCancel(t.Context())
+				getCancel = cancel
+				getReq, err := http.NewRequestWithContext(getCtx, http.MethodGet, ts.URL, nil)
+				require.NoError(t, err)
+				getReq.Header.Set("Accept", "text/event-stream")
+				getReq.Header.Set(HeaderKeySessionID, sessionID)
+				getResp, err := ts.Client().Do(getReq)
+				require.NoError(t, err, "open GET stream")
+				require.Equal(t, http.StatusOK, getResp.StatusCode)
+				getDone = make(chan struct{})
+				go func() {
+					defer close(getDone)
+					defer getResp.Body.Close()
+					buf := make([]byte, 4096)
+					for {
+						n, err := getResp.Body.Read(buf)
+						if n > 0 {
+							getMu.Lock()
+							getBuf.Write(buf[:n])
+							getMu.Unlock()
+						}
+						if err != nil {
+							return
+						}
+					}
+				}()
+			}
+
+			if tc.openGETBefore {
+				openGET()
+			}
+
+			notifBody, err := json.Marshal(map[string]any{
+				"jsonrpc": "2.0",
+				"method":  "notifications/initialized",
+			})
+			require.NoError(t, err)
+
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, ts.URL, bytes.NewReader(notifBody))
+			require.NoError(t, err)
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Accept", "application/json, text/event-stream")
+			req.Header.Set(HeaderKeySessionID, sessionID)
+
+			resp, err := ts.Client().Do(req)
+			require.NoError(t, err)
+			raw, err := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			require.NoError(t, err)
+
+			require.Equal(t, http.StatusAccepted, resp.StatusCode, "notification POST must return 202 Accepted")
+			require.Empty(t, raw, "notification POST 202 response must have no body")
+
+			if !tc.openGETBefore {
+				openGET()
+			}
+
+			require.Eventually(t, func() bool {
+				getMu.Lock()
+				snapshot := getBuf.String()
+				getMu.Unlock()
+				return countNotifications(t, snapshot, method) == perCall
+			}, 3*time.Second, 10*time.Millisecond, "all handler notifications must arrive on the GET stream")
+
+			// Verify subsequent server broadcasts also reach the same GET stream.
+			mcpServer.AddTool(mcp.NewTool("late"), func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+				return mcp.NewToolResultText("ok"), nil
+			})
+			require.Eventually(t, func() bool {
+				getMu.Lock()
+				snapshot := getBuf.String()
+				getMu.Unlock()
+				return countNotifications(t, snapshot, string(mcp.MethodNotificationToolsListChanged)) >= 1
+			}, 3*time.Second, 10*time.Millisecond, "later list_changed broadcast must arrive on the GET stream")
+		})
+	}
+}
+
+// TestStreamableHTTP_NotificationHandlerCanRequestRootsAfter202 proves that a
+// notification handler calling RequestRoots does not block the 202 Accepted
+// response or get cancelled when the POST finishes, allowing a spec-compliant
+// client that opens its GET stream only after receiving 202 to answer the
+// server-initiated roots/list request.
+func TestStreamableHTTP_NotificationHandlerCanRequestRootsAfter202(t *testing.T) {
 	mcpServer := NewMCPServer("test-mcp-server", "1.0")
-	mcpServer.AddNotificationHandler(trigger, func(ctx context.Context, _ mcp.JSONRPCNotification) {
-		srv := ServerFromContext(ctx)
-		for i := range perCall {
-			_ = srv.SendNotificationToClient(ctx, method, map[string]any{"n": i})
+	rootsResultCh := make(chan *mcp.ListRootsResult, 1)
+	rootsErrCh := make(chan error, 1)
+
+	mcpServer.AddNotificationHandler("notifications/initialized", func(ctx context.Context, _ mcp.JSONRPCNotification) {
+		reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		res, err := mcpServer.RequestRoots(reqCtx, mcp.ListRootsRequest{})
+		if err != nil {
+			rootsErrCh <- err
+			return
 		}
+		rootsResultCh <- res
 	})
 
-	server := NewTestStreamableHTTPServer(mcpServer)
-	defer server.Close()
+	ts := NewTestStreamableHTTPServer(mcpServer)
+	defer ts.Close()
 
-	resp, err := postJSON(server.URL, initRequest)
+	initResp, err := postJSON(ts.URL, initRequest)
 	require.NoError(t, err, "initialize")
-	sessionID := resp.Header.Get(HeaderKeySessionID)
-	resp.Body.Close()
+	sessionID := initResp.Header.Get(HeaderKeySessionID)
+	initResp.Body.Close()
 	require.NotEmpty(t, sessionID)
 
-	body, err := json.Marshal(map[string]any{
+	// Send notifications/initialized before opening GET (as the TS SDK does).
+	notifReq, err := http.NewRequestWithContext(t.Context(), http.MethodPost, ts.URL, bytes.NewReader([]byte(`{"jsonrpc":"2.0","method":"notifications/initialized"}`)))
+	require.NoError(t, err)
+	notifReq.Header.Set("Content-Type", "application/json")
+	notifReq.Header.Set("Accept", "application/json, text/event-stream")
+	notifReq.Header.Set(HeaderKeySessionID, sessionID)
+
+	notifResp, err := ts.Client().Do(notifReq)
+	require.NoError(t, err)
+	notifRaw, err := io.ReadAll(notifResp.Body)
+	notifResp.Body.Close()
+	require.NoError(t, err)
+	require.Equal(t, http.StatusAccepted, notifResp.StatusCode)
+	require.Empty(t, notifRaw)
+
+	// Now open the GET stream and wait for the roots/list request.
+	getCtx, cancelGET := context.WithCancel(t.Context())
+	defer cancelGET()
+	getReq, err := http.NewRequestWithContext(getCtx, http.MethodGet, ts.URL, nil)
+	require.NoError(t, err)
+	getReq.Header.Set("Accept", "text/event-stream")
+	getReq.Header.Set(HeaderKeySessionID, sessionID)
+	getResp, err := ts.Client().Do(getReq)
+	require.NoError(t, err)
+	defer getResp.Body.Close()
+	require.Equal(t, http.StatusOK, getResp.StatusCode)
+
+	reqIDCh := make(chan any, 1)
+	go func() {
+		buf := make([]byte, 4096)
+		var acc bytes.Buffer
+		for {
+			n, err := getResp.Body.Read(buf)
+			if n > 0 {
+				acc.Write(buf[:n])
+				for line := range bytes.SplitSeq(acc.Bytes(), []byte("\n")) {
+					if !bytes.HasPrefix(line, []byte("data: ")) {
+						continue
+					}
+					var msg struct {
+						ID     any    `json:"id"`
+						Method string `json:"method"`
+					}
+					if json.Unmarshal(bytes.TrimPrefix(line, []byte("data: ")), &msg) == nil && msg.Method == string(mcp.MethodListRoots) {
+						reqIDCh <- msg.ID
+						return
+					}
+				}
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	var rootsReqID any
+	select {
+	case rootsReqID = <-reqIDCh:
+	case err := <-rootsErrCh:
+		t.Fatalf("RequestRoots failed before client received request: %v", err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for roots/list request on GET stream")
+	}
+
+	replyBody, err := json.Marshal(map[string]any{
 		"jsonrpc": "2.0",
-		"method":  trigger,
+		"id":      rootsReqID,
+		"result": map[string]any{
+			"roots": []map[string]any{
+				{"uri": "file:///workspace", "name": "workspace"},
+			},
+		},
 	})
 	require.NoError(t, err)
 
-	for i := range iterations {
-		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, server.URL, bytes.NewReader(body))
-		require.NoError(t, err)
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Accept", "application/json, text/event-stream")
-		req.Header.Set(HeaderKeySessionID, sessionID)
+	replyReq, err := http.NewRequestWithContext(t.Context(), http.MethodPost, ts.URL, bytes.NewReader(replyBody))
+	require.NoError(t, err)
+	replyReq.Header.Set("Content-Type", "application/json")
+	replyReq.Header.Set("Accept", "application/json, text/event-stream")
+	replyReq.Header.Set(HeaderKeySessionID, sessionID)
+	replyResp, err := ts.Client().Do(replyReq)
+	require.NoError(t, err)
+	replyResp.Body.Close()
+	require.Equal(t, http.StatusAccepted, replyResp.StatusCode)
 
-		resp, err := server.Client().Do(req)
-		require.NoErrorf(t, err, "iteration %d", i)
-		raw, err := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		require.NoErrorf(t, err, "iteration %d: read body", i)
+	select {
+	case err := <-rootsErrCh:
+		t.Fatalf("RequestRoots failed: %v", err)
+	case res := <-rootsResultCh:
+		require.Len(t, res.Roots, 1)
+		assert.Equal(t, "file:///workspace", res.Roots[0].URI)
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for RequestRoots result")
+	}
+}
 
-		assert.Equalf(t, perCall, countNotifications(t, string(raw), method),
-			"iteration %d: every notification of the handler belongs on its POST stream", i)
+// TestStreamableHTTP_InvalidNotificationStillReturnsJSONRPCError verifies that
+// invalid notification envelopes (wrong jsonrpc version or non-canonical member
+// names) are not silently accepted with 202.
+func TestStreamableHTTP_InvalidNotificationStillReturnsJSONRPCError(t *testing.T) {
+	mcpServer := NewMCPServer("test-mcp-server", "1.0")
+	ts := NewTestStreamableHTTPServer(mcpServer)
+	defer ts.Close()
+
+	initResp, err := postJSON(ts.URL, initRequest)
+	require.NoError(t, err)
+	sessionID := initResp.Header.Get(HeaderKeySessionID)
+	initResp.Body.Close()
+	require.NotEmpty(t, sessionID)
+
+	for _, tc := range []struct {
+		name string
+		body string
+	}{
+		{name: "wrong_jsonrpc_version", body: `{"jsonrpc":"1.0","method":"notifications/initialized"}`},
+		{name: "wrong_member_casing", body: `{"jsonrpc":"2.0","Method":"notifications/initialized"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, ts.URL, bytes.NewReader([]byte(tc.body)))
+			require.NoError(t, err)
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Accept", "application/json, text/event-stream")
+			req.Header.Set(HeaderKeySessionID, sessionID)
+
+			resp, err := ts.Client().Do(req)
+			require.NoError(t, err)
+			raw, err := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			require.NoError(t, err)
+
+			assert.NotEqual(t, http.StatusAccepted, resp.StatusCode)
+			var errResp mcp.JSONRPCError
+			require.NoError(t, json.Unmarshal(raw, &errResp))
+			assert.Equal(t, mcp.INVALID_REQUEST, errResp.Error.Code)
+		})
 	}
 }
