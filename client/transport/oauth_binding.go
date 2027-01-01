@@ -57,7 +57,7 @@ func (h *OAuthHandler) boundCredentials(metadata *AuthServerMetadata) (credentia
 	return credentialSnapshot{
 		id: h.config.ClientID, secret: h.config.ClientSecret,
 		method: h.authMethodLocked(), version: h.credentialsVersion,
-		resourceURL: h.getResourceURL(), tokenVersion: h.tokenVersion,
+		resourceURL: h.getResourceURL(), tokenVersion: h.tokenVersion.Load(),
 	}, nil
 }
 
@@ -171,13 +171,13 @@ func (h *OAuthHandler) saveBoundToken(ctx context.Context, metadata *AuthServerM
 	}
 	defer h.endTokenSave()
 	// After a reset, a token saved meanwhile, such as that of a new login, wins.
-	if h.tokenVersion != credentials.tokenVersion && !h.metadataCurrent(metadata) {
+	if h.tokenVersion.Load() != credentials.tokenVersion && !h.metadataCurrent(metadata) {
 		return serverChanged()
 	}
 	token.Issuer = metadata.Issuer
 	if err := h.config.TokenStore.SaveToken(ctx, token); err != nil {
 		return err
 	}
-	h.tokenVersion++
+	h.tokenVersion.Add(1)
 	return nil
 }

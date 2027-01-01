@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
@@ -398,11 +399,14 @@ type OAuthHandler struct {
 	// Discovery must not need it, as a TokenStore may wait for discovery.
 	credentialsMu      sync.Mutex
 	credentialsVersion uint64
-	tokenVersion       uint64 // increments whenever saveBoundToken saves a token
-	credentialsDCR     bool
-	registrationName   string
-	registering        *registrationFlight
-	flowIssuer         string
+	// tokenVersion increments whenever saveBoundToken has saved a token. It is
+	// atomic since a refresh reads it without credentialsMu, which is held while
+	// a TokenStore saves.
+	tokenVersion     atomic.Uint64
+	credentialsDCR   bool
+	registrationName string
+	registering      *registrationFlight
+	flowIssuer       string
 
 	mu                       sync.RWMutex // Protects expectedState, flowIssuer and authorizationTransaction
 	expectedState            string       // Expected state value for CSRF protection
@@ -546,6 +550,7 @@ func (h *OAuthHandler) startRefresh(ctx context.Context) *tokenRefresh {
 // refreshStoredToken refreshes the stored token, unless a refresh that
 // finished since the caller read the store has already replaced it.
 func (h *OAuthHandler) refreshStoredToken(ctx context.Context) (*Token, error) {
+	tokenVersion := h.tokenVersion.Load()
 	token, err := h.config.TokenStore.GetToken(ctx)
 	if err != nil {
 		return nil, err
@@ -559,11 +564,13 @@ func (h *OAuthHandler) refreshStoredToken(ctx context.Context) (*Token, error) {
 	if token.RefreshToken == "" {
 		return nil, ErrOAuthAuthorizationRequired
 	}
-	return h.refreshToken(ctx, token.RefreshToken, token.Issuer)
+	return h.refreshToken(ctx, token.RefreshToken, token.Issuer, tokenVersion)
 }
 
-// refreshToken refreshes an OAuth token
-func (h *OAuthHandler) refreshToken(ctx context.Context, refreshToken, issuer string) (*Token, error) {
+// refreshToken refreshes an OAuth token. tokenVersion is the handler's from
+// before the stored token was read, so that saveBoundToken notices a token
+// saved since then.
+func (h *OAuthHandler) refreshToken(ctx context.Context, refreshToken, issuer string, tokenVersion uint64) (*Token, error) {
 	if issuer == "" {
 		return nil, ErrOAuthAuthorizationRequired
 	}
@@ -582,6 +589,7 @@ func (h *OAuthHandler) refreshToken(ctx context.Context, refreshToken, issuer st
 	if err != nil {
 		return nil, err
 	}
+	credentials.tokenVersion = tokenVersion
 	data := url.Values{}
 	data.Set("grant_type", "refresh_token")
 	data.Set("refresh_token", refreshToken)
@@ -643,6 +651,7 @@ func (h *OAuthHandler) refreshToken(ctx context.Context, refreshToken, issuer st
 // refresh token requires an explicitly configured CredentialsIssuer; a learned
 // first-use binding alone is not an assertion of that token's origin.
 func (h *OAuthHandler) RefreshToken(ctx context.Context, refreshToken string) (*Token, error) {
+	tokenVersion := h.tokenVersion.Load()
 	token, err := h.config.TokenStore.GetToken(ctx)
 	if err != nil && !errors.Is(err, ErrNoToken) {
 		return nil, err
@@ -651,7 +660,7 @@ func (h *OAuthHandler) RefreshToken(ctx context.Context, refreshToken string) (*
 	if err == nil && token != nil && token.RefreshToken == refreshToken {
 		issuer = token.Issuer
 	}
-	return h.refreshToken(ctx, refreshToken, issuer)
+	return h.refreshToken(ctx, refreshToken, issuer, tokenVersion)
 }
 
 // GetClientID returns the client ID

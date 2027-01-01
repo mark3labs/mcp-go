@@ -451,3 +451,74 @@ func TestOAuth_TokenStoreLooksUpMetadataInConcurrentSaves(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, b.URL, current.Issuer)
 }
+
+// readHookTokenStore runs afterRead in GetToken, once the token has been read.
+type readHookTokenStore struct {
+	*MemoryTokenStore
+	afterRead func()
+}
+
+func (s *readHookTokenStore) GetToken(ctx context.Context) (*Token, error) {
+	token, err := s.MemoryTokenStore.GetToken(ctx)
+	s.afterRead()
+	return token, err
+}
+
+// TestOAuth_DiscoveryResetKeepsLoginSavedAfterTokenRead covers a login that
+// saves its token after a refresh has read the old one and before the refresh
+// binds its credentials. The login keeps its token when discovery is reset
+// during the refresh request.
+func TestOAuth_DiscoveryResetKeepsLoginSavedAfterTokenRead(t *testing.T) {
+	tests := []struct {
+		name    string
+		refresh func(ctx context.Context, h *OAuthHandler) error
+	}{
+		{"stored token", func(ctx context.Context, h *OAuthHandler) error {
+			_, err := h.refreshStoredToken(ctx)
+			return err
+		}},
+		{"RefreshToken", func(ctx context.Context, h *OAuthHandler) error {
+			_, err := h.RefreshToken(ctx, "old")
+			return err
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			server := newBindingServer(t, "a", "")
+			prm, _ := bindingResource(t, server, server)
+			store := &readHookTokenStore{MemoryTokenStore: NewMemoryTokenStore()}
+			require.NoError(t, store.SaveToken(ctx, &Token{Issuer: server.URL, RefreshToken: "old"}))
+			h := NewOAuthHandler(OAuthConfig{
+				ClientID: "client", RedirectURI: prm + "/callback", ProtectedResourceMetadataURL: prm, TokenStore: store,
+			})
+			metadata, err := h.getServerMetadata(ctx)
+			require.NoError(t, err)
+			credentials, err := h.boundCredentials(metadata)
+			require.NoError(t, err)
+			store.afterRead = sync.OnceFunc(func() {
+				assert.NoError(t, h.saveBoundToken(ctx, metadata, credentials, &Token{AccessToken: "login"}))
+			})
+
+			gate := make(chan struct{})
+			release := sync.OnceFunc(func() { close(gate) })
+			t.Cleanup(release)
+			server.tokenGate, server.entered = gate, make(chan struct{}, 1)
+			done := make(chan error, 1)
+			go func() { done <- tt.refresh(ctx, h) }()
+			select {
+			case <-server.entered:
+			case <-ctx.Done():
+				t.Fatal("refresh was not sent")
+			}
+			h.SetProtectedResourceMetadataURL(prm)
+			release()
+
+			assert.ErrorIs(t, <-done, ErrAuthorizationServerChanged)
+			token, err := store.GetToken(ctx)
+			require.NoError(t, err)
+			assert.Equal(t, "login", token.AccessToken)
+		})
+	}
+}
