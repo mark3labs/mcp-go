@@ -48,6 +48,17 @@ func TestContentParsersRejectNumberOverflowOutsideResourceMeta(t *testing.T) {
 	assert.Error(t, err)
 }
 
+func TestSamplingScalarNumbersKeepFloat64(t *testing.T) {
+	params, err := ParseCreateMessageParams(json.RawMessage(`{"messages":[{"role":"user","content":42}]}`))
+	require.NoError(t, err)
+	require.Len(t, params.Messages, 1)
+	assert.Equal(t, float64(42), params.Messages[0].Content)
+
+	result, err := ParseCreateMessageResult(json.RawMessage(`{"role":"assistant","content":1.5}`))
+	require.NoError(t, err)
+	assert.Equal(t, 1.5, result.Content)
+}
+
 func TestSamplingKeepsOrdinaryContentNumberTypes(t *testing.T) {
 	raw := json.RawMessage(`{"messages":[{"role":"user","content":[
 		{"type":"tool_result","toolUseId":"call","content":[],"structuredContent":{"count":9007199254740992}},

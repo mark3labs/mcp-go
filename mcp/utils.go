@@ -866,6 +866,9 @@ func parseWireSamplingContent(raw json.RawMessage) (any, error) {
 	if err := decodeWireContent(raw, &value); err != nil {
 		return nil, err
 	}
+	if number, ok := value.(json.Number); ok {
+		return number.Float64()
+	}
 	normalizeContentNumbers(value)
 	content, err := ParseSamplingContent(value)
 	if err != nil {
