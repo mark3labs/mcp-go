@@ -15,7 +15,7 @@ for newer ones.
 | | Before `2026-07-28` | From `2026-07-28` |
 | --- | --- | --- |
 | Connecting | `initialize` / `notifications/initialized` handshake | No handshake. Each request carries its version, identity, and capabilities in `_meta`. |
-| Discovery | The `initialize` response | The [`server/discover`](#discovery) RPC, which servers must implement and clients may skip |
+| Discovery | The `initialize` response | The [`server/discover`](#servers) RPC, which servers must implement and clients may skip |
 | Sessions | `Mcp-Session-Id` header, terminated with `DELETE` | Removed. Servers ignore the header and answer `GET` and `DELETE` with `405`. |
 | Asking the user something | Server-initiated requests over a held-open stream | [Multi round-trip requests](#multi-round-trip-requests) |
 | Change notifications | A standalone `GET` SSE stream | [`subscriptions/listen`](#subscriptions), with opt-in filters |
