@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"encoding/json"
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -401,8 +402,8 @@ func TestSchemaFor_NilMaps(t *testing.T) {
 
 func TestSchemaFor_UnsupportedRoot(t *testing.T) {
 	for name, schemaForRaw := range map[string]func() (json.RawMessage, error){
-		"map with integer keys": SchemaForRaw[map[int]int],
-		"func":                  SchemaForRaw[func()],
+		"map with struct keys": SchemaForRaw[map[struct{}]int],
+		"func":                 SchemaForRaw[func()],
 	} {
 		t.Run(name, func(t *testing.T) {
 			raw, err := schemaForRaw()
@@ -410,4 +411,121 @@ func TestSchemaFor_UnsupportedRoot(t *testing.T) {
 			assert.JSONEq(t, "null", string(raw))
 		})
 	}
+}
+
+type textKey struct{ id int }
+
+func (k textKey) MarshalText() ([]byte, error) { return []byte(strconv.Itoa(k.id)), nil }
+
+func (k *textKey) UnmarshalText(text []byte) (err error) {
+	k.id, err = strconv.Atoi(string(text))
+	return err
+}
+
+type floorPlan struct {
+	Name   string             `json:"name"`
+	Floors map[int]*floorPlan `json:"floors"`
+}
+
+type seatTree map[int]seatTree
+
+func TestSchemaFor_NonStringMapKeys(t *testing.T) {
+	type guest struct {
+		Name string `json:"name" jsonschema_description:"Guest name"`
+		Age  int    `json:"age,string"`
+	}
+	type request struct {
+		First    string                    `json:"first"`
+		Seats    map[int]string            `json:"seats" jsonschema:"Guest by seat number"`
+		Unsigned map[uint8]bool            `json:"unsigned,omitempty"`
+		Text     map[textKey]float64       `json:"text"`
+		Pointer  *map[int64]string         `json:"pointer"`
+		Slice    []map[int]string          `json:"slice"`
+		Array    [1]map[int]string         `json:"array"`
+		Nested   map[string]map[int][]bool `json:"nested"`
+		Guests   map[int]guest             `json:"guests"`
+		Tree     seatTree                  `json:"tree"`
+		Plan     floorPlan                 `json:"plan"`
+		Last     string                    `json:"last"`
+	}
+
+	raw, err := SchemaForRaw[request]()
+	require.NoError(t, err)
+	compiled := compileRoundTripSchema(t, raw)
+
+	for name, value := range map[string]request{
+		"nil maps": {},
+		"filled maps": {
+			Seats:    map[int]string{-1: "a", 12: "b"},
+			Unsigned: map[uint8]bool{255: true},
+			Text:     map[textKey]float64{{id: 7}: 0.5},
+			Pointer:  &map[int64]string{1: "a"},
+			Slice:    []map[int]string{{1: "a"}, nil},
+			Array:    [1]map[int]string{{1: "a"}},
+			Nested:   map[string]map[int][]bool{"a": {1: {true}, 2: nil}},
+			Guests:   map[int]guest{1: {Name: "Ana", Age: 30}},
+			Tree:     seatTree{1: {2: nil}},
+			Plan:     floorPlan{Floors: map[int]*floorPlan{1: {Name: "a"}, 2: nil}},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			encoded, err := json.Marshal(value)
+			require.NoError(t, err)
+			assert.NoError(t, compiled.Validate(decodeRoundTripJSON(t, string(encoded))))
+
+			var decoded request
+			require.NoError(t, json.Unmarshal(encoded, &decoded))
+			assert.Equal(t, value, decoded)
+		})
+	}
+
+	var schema struct {
+		Properties map[string]map[string]any `json:"properties"`
+		Required   []string                  `json:"required"`
+	}
+	require.NoError(t, json.Unmarshal(raw, &schema))
+
+	t.Run("checks values and keeps field tags", func(t *testing.T) {
+		assert.Equal(t, map[string]any{
+			"type":                 []any{"null", "object"},
+			"description":          "Guest by seat number",
+			"additionalProperties": map[string]any{"type": "string"},
+		}, schema.Properties["seats"])
+		assert.Equal(t, map[string]any{
+			"name": map[string]any{"type": "string", "description": "Guest name"},
+			"age":  map[string]any{"type": "string"},
+		}, schema.Properties["guests"]["additionalProperties"].(map[string]any)["properties"])
+	})
+
+	t.Run("keeps field order and omitempty", func(t *testing.T) {
+		assert.Equal(t, []string{
+			"first", "seats", "text", "pointer", "slice", "array", "nested", "guests", "tree", "plan", "last",
+		}, schema.Required)
+	})
+
+	t.Run("a root map is an object", func(t *testing.T) {
+		root, err := SchemaForRaw[map[int]string]()
+		require.NoError(t, err)
+		assert.JSONEq(t, `{"type": "object", "additionalProperties": {"type": "string"}}`, string(root))
+	})
+
+	t.Run("types encoding/json cannot write stay out", func(t *testing.T) {
+		type unsupported struct {
+			Name      string           `json:"name"`
+			StructKey map[struct{}]int `json:"struct_key"`
+			FloatKey  map[float64]int  `json:"float_key"`
+			Func      func()           `json:"func"`
+			Funcs     map[int]func()   `json:"funcs"`
+			Pointer   *func()          `json:"pointer"`
+			Slice     []chan int       `json:"slice"`
+		}
+		raw, err := SchemaForRaw[unsupported]()
+		require.NoError(t, err)
+		assert.JSONEq(t, `{
+			"type": "object",
+			"properties": {"name": {"type": "string"}},
+			"required": ["name"],
+			"additionalProperties": false
+		}`, string(raw))
+	})
 }
