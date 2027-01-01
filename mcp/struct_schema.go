@@ -232,9 +232,10 @@ func (s *schemaFallbackState) schemaForFieldType(
 	}
 }
 
-// schemaForMapValues describes the values of map type t. Native inference
-// rejects recursive types, but does not look inside maps without string keys,
-// so recursion through one of those ends here in a schema that allows any value.
+// schemaForMapValues describes the values of map type t. Native inference does
+// not look inside maps without string keys, so it never reports a value type it
+// cannot describe there, such as a recursive one. Those maps allow any value
+// instead of being left out of the schema.
 func (s *schemaFallbackState) schemaForMapValues(t reflect.Type, opts *jsonschema.ForOptions) (*jsonschema.Schema, error) {
 	if t.Key().Kind() == reflect.String {
 		return s.schemaForFieldType(t.Elem(), opts, false)
@@ -246,10 +247,10 @@ func (s *schemaFallbackState) schemaForMapValues(t reflect.Type, opts *jsonschem
 	defer delete(s.active, t)
 
 	values, err := s.schemaForFieldType(t.Elem(), opts, false)
-	if errors.Is(err, errRecursiveSchemaFallback) {
+	if err != nil {
 		return &jsonschema.Schema{}, nil
 	}
-	return values, err
+	return values, nil
 }
 
 // isJSONObjectKey reports whether encoding/json can write t as an object key.

@@ -429,6 +429,11 @@ type floorPlan struct {
 
 type seatTree map[int]seatTree
 
+type queueEntry struct {
+	Name string      `json:"name"`
+	Next *queueEntry `json:"next,omitempty"`
+}
+
 func TestSchemaFor_NonStringMapKeys(t *testing.T) {
 	type guest struct {
 		Name string `json:"name" jsonschema_description:"Guest name"`
@@ -446,6 +451,7 @@ func TestSchemaFor_NonStringMapKeys(t *testing.T) {
 		Guests   map[int]guest             `json:"guests"`
 		Tree     seatTree                  `json:"tree"`
 		Plan     floorPlan                 `json:"plan"`
+		Queues   map[int][]queueEntry      `json:"queues"`
 		Last     string                    `json:"last"`
 	}
 
@@ -466,6 +472,7 @@ func TestSchemaFor_NonStringMapKeys(t *testing.T) {
 			Guests:   map[int]guest{1: {Name: "Ana", Age: 30}},
 			Tree:     seatTree{1: {2: nil}},
 			Plan:     floorPlan{Floors: map[int]*floorPlan{1: {Name: "a"}, 2: nil}},
+			Queues:   map[int][]queueEntry{1: {{Name: "a", Next: &queueEntry{Name: "b"}}}},
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -499,7 +506,7 @@ func TestSchemaFor_NonStringMapKeys(t *testing.T) {
 
 	t.Run("keeps field order and omitempty", func(t *testing.T) {
 		assert.Equal(t, []string{
-			"first", "seats", "text", "pointer", "slice", "array", "nested", "guests", "tree", "plan", "last",
+			"first", "seats", "text", "pointer", "slice", "array", "nested", "guests", "tree", "plan", "queues", "last",
 		}, schema.Required)
 	})
 
@@ -507,6 +514,10 @@ func TestSchemaFor_NonStringMapKeys(t *testing.T) {
 		root, err := SchemaForRaw[map[int]string]()
 		require.NoError(t, err)
 		assert.JSONEq(t, `{"type": "object", "additionalProperties": {"type": "string"}}`, string(root))
+
+		root, err = SchemaForRaw[map[int]queueEntry]()
+		require.NoError(t, err)
+		assert.JSONEq(t, `{"type": "object", "additionalProperties": true}`, string(root))
 	})
 
 	t.Run("types encoding/json cannot write stay out", func(t *testing.T) {
