@@ -1491,27 +1491,33 @@ func (e *EmbeddedResource) UnmarshalJSON(data []byte) error {
 	}
 
 	var resource ResourceContents
+	var meta map[string]any
+	decoder := contentDecoder(raw.Resource)
 	if _, ok := resourceFields["text"]; ok {
 		var textResource TextResourceContents
-		if err := json.Unmarshal(raw.Resource, &textResource); err != nil {
+		if err := decoder.Decode(&textResource); err != nil {
 			return fmt.Errorf("unmarshaling embedded text resource: %w", err)
 		}
 		if textResource.URI == "" {
 			return fmt.Errorf("unmarshaling embedded text resource: %w", ErrEmbeddedResourceMissingURI)
 		}
-		resource = textResource
+		resource, meta = textResource, textResource.Meta
 	} else if _, ok := resourceFields["blob"]; ok {
 		var blobResource BlobResourceContents
-		if err := json.Unmarshal(raw.Resource, &blobResource); err != nil {
+		if err := decoder.Decode(&blobResource); err != nil {
 			return fmt.Errorf("unmarshaling embedded blob resource: %w", err)
 		}
 		if blobResource.URI == "" {
 			return fmt.Errorf("unmarshaling embedded blob resource: %w", ErrEmbeddedResourceMissingURI)
 		}
-		resource = blobResource
+		resource, meta = blobResource, blobResource.Meta
 	} else {
 		return fmt.Errorf("unmarshaling embedded resource: %w", ErrEmbeddedResourceMissingVariant)
 	}
+	if err := checkNumberRange(meta); err != nil {
+		return fmt.Errorf("unmarshaling embedded resource metadata: %w", err)
+	}
+	normalizeNumbers(meta, true)
 
 	e.Annotated = raw.Annotated
 	e.Meta = raw.Meta
