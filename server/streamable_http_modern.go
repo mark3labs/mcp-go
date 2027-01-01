@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"net/http"
 	"slices"
-
 	"github.com/mark3labs/mcp-go/mcp"
 )
 
@@ -90,15 +89,9 @@ func detectRequestEra(header http.Header, meta *mcp.Meta) requestEra {
 	}
 
 	unknownMetaVersion := era.metaVersion != "" && !mcp.IsValidProtocolVersion(era.metaVersion)
-	hasModernHeader := false
-	for _, v := range headerVersions {
-		if mcp.IsModernProtocol(v) {
-			hasModernHeader = true
-			break
-		}
-	}
-
-	era.modern = mcp.IsModernProtocol(era.metaVersion) || hasModernHeader || unknownMetaVersion
+	era.modern = mcp.IsModernProtocol(era.metaVersion) ||
+		slices.ContainsFunc(headerVersions, mcp.IsModernProtocol) ||
+		unknownMetaVersion
 	return era
 }
 
