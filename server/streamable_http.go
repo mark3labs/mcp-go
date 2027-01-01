@@ -996,6 +996,11 @@ func (s *StreamableHTTPServer) handlePost(w HTTPResponseWriter, r *HTTPRequest) 
 	// Create ephemeral session if no persistent session exists
 	if session == nil {
 		session = s.newSession(sessionID)
+		if sessionID == "" {
+			// No session ties this POST to any other: a stateless server's
+			// request, or a 2026-07-28 one. Its request IDs are its own.
+			session.requestScope = uuid.NewString()
+		}
 		session.ownerBound = sessionOwnerBound
 		if lifetime != nil {
 			session.lifetime = lifetime
@@ -3046,6 +3051,11 @@ type streamableHttpSession struct {
 	subscriptionMu     sync.RWMutex
 	listening          bool
 	subscriptionFilter mcp.SubscriptionFilter
+
+	// requestScope keeps the in-flight request IDs of a POST without a
+	// session ID apart from every other such POST.
+	requestScope string
+
 	// lifecycleMu serializes listening stream registration against session
 	// termination so teardown cannot race ahead of stream/pump setup.
 	lifecycleMu sync.Mutex
@@ -3192,6 +3202,10 @@ func (s *streamableHttpSession) closeDone() {
 
 func (s *streamableHttpSession) SessionID() string {
 	return s.sessionID
+}
+
+func (s *streamableHttpSession) inflightScope() string {
+	return s.requestScope
 }
 
 func (s *streamableHttpSession) NotificationChannel() chan<- mcp.JSONRPCNotification {

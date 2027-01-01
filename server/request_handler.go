@@ -145,7 +145,7 @@ func (s *MCPServer) handleMessage(
 	var key inflightRequestKey
 	if !registered {
 		key = inflightKey(ctx, baseMessage.ID)
-		if key.sessionID != "" {
+		if !key.unscoped() {
 			// Reject duplicates before hooks can reply with the same ID or
 			// the request can change session state.
 			var finish func()
@@ -206,8 +206,8 @@ func (s *MCPServer) handleMessage(
 		}
 	}
 
-	if !registered && key.sessionID == "" {
-		// Keep the existing cancellation timing for requests without a session ID.
+	if !registered && key.unscoped() {
+		// Keep the existing cancellation timing for requests without a session ID or request scope.
 		var finish func()
 		ctx, finish = s.startRequest(ctx, key)
 		defer finish()
