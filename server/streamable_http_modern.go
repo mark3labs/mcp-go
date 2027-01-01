@@ -107,6 +107,23 @@ func (s *StreamableHTTPServer) validateModernRequest(
 		return false
 	}
 
+	// These headers may appear only once. Header.Get returns just the first
+	// value, so a repeated header would make validation depend on header
+	// order.
+	for _, name := range []string{
+		mcp.HeaderProtocolVersion,
+		mcp.HeaderMethod,
+		mcp.HeaderName,
+		mcp.HeaderSessionID,
+	} {
+		if len(r.header().Values(name)) > 1 {
+			s.writeJSONRPCErrorStatus(w, id, mcp.HEADER_MISMATCH,
+				name+" header must not be repeated",
+				http.StatusBadRequest)
+			return false
+		}
+	}
+
 	// Over HTTP, the protocol version must be stated in both the header and
 	// the body, and the two must agree.
 	if era.headerVersion == "" {

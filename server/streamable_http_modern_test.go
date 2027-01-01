@@ -378,6 +378,39 @@ func TestModernProtocol_HeaderValidation(t *testing.T) {
 		errDetails := decodeJSONRPC(t, resp)["error"].(map[string]any)
 		assert.Equal(t, float64(mcp.HEADER_MISMATCH), errDetails["code"])
 	})
+	//
+	t.Run("repeated Mcp-Name is refused in any order", func(t *testing.T) {
+		for _, names := range [][]string{
+			{"greet", "farewell"},
+			{"farewell", "greet"},
+			{"greet", "greet"},
+		} {
+			resp := newRequest(t, func(r *http.Request) {
+				r.Header.Del(mcp.HeaderName)
+				for _, n := range names {
+					r.Header.Add(mcp.HeaderName, n)
+				}
+			})
+			assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
+			errDetails := decodeJSONRPC(t, resp)["error"].(map[string]any)
+			assert.Equal(t, float64(mcp.HEADER_MISMATCH), errDetails["code"])
+		}
+	})
+
+	for _, name := range []string{
+		mcp.HeaderProtocolVersion,
+		mcp.HeaderMethod,
+		mcp.HeaderName,
+	} {
+		t.Run("repeated "+name+" is refused", func(t *testing.T) {
+			resp := newRequest(t, func(r *http.Request) {
+				r.Header.Add(name, r.Header.Get(name))
+			})
+			assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
+			errDetails := decodeJSONRPC(t, resp)["error"].(map[string]any)
+			assert.Equal(t, float64(mcp.HEADER_MISMATCH), errDetails["code"])
+		})
+	}
 }
 
 // A request missing a required _meta field is malformed, and over HTTP it is
