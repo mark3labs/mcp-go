@@ -73,10 +73,10 @@ type OAuthConfig struct {
 	// return ErrPKCERequired for an empty code challenge or code verifier.
 	PKCEEnabled bool
 	// SkipIssuerMetadataValidation turns off the check that authorization
-	// server metadata found through protected resource metadata declares the
-	// issuer it was requested for (RFC 8414 §3.3). Turning it off weakens
-	// security; it is meant only for authorization servers known to publish
-	// a mismatched issuer.
+	// server metadata found through protected resource metadata, or at the root
+	// of the MCP server's host, declares the issuer it was requested for (RFC
+	// 8414 §3.3). Turning it off weakens security; it is meant only for
+	// authorization servers known to publish a mismatched issuer.
 	SkipIssuerMetadataValidation bool
 	// HTTPClient is an optional HTTP client to use for requests.
 	// If nil, a default HTTP client with a 30 second timeout is used. It
@@ -1080,12 +1080,24 @@ func (h *OAuthHandler) fetchServerMetadata(ctx context.Context) (metadataDiscove
 	defer resp.Body.Close()
 
 	var protectedResource OAuthProtectedResource
+	found := resp.StatusCode == http.StatusOK
+	if found {
+		if err := json.NewDecoder(newBoundedReader(resp.Body, maxOAuthBodyBytes)).Decode(&protectedResource); err != nil {
+			return metadataDiscoveryResult{}, fmt.Errorf("failed to decode protected resource response: %w", err)
+		}
+		// A host may answer unknown paths with JSON such as {}. At a URL the
+		// server didn't advertise, a document that names neither a resource nor
+		// an authorization server therefore counts as no document.
+		if !explicitMetadataURL && protectedResource.Resource == "" && len(protectedResource.AuthorizationServers) == 0 {
+			found = false
+		}
+	}
 
 	// If we can't get the protected resource metadata, try OAuth Authorization Server discovery.
 	// However, if the resource_metadata URL was explicitly provided (via RFC 9728), don't
 	// fall back to baseURL-derived discovery — the server specifically indicated where to
 	// find metadata, so falling back would mask the signal.
-	if resp.StatusCode != http.StatusOK {
+	if !found {
 		if explicitMetadataURL {
 			return metadataDiscoveryResult{}, fmt.Errorf("protected resource metadata discovery failed for explicit URL %q: status %d", protectedResourceURL, resp.StatusCode)
 		}
@@ -1097,9 +1109,14 @@ func (h *OAuthHandler) fetchServerMetadata(ctx context.Context) (metadataDiscove
 				// Intermediate fetch errors are intentionally discarded so the caller
 				// can fall through to the next candidate URL, mirroring the prior
 				// behavior where metadataFetchErr was cleared on the first success.
-				if metadata, _ := h.fetchMetadataFromURL(ctx, u); metadata != nil {
+				// A host may also answer unknown paths with JSON such as {}. No
+				// later step accepts metadata without an issuer, so skip that too.
+				if metadata, _ := h.fetchMetadataFromURL(ctx, u); metadata != nil && metadata.Issuer != "" {
 					return metadataDiscoveryResult{metadata: metadata}, nil
 				}
+			}
+			if metadata := h.fetchRootServerMetadata(ctx, baseURL, validateIssuer); metadata != nil {
+				return metadataDiscoveryResult{metadata: metadata}, nil
 			}
 			// The errors discarded above may come from a caller that gave up.
 			// Default endpoints are kept, so they must not stand in for that.
@@ -1114,8 +1131,6 @@ func (h *OAuthHandler) fetchServerMetadata(ctx context.Context) (metadataDiscove
 			return metadataDiscoveryResult{metadata: metadata}, nil
 		}
 		protectedResource = *rootResource
-	} else if err := json.NewDecoder(newBoundedReader(resp.Body, maxOAuthBodyBytes)).Decode(&protectedResource); err != nil {
-		return metadataDiscoveryResult{}, fmt.Errorf("failed to decode protected resource response: %w", err)
 	}
 
 	// RFC 9728 §3.3/§7.3: the resource identifier a protected resource
@@ -1270,6 +1285,48 @@ func (h *OAuthHandler) fetchRootProtectedResource(ctx context.Context, baseURL, 
 		return nil
 	}
 	return &doc
+}
+
+// fetchRootServerMetadata fetches the authorization server metadata at the root
+// of baseURL's origin. Protocol version 2025-03-26 discards the path of the MCP
+// server URL to find it. Nothing is fetched when baseURL has no path, because
+// its own discovery URLs are the ones at the root.
+//
+// RFC 8414 §3.3: the issuer in the document must be the one its URL was built
+// from, which is the origin here. Without the check, whoever controls the root
+// could name the issuer of a token that was issued elsewhere and receive its
+// refresh token. A document that names another issuer is skipped, not an error,
+// because a host may serve another server's metadata at its root.
+func (h *OAuthHandler) fetchRootServerMetadata(ctx context.Context, baseURL string, validateIssuer bool) *AuthServerMetadata {
+	u, err := url.Parse(baseURL)
+	if err != nil || strings.Trim(u.Path, "/") == "" {
+		return nil
+	}
+	root := &url.URL{Scheme: u.Scheme, Host: u.Host}
+	for _, metadataURL := range authorizationServerMetadataURLs(root.String()) {
+		metadata, _ := h.fetchMetadataFromURL(ctx, metadataURL)
+		if metadata == nil || metadata.Issuer == "" {
+			continue
+		}
+		if validateIssuer && !issuerIsRoot(metadata.Issuer, root) {
+			continue
+		}
+		return metadata
+	}
+	return nil
+}
+
+// issuerIsRoot reports whether issuer names root, the origin of an MCP server,
+// and nothing beyond it. Only the origin is normalized (via sameOrigin), since
+// root is spelled the way the application configured it. A path or userinfo
+// makes it another issuer, and an issuer has no query or fragment (RFC 8414
+// §2). A single trailing slash is ignored.
+func issuerIsRoot(issuer string, root *url.URL) bool {
+	u, err := url.Parse(issuer)
+	if err != nil || !sameOrigin(u, root) {
+		return false
+	}
+	return (u.Path == "" || u.Path == "/") && u.User == nil && !strings.ContainsAny(issuer, "?#")
 }
 
 // buildWellKnownURL constructs a well-known discovery URL by inserting the
