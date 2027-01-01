@@ -9,13 +9,16 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
 	"github.com/mark3labs/mcp-go/client"
 	"github.com/mark3labs/mcp-go/mcp"
@@ -45,7 +48,7 @@ type runConfig struct {
 func main() {
 	mode := flag.String("mode", "stdio", "Transport mode: stdio or oauth")
 	query := flag.String("query", "", "Optional search query to run against Claude-Mem")
-	redirectURI := flag.String("redirect-uri", defaultRedirectURI, "OAuth callback URL for oauth mode")
+	redirectURI := flag.String("redirect-uri", defaultRedirectURI, "Local HTTP loopback IP OAuth callback URL with explicit port for oauth mode")
 	flag.Parse()
 
 	if err := run(context.Background(), runConfig{
@@ -60,9 +63,6 @@ func main() {
 func run(ctx context.Context, cfg runConfig) error {
 	if cfg.remoteURL == "" {
 		cfg.remoteURL = claudeMemRemoteURL
-	}
-	if cfg.redirectURI == "" {
-		cfg.redirectURI = defaultRedirectURI
 	}
 	if cfg.stdioCommand == "" {
 		cfg.stdioCommand = "npx"
@@ -96,6 +96,9 @@ func run(ctx context.Context, cfg runConfig) error {
 			return fmt.Errorf("failed to create stdio client: %w", err)
 		}
 	case "oauth":
+		if _, err := validateLoopbackRedirectURI(cfg.redirectURI); err != nil {
+			return err
+		}
 		oauthConfig := client.OAuthConfig{
 			RedirectURI: cfg.redirectURI,
 			Scopes:      []string{"read:memory"},
@@ -233,15 +236,16 @@ func authorizeOAuth(parentCtx context.Context, authErr error, redirectURI string
 	authCtx, cancel := context.WithTimeout(parentCtx, timeout)
 	defer cancel()
 
+	redirectURL, err := validateLoopbackRedirectURI(redirectURI)
+	if err != nil {
+		return err
+	}
+
 	oauthHandler := client.GetOAuthHandler(authErr)
 	if oauthHandler == nil {
 		return errors.New("missing OAuth handler in authorization error")
 	}
 
-	redirectURL, err := url.Parse(redirectURI)
-	if err != nil {
-		return fmt.Errorf("invalid redirect URI: %w", err)
-	}
 	callbackPath := redirectURL.Path
 	if callbackPath == "" {
 		callbackPath = "/"
@@ -370,6 +374,52 @@ func authorizeOAuth(parentCtx context.Context, authErr error, redirectURI string
 	}
 
 	return nil
+}
+
+func validateLoopbackRedirectURI(rawURI string) (*url.URL, error) {
+	if rawURI == "" || strings.IndexFunc(rawURI, unicode.IsSpace) != -1 {
+		return nil, fmt.Errorf("invalid redirect URI %q: must be an HTTP loopback IP literal with an explicit port", rawURI)
+	}
+
+	u, err := url.Parse(rawURI)
+	if err != nil {
+		return nil, fmt.Errorf("invalid redirect URI %q: %w", rawURI, err)
+	}
+	if u.Scheme != "http" {
+		return nil, fmt.Errorf("invalid redirect URI %q: scheme must be http", rawURI)
+	}
+	if u.Opaque != "" || u.Host == "" {
+		return nil, fmt.Errorf("invalid redirect URI %q: host and explicit port are required", rawURI)
+	}
+	if u.User != nil {
+		return nil, fmt.Errorf("invalid redirect URI %q: userinfo is not allowed", rawURI)
+	}
+	if u.RawQuery != "" || u.ForceQuery {
+		return nil, fmt.Errorf("invalid redirect URI %q: query string is not allowed", rawURI)
+	}
+	if u.Fragment != "" || strings.Contains(rawURI, "#") {
+		return nil, fmt.Errorf("invalid redirect URI %q: fragment is not allowed", rawURI)
+	}
+
+	host, portStr, err := net.SplitHostPort(u.Host)
+	if err != nil || host == "" || portStr == "" {
+		return nil, fmt.Errorf("invalid redirect URI %q: must include a loopback IP literal and explicit port", rawURI)
+	}
+
+	addr, err := netip.ParseAddr(host)
+	if err != nil || addr.Zone() != "" || addr.Is4In6() || !addr.IsLoopback() {
+		return nil, fmt.Errorf("invalid redirect URI %q: host %q must be a loopback IP literal (such as 127.0.0.1 or [::1])", rawURI, host)
+	}
+	if addr.Is4() && strings.HasPrefix(u.Host, "[") {
+		return nil, fmt.Errorf("invalid redirect URI %q: IPv4 loopback address must not be bracketed", rawURI)
+	}
+
+	port, err := strconv.ParseUint(portStr, 10, 16)
+	if err != nil || port == 0 || strconv.FormatUint(port, 10) != portStr {
+		return nil, fmt.Errorf("invalid redirect URI %q: port %q must be a valid explicit TCP port (1-65535)", rawURI, portStr)
+	}
+
+	return u, nil
 }
 
 func openBrowser(targetURL string) {

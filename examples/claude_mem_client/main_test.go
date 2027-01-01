@@ -286,6 +286,178 @@ func allocateLoopbackRedirectURI(t *testing.T) string {
 	return "http://" + addr + "/oauth/callback"
 }
 
+func TestValidateLoopbackRedirectURI(t *testing.T) {
+	tests := []struct {
+		name     string
+		uri      string
+		wantErr  bool
+		wantHost string
+		wantPath string
+	}{
+		{
+			name:     "default ipv4 loopback callback",
+			uri:      defaultRedirectURI,
+			wantHost: "127.0.0.1:8085",
+			wantPath: "/oauth/callback",
+		},
+		{
+			name:     "other ipv4 loopback address",
+			uri:      "http://127.0.0.2:9000/callback",
+			wantHost: "127.0.0.2:9000",
+			wantPath: "/callback",
+		},
+		{
+			name:     "ipv4 loopback root path",
+			uri:      "http://127.0.0.1:8085/",
+			wantHost: "127.0.0.1:8085",
+			wantPath: "/",
+		},
+		{
+			name:     "ipv4 loopback empty path",
+			uri:      "http://127.0.0.1:8085",
+			wantHost: "127.0.0.1:8085",
+			wantPath: "",
+		},
+		{
+			name:     "ipv6 loopback with explicit port",
+			uri:      "http://[::1]:8085/oauth/callback",
+			wantHost: "[::1]:8085",
+			wantPath: "/oauth/callback",
+		},
+		{
+			name:     "uppercase http scheme",
+			uri:      "HTTP://127.0.0.1:8085/oauth/callback",
+			wantHost: "127.0.0.1:8085",
+			wantPath: "/oauth/callback",
+		},
+		{name: "empty", uri: "", wantErr: true},
+		{name: "whitespace only", uri: "   ", wantErr: true},
+		{name: "leading whitespace", uri: " http://127.0.0.1:8085/oauth/callback", wantErr: true},
+		{name: "internal whitespace", uri: "http://127.0.0.1:8085/oauth callback", wantErr: true},
+		{name: "relative path only", uri: "/oauth/callback", wantErr: true},
+		{name: "missing scheme", uri: "127.0.0.1:8085/oauth/callback", wantErr: true},
+		{name: "scheme-relative", uri: "//127.0.0.1:8085/oauth/callback", wantErr: true},
+		{name: "opaque http uri", uri: "http:127.0.0.1:8085/oauth/callback", wantErr: true},
+		{name: "missing host and port", uri: "http:///oauth/callback", wantErr: true},
+		{name: "missing host with port", uri: "http://:8085/oauth/callback", wantErr: true},
+		{name: "https scheme on loopback", uri: "https://127.0.0.1:8085/oauth/callback", wantErr: true},
+		{name: "non-http scheme", uri: "ftp://127.0.0.1:8085/oauth/callback", wantErr: true},
+		{name: "localhost hostname instead of ip literal", uri: "http://localhost:8085/oauth/callback", wantErr: true},
+		{name: "external hostname", uri: "http://example.com:8085/oauth/callback", wantErr: true},
+		{name: "ipv4 wildcard address", uri: "http://0.0.0.0:8085/oauth/callback", wantErr: true},
+		{name: "ipv6 wildcard address", uri: "http://[::]:8085/oauth/callback", wantErr: true},
+		{name: "non-loopback lan ipv4", uri: "http://192.168.1.10:8085/oauth/callback", wantErr: true},
+		{name: "non-loopback public ipv4", uri: "http://8.8.8.8:8085/oauth/callback", wantErr: true},
+		{name: "non-loopback ipv6", uri: "http://[2001:db8::1]:8085/oauth/callback", wantErr: true},
+		{name: "ipv4-mapped ipv6 loopback", uri: "http://[::ffff:127.0.0.1]:8085/oauth/callback", wantErr: true},
+		{name: "ipv6 loopback with zone", uri: "http://[::1%25lo0]:8085/oauth/callback", wantErr: true},
+		{name: "bracketed ipv4 literal", uri: "http://[127.0.0.1]:8085/oauth/callback", wantErr: true},
+		{name: "ipv4 missing port", uri: "http://127.0.0.1/oauth/callback", wantErr: true},
+		{name: "ipv4 empty port", uri: "http://127.0.0.1:/oauth/callback", wantErr: true},
+		{name: "ipv6 missing port", uri: "http://[::1]/oauth/callback", wantErr: true},
+		{name: "ipv6 empty port", uri: "http://[::1]:/oauth/callback", wantErr: true},
+		{name: "port zero", uri: "http://127.0.0.1:0/oauth/callback", wantErr: true},
+		{name: "leading zero port", uri: "http://127.0.0.1:08085/oauth/callback", wantErr: true},
+		{name: "port out of range", uri: "http://127.0.0.1:65536/oauth/callback", wantErr: true},
+		{name: "non-numeric port", uri: "http://127.0.0.1:http/oauth/callback", wantErr: true},
+		{name: "userinfo present", uri: "http://user@127.0.0.1:8085/oauth/callback", wantErr: true},
+		{name: "query string present", uri: "http://127.0.0.1:8085/oauth/callback?foo=bar", wantErr: true},
+		{name: "bare query marker", uri: "http://127.0.0.1:8085/oauth/callback?", wantErr: true},
+		{name: "fragment present", uri: "http://127.0.0.1:8085/oauth/callback#frag", wantErr: true},
+		{name: "bare fragment marker", uri: "http://127.0.0.1:8085/oauth/callback#", wantErr: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			u, err := validateLoopbackRedirectURI(tc.uri)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("validateLoopbackRedirectURI(%q) succeeded (%v), want error", tc.uri, u)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("validateLoopbackRedirectURI(%q) returned unexpected error: %v", tc.uri, err)
+			}
+			if u.Host != tc.wantHost {
+				t.Errorf("host = %q, want %q", u.Host, tc.wantHost)
+			}
+			if u.Path != tc.wantPath {
+				t.Errorf("path = %q, want %q", u.Path, tc.wantPath)
+			}
+		})
+	}
+}
+
+func TestRunOAuthRejectsInvalidRedirectURIBeforeRegistration(t *testing.T) {
+	invalidURIs := []struct {
+		name string
+		uri  string
+	}{
+		{name: "empty", uri: ""},
+		{name: "localhost hostname", uri: "http://localhost:8085/oauth/callback"},
+		{name: "wildcard address", uri: "http://0.0.0.0:8085/oauth/callback"},
+		{name: "non-loopback lan ip", uri: "http://192.168.1.10:8085/oauth/callback"},
+		{name: "https scheme", uri: "https://127.0.0.1:8085/oauth/callback"},
+		{name: "missing port", uri: "http://127.0.0.1/oauth/callback"},
+		{name: "port zero", uri: "http://127.0.0.1:0/oauth/callback"},
+	}
+
+	for _, tc := range invalidURIs {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := newMockClaudeMemOAuthServer(t, mockOAuthOptions{})
+			browserOpened := false
+			var out bytes.Buffer
+
+			err := run(t.Context(), runConfig{
+				mode:         "oauth",
+				redirectURI:  tc.uri,
+				remoteURL:    mock.server.URL + "/api/mcp",
+				oauthTimeout: 5 * time.Second,
+				callTimeout:  5 * time.Second,
+				out:          &out,
+				openBrowser: func(string) {
+					browserOpened = true
+				},
+			})
+			if err == nil {
+				t.Fatalf("run(oauth, redirectURI=%q) succeeded, want validation error", tc.uri)
+			}
+			if !strings.Contains(err.Error(), "invalid redirect URI") {
+				t.Errorf("expected invalid redirect URI error, got: %v", err)
+			}
+			if browserOpened {
+				t.Errorf("expected browser not to open for invalid redirect URI %q", tc.uri)
+			}
+
+			mock.mu.Lock()
+			prmCount := mock.prmRequests
+			asMetaCount := mock.asMetadataRequests
+			dcrCount := mock.dcrRequests
+			authCount := mock.authorizeRequests
+			unauthCount := mock.unauthorizedRequests
+			mock.mu.Unlock()
+			if prmCount != 0 || asMetaCount != 0 || dcrCount != 0 || authCount != 0 || unauthCount != 0 {
+				t.Errorf(
+					"expected zero server requests before redirect URI validation fails, got prm=%d asMeta=%d dcr=%d auth=%d unauth=%d",
+					prmCount, asMetaCount, dcrCount, authCount, unauthCount,
+				)
+			}
+		})
+	}
+
+	t.Run("authorizeOAuth validates before listening or registering", func(t *testing.T) {
+		var out bytes.Buffer
+		err := authorizeOAuth(t.Context(), errors.New("unused"), "http://0.0.0.0:8085/oauth/callback", time.Second, func(string) {}, &out)
+		if err == nil {
+			t.Fatalf("expected error from authorizeOAuth for non-loopback redirect URI, got nil")
+		}
+		if !strings.Contains(err.Error(), "invalid redirect URI") {
+			t.Errorf("expected invalid redirect URI error, got: %v", err)
+		}
+	})
+}
+
 func TestRunOAuthFlow(t *testing.T) {
 	mock := newMockClaudeMemOAuthServer(t, mockOAuthOptions{})
 	redirectURI := allocateLoopbackRedirectURI(t)
