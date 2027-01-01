@@ -177,7 +177,34 @@ func TestNewReadResourceResult(t *testing.T) {
 	require.Len(t, result.Contents, 1)
 	textContents, ok := result.Contents[0].(TextResourceContents)
 	require.True(t, ok)
+	assert.Empty(t, textContents.URI)
 	assert.Equal(t, text, textContents.Text)
+}
+
+func TestNewReadResourceResultRoundTrip(t *testing.T) {
+	const uri = "file:///notes.txt"
+	tests := []struct {
+		name string
+		text string
+	}{
+		{"text", "hello"},
+		{"empty text", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			payload, err := json.Marshal(NewReadResourceResultWithURI(uri, tt.text))
+			require.NoError(t, err)
+
+			raw := json.RawMessage(payload)
+			parsed, err := ParseReadResourceResult(&raw)
+			require.NoError(t, err)
+			require.Len(t, parsed.Contents, 1)
+			content, ok := AsTextResourceContents(parsed.Contents[0])
+			require.True(t, ok)
+			assert.Equal(t, tt.text, content.Text)
+			assert.Equal(t, uri, content.URI)
+		})
+	}
 }
 
 func TestNewListPromptsResult(t *testing.T) {

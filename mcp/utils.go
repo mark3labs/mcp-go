@@ -510,6 +510,19 @@ func NewReadResourceResult(text string) *ReadResourceResult {
 	}
 }
 
+// NewReadResourceResultWithURI creates a text result for the given resource URI.
+// Resource handlers should pass request.Params.URI to preserve the URI across reads.
+func NewReadResourceResultWithURI(uri, text string) *ReadResourceResult {
+	return &ReadResourceResult{
+		Contents: []ResourceContents{
+			TextResourceContents{
+				URI:  uri,
+				Text: text,
+			},
+		},
+	}
+}
+
 // NewListPromptsResult creates a new ListPromptsResult
 func NewListPromptsResult(
 	prompts []Prompt,

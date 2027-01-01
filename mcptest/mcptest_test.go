@@ -13,6 +13,7 @@ import (
 	"github.com/mark3labs/mcp-go/mcptest"
 	"github.com/mark3labs/mcp-go/server"
 	"github.com/mark3labs/mcp-go/server/servertest"
+	"github.com/stretchr/testify/require"
 )
 
 func TestServerWithTool(t *testing.T) {
@@ -278,6 +279,30 @@ func TestServerWithResource(t *testing.T) {
 	want := "This is a test resource content."
 	if textContent.Text != want {
 		t.Errorf("Got %q, want %q", textContent.Text, want)
+	}
+}
+
+func TestRepeatedReadsPreserveResourceURI(t *testing.T) {
+	const uri = "file:///notes.txt"
+	ctx := t.Context()
+	srv := mcptest.NewUnstartedServer(t)
+	defer srv.Close()
+
+	handler := func(_ context.Context, req mcp.ReadResourceRequest) ([]mcp.ResourceContents, error) {
+		return mcp.NewReadResourceResultWithURI(req.Params.URI, "hello").Contents, nil
+	}
+	srv.AddResource(mcp.NewResource(uri, "notes"), handler)
+	require.NoError(t, srv.Start(ctx))
+
+	var req mcp.ReadResourceRequest
+	req.Params.URI = uri
+	for range 2 {
+		result, err := srv.Client().ReadResource(ctx, req)
+		require.NoError(t, err)
+		require.Len(t, result.Contents, 1)
+		content, ok := mcp.AsTextResourceContents(result.Contents[0])
+		require.True(t, ok)
+		require.Equal(t, uri, content.URI)
 	}
 }
 
