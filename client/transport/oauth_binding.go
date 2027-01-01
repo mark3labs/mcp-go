@@ -137,22 +137,39 @@ func (h *OAuthHandler) checkKnownTokenIssuer(token *Token) error {
 	return nil
 }
 
-// issuerCurrent reports whether issuer is still the authorization server found
+// beginTokenSave reports whether issuer is still the authorization server found
 // last. Unlike metadataCurrent, it holds while a reset, such as the one after a
-// 401 response, awaits the next discovery. The caller holds credentialsMu, so
-// that no discovery publishes another issuer before the caller is done.
-func (h *OAuthHandler) issuerCurrent(issuer string) bool {
+// 401 response, awaits the next discovery. If it reports true, no discovery
+// publishes another issuer until the caller, which holds credentialsMu, calls
+// endTokenSave.
+func (h *OAuthHandler) beginTokenSave(issuer string) bool {
 	h.metadataMu.Lock()
 	defer h.metadataMu.Unlock()
-	return h.knownIssuer == issuer
+	if h.knownIssuer != issuer {
+		return false
+	}
+	h.savingToken = true
+	return true
+}
+
+// endTokenSave publishes the discoveries held during the save.
+func (h *OAuthHandler) endTokenSave() {
+	h.metadataMu.Lock()
+	defer h.metadataMu.Unlock()
+	h.savingToken = false
+	for _, finish := range h.heldDiscoveries {
+		finish()
+	}
+	h.heldDiscoveries = nil
 }
 
 func (h *OAuthHandler) saveBoundToken(ctx context.Context, metadata *AuthServerMetadata, credentials credentialSnapshot, token *Token) error {
 	h.credentialsMu.Lock()
 	defer h.credentialsMu.Unlock()
-	if h.credentialsVersion != credentials.version || !h.issuerCurrent(metadata.Issuer) {
+	if h.credentialsVersion != credentials.version || !h.beginTokenSave(metadata.Issuer) {
 		return serverChanged()
 	}
+	defer h.endTokenSave()
 	// After a reset, a token saved meanwhile, such as that of a new login, wins.
 	if h.tokenVersion != credentials.tokenVersion && !h.metadataCurrent(metadata) {
 		return serverChanged()

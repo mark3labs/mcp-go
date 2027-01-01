@@ -3,11 +3,10 @@ package transport
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"runtime"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -228,20 +227,6 @@ func (s *gatedTokenStore) SaveToken(ctx context.Context, token *Token) error {
 	return s.MemoryTokenStore.SaveToken(ctx, token)
 }
 
-// discoveryAwaitsLock reports whether a finished discovery is blocked on a
-// mutex before it publishes its result.
-func discoveryAwaitsLock() bool {
-	stacks := make([]byte, 1<<20)
-	stacks = stacks[:runtime.Stack(stacks, true)]
-	for goroutine := range strings.SplitSeq(string(stacks), "\n\n") {
-		header, _, _ := strings.Cut(goroutine, "\n")
-		if strings.Contains(header, "[sync.Mutex.Lock") && strings.Contains(goroutine, "runMetadataDiscovery.func") {
-			return true
-		}
-	}
-	return false
-}
-
 // TestOAuth_DiscoveryDoesNotOvertakeTokenSave covers a discovery that finds a
 // new authorization server after saveBoundToken has checked the issuer and
 // before the token is stored. The stale token must not replace one that another
@@ -288,10 +273,11 @@ func TestOAuth_DiscoveryDoesNotOvertakeTokenSave(t *testing.T) {
 		}
 		published <- err
 	}()
-	for len(published) == 0 && !discoveryAwaitsLock() {
-		require.NoError(t, ctx.Err(), "discovery did not finish")
-		runtime.Gosched()
-	}
+	// Another user of the store must not learn of the new server yet, or it
+	// could save a token that the stale one then replaces.
+	_, err := h.GetServerMetadata(ctx)
+	assert.ErrorIs(t, err, ErrAuthorizationServerChanged)
+	assert.Empty(t, published, "discovery published another issuer during the save")
 	releaseSave()
 
 	require.NoError(t, <-refreshed)
@@ -300,4 +286,168 @@ func TestOAuth_DiscoveryDoesNotOvertakeTokenSave(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "current", token.AccessToken)
 	assert.Equal(t, b.URL, token.Issuer)
+}
+
+// lookupTokenStore runs lookup in SaveToken, before the token is stored.
+type lookupTokenStore struct {
+	*MemoryTokenStore
+	lookup func(ctx context.Context) error
+}
+
+func (s *lookupTokenStore) SaveToken(ctx context.Context, token *Token) error {
+	if err := s.lookup(ctx); err != nil {
+		return err
+	}
+	return s.MemoryTokenStore.SaveToken(ctx, token)
+}
+
+// TestOAuth_TokenStoreLooksUpMetadataAfterReset covers a store that calls
+// GetServerMetadata from SaveToken when discovery was reset during the token
+// request. The store and the discovery must not wait for each other.
+func TestOAuth_TokenStoreLooksUpMetadataAfterReset(t *testing.T) {
+	direct := func(ctx context.Context, h *OAuthHandler) error {
+		_, err := h.GetServerMetadata(ctx)
+		return err
+	}
+	tests := []struct {
+		name    string
+		lookup  func(ctx context.Context, h *OAuthHandler) error
+		migrate bool // the resource names another authorization server
+		fail    bool // the next discovery fails
+		running bool // another caller started the discovery
+		wantErr error
+	}{
+		{name: "same server", lookup: direct},
+		{name: "discovery already running", lookup: direct, running: true},
+		{name: "context without deadline", lookup: func(_ context.Context, h *OAuthHandler) error {
+			return direct(context.WithoutCancel(t.Context()), h)
+		}},
+		{name: "another goroutine", lookup: func(ctx context.Context, h *OAuthHandler) error {
+			done := make(chan error, 1)
+			go func() { done <- direct(ctx, h) }()
+			return <-done
+		}},
+		{name: "twice", lookup: func(ctx context.Context, h *OAuthHandler) error {
+			return errors.Join(direct(ctx, h), direct(ctx, h))
+		}},
+		{name: "failing discovery", lookup: func(ctx context.Context, h *OAuthHandler) error {
+			if direct(ctx, h) == nil {
+				return errors.New("discovery did not fail")
+			}
+			return nil
+		}, fail: true},
+		{name: "changed server", lookup: direct, migrate: true, wantErr: ErrAuthorizationServerChanged},
+		{name: "changed server, discovery already running", lookup: direct, migrate: true, running: true, wantErr: ErrAuthorizationServerChanged},
+		{name: "changed server, lookup twice", lookup: func(ctx context.Context, h *OAuthHandler) error {
+			return errors.Join(direct(ctx, h), direct(ctx, h))
+		}, migrate: true, wantErr: ErrAuthorizationServerChanged},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			a, b := newBindingServer(t, "a", ""), newBindingServer(t, "b", "")
+			prm, migrate := bindingResource(t, a, b)
+			store := &lookupTokenStore{MemoryTokenStore: NewMemoryTokenStore()}
+			require.NoError(t, store.MemoryTokenStore.SaveToken(t.Context(), &Token{Issuer: a.URL, RefreshToken: "old"}))
+			h := NewOAuthHandler(OAuthConfig{
+				ClientID: "client", RedirectURI: prm + "/callback", ProtectedResourceMetadataURL: prm, TokenStore: store,
+			})
+			others := make(chan error, 1)
+			store.lookup = func(ctx context.Context) error { return tt.lookup(ctx, h) }
+
+			metadata, err := h.getServerMetadata(t.Context())
+			require.NoError(t, err)
+			credentials, err := h.boundCredentials(metadata)
+			require.NoError(t, err)
+			next := prm
+			if tt.fail {
+				next = a.URL + "/missing"
+			}
+			if tt.migrate {
+				migrate()
+			}
+			h.SetProtectedResourceMetadataURL(next)
+			if tt.running {
+				lookup := store.lookup
+				store.lookup = func(ctx context.Context) error {
+					go func() { _, err := h.getServerMetadata(t.Context()); others <- err }()
+					assert.Eventually(t, func() bool {
+						h.metadataMu.Lock()
+						defer h.metadataMu.Unlock()
+						return h.metadataFlight != nil || h.serverMetadata != nil
+					}, time.Second, time.Millisecond)
+					return lookup(ctx)
+				}
+			}
+
+			saved := make(chan error, 1)
+			go func() {
+				saved <- h.saveBoundToken(t.Context(), metadata, credentials, &Token{AccessToken: "new"})
+			}()
+			select {
+			case err = <-saved:
+			case <-time.After(3 * time.Second):
+				t.Fatal("SaveToken and discovery wait for each other")
+			}
+			require.ErrorIs(t, err, tt.wantErr)
+			if tt.running {
+				require.NoError(t, <-others)
+			}
+
+			token, err := store.GetToken(t.Context())
+			require.NoError(t, err)
+			if tt.wantErr != nil {
+				assert.Equal(t, "old", token.RefreshToken, "the stale token was stored")
+			} else {
+				assert.Equal(t, "new", token.AccessToken)
+			}
+			if !tt.fail {
+				metadata, err = h.GetServerMetadata(t.Context())
+				require.NoError(t, err)
+				assert.Equal(t, tt.migrate, metadata.Issuer == b.URL)
+			}
+		})
+	}
+}
+
+// TestOAuth_TokenStoreLooksUpMetadataInConcurrentSaves covers two saves and a
+// reset at once, with a store that calls GetServerMetadata in each save.
+func TestOAuth_TokenStoreLooksUpMetadataInConcurrentSaves(t *testing.T) {
+	a, b := newBindingServer(t, "a", ""), newBindingServer(t, "b", "")
+	prm, migrate := bindingResource(t, a, b)
+	store := &lookupTokenStore{MemoryTokenStore: NewMemoryTokenStore()}
+	h := NewOAuthHandler(OAuthConfig{
+		ClientID: "client", RedirectURI: prm + "/callback", ProtectedResourceMetadataURL: prm, TokenStore: store,
+	})
+	metadata, err := h.getServerMetadata(t.Context())
+	require.NoError(t, err)
+	credentials, err := h.boundCredentials(metadata)
+	require.NoError(t, err)
+
+	var resets sync.WaitGroup
+	store.lookup = func(ctx context.Context) error {
+		// This reset waits for the save to end.
+		resets.Go(func() { h.SetProtectedResourceMetadataURL(prm) })
+		_, err := h.GetServerMetadata(ctx)
+		return err
+	}
+	migrate()
+	h.SetProtectedResourceMetadataURL(prm)
+	saves := make(chan error, 2)
+	for range 2 {
+		go func() { saves <- h.saveBoundToken(t.Context(), metadata, credentials, &Token{AccessToken: "stale"}) }()
+	}
+	for range 2 {
+		select {
+		case err := <-saves:
+			require.ErrorIs(t, err, ErrAuthorizationServerChanged)
+		case <-time.After(3 * time.Second):
+			t.Fatal("SaveToken and discovery wait for each other")
+		}
+	}
+	resets.Wait()
+	_, err = store.GetToken(t.Context())
+	require.ErrorIs(t, err, ErrNoToken, "a stale token was stored")
+	current, err := h.getServerMetadata(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, b.URL, current.Issuer)
 }

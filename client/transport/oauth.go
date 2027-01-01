@@ -106,8 +106,10 @@ type TokenStore interface {
 	// SaveToken saves a token.
 	// Returns context.Canceled or context.DeadlineExceeded if ctx is cancelled.
 	// Returns other errors for operational failures (I/O, database, etc.).
-	// It must not call back into the OAuthHandler, which holds a lock while
-	// it saves a token.
+	// It may call OAuthHandler.GetServerMetadata, which returns
+	// ErrAuthorizationServerChanged if the authorization server has changed
+	// and the token is out of date. Methods of the OAuthHandler that use the
+	// client credentials wait for SaveToken, so it must not wait for them.
 	SaveToken(ctx context.Context, token *Token) error
 }
 
@@ -346,7 +348,10 @@ func (t AuthorizationTransaction) GoString() string {
 }
 
 type metadataDiscoveryFlight struct {
-	done       chan struct{}
+	done chan struct{}
+	// held is closed when the discovery found another issuer during a token
+	// save, whose end publishes it.
+	held       chan struct{}
 	gen        uint64
 	waiters    int
 	cancel     context.CancelFunc
@@ -370,13 +375,17 @@ type OAuthHandler struct {
 	baseURL        string
 	// metadataMu protects baseURL, serverMetadata, metadataFetchErr,
 	// metadataGen, metadataFlight, config.ProtectedResourceMetadataURL,
-	// knownIssuer, and resourceURL.
+	// knownIssuer, savingToken, heldDiscoveries, and resourceURL.
 	// It MUST NOT be held across HTTP I/O — see getServerMetadata for the
 	// snapshot/publish discipline that keeps network round trips out of
 	// the critical section (#871).
 	metadataMu  sync.Mutex
 	knownIssuer string // last successfully discovered issuer; retained across resets
-	resourceURL string // RFC 8707 resource indicator; set from protected resource metadata
+	// savingToken is set while saveBoundToken stores a token. knownIssuer must
+	// not change meanwhile, so heldDiscoveries publish once it is done.
+	savingToken     bool
+	heldDiscoveries []func()
+	resourceURL     string // RFC 8707 resource indicator; set from protected resource metadata
 
 	// registeredAuthMethod is the token_endpoint_auth_method the
 	// authorization server registered for the client during dynamic client
@@ -384,9 +393,9 @@ type OAuthHandler struct {
 	registeredAuthMethod string
 	assertedIssuer       string // immutable application assertion for raw refresh tokens
 	// credentialsMu protects mutable credentials, binding, registration flights and
-	// publication of tokens and discovery results. Lock order is credentialsMu
-	// then metadataMu; neither is held during HTTP I/O. Publication may hold
-	// credentialsMu during TokenStore I/O.
+	// publication. Lock order is credentialsMu then metadataMu; neither is held
+	// during HTTP I/O. Publication may hold credentialsMu during TokenStore I/O.
+	// Discovery must not need it, as a TokenStore may wait for discovery.
 	credentialsMu      sync.Mutex
 	credentialsVersion uint64
 	tokenVersion       uint64 // increments whenever saveBoundToken saves a token
@@ -892,9 +901,17 @@ type metadataDiscoveryResult struct {
 // honors its own ctx cancellation. The underlying discovery is cancelled when
 // the last waiter leaves or when SetProtectedResourceMetadataURL invalidates
 // the current generation. metadataMu is taken only to snapshot configuration
-// inputs before the fetch and, after credentialsMu, to publish the result
-// afterwards; neither is held while HTTP requests are in flight (#871).
+// inputs before the fetch and to publish the result afterwards; it is
+// intentionally NOT held while HTTP requests are in flight (#871).
 func (h *OAuthHandler) getServerMetadata(ctx context.Context) (*AuthServerMetadata, error) {
+	return h.awaitServerMetadata(ctx, true)
+}
+
+// awaitServerMetadata implements getServerMetadata. A discovery that found
+// another issuer is published only after a token save in progress. With
+// awaitSave false, the call then returns ErrAuthorizationServerChanged instead
+// of waiting, since the TokenStore may be the caller.
+func (h *OAuthHandler) awaitServerMetadata(ctx context.Context, awaitSave bool) (*AuthServerMetadata, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -910,6 +927,7 @@ func (h *OAuthHandler) getServerMetadata(ctx context.Context) (*AuthServerMetada
 		fetchCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 		flight = &metadataDiscoveryFlight{
 			done:   make(chan struct{}),
+			held:   make(chan struct{}),
 			gen:    h.metadataGen,
 			cancel: cancel,
 		}
@@ -919,7 +937,18 @@ func (h *OAuthHandler) getServerMetadata(ctx context.Context) (*AuthServerMetada
 	flight.waiters++
 	h.metadataMu.Unlock()
 
+	var held <-chan struct{}
+	if !awaitSave {
+		held = flight.held
+	}
 	select {
+	case <-held:
+		select {
+		case <-flight.done:
+		default:
+			// Stay counted as a waiter, so that the result is published.
+			return nil, serverChanged()
+		}
 	case <-ctx.Done():
 		h.metadataMu.Lock()
 		flight.waiters--
@@ -966,28 +995,40 @@ func (h *OAuthHandler) runMetadataDiscovery(ctx context.Context, flight *metadat
 			fetchErr = errors.New("authorization server metadata discovery exited unexpectedly")
 		}
 
-		// saveBoundToken holds credentialsMu from its issuer check until the
-		// token is saved. The issuer must not change in between.
-		h.credentialsMu.Lock()
-		defer h.credentialsMu.Unlock()
 		h.metadataMu.Lock()
-		active := h.metadataFlight == flight
-		if active {
-			h.metadataFlight = nil
+		defer h.metadataMu.Unlock()
+		finish := func() { h.finishMetadataDiscoveryLocked(result, fetchErr, flight) }
+		if h.savingToken && result.metadata != nil && result.metadata.Issuer != h.knownIssuer {
+			h.heldDiscoveries = append(h.heldDiscoveries, finish)
+			close(flight.held)
+			return
 		}
-		if !flight.panicked {
-			if active && h.metadataGen == flight.gen {
-				h.publishMetadataDiscoveryLocked(result, fetchErr, flight)
-			} else {
-				flight.err = errors.New("authorization server metadata unavailable")
-			}
-		}
-		h.metadataMu.Unlock()
-		close(flight.done)
+		finish()
 	}()
 
 	result, fetchErr = h.fetchServerMetadata(ctx)
 	completed = true
+}
+
+// finishMetadataDiscoveryLocked publishes the outcome of flight, unless it is
+// out of date, and releases its waiters. It is called with metadataMu held.
+func (h *OAuthHandler) finishMetadataDiscoveryLocked(
+	result metadataDiscoveryResult,
+	err error,
+	flight *metadataDiscoveryFlight,
+) {
+	active := h.metadataFlight == flight
+	if active {
+		h.metadataFlight = nil
+	}
+	if !flight.panicked {
+		if active && h.metadataGen == flight.gen {
+			h.publishMetadataDiscoveryLocked(result, err, flight)
+		} else {
+			flight.err = errors.New("authorization server metadata unavailable")
+		}
+	}
+	close(flight.done)
 }
 
 func (h *OAuthHandler) publishMetadataDiscoveryLocked(
@@ -1034,7 +1075,7 @@ func (h *OAuthHandler) publishMetadataDiscoveryLocked(
 // by the mutex are not blocked on network I/O. Configuration inputs are
 // snapshotted under the lock before the first request is issued; the
 // caller (getServerMetadata) is responsible for publishing the returned
-// result back into the handler under credentialsMu and metadataMu.
+// result back into the handler under metadataMu.
 func (h *OAuthHandler) fetchServerMetadata(ctx context.Context) (metadataDiscoveryResult, error) {
 	// Snapshot config and base URL under the lock; release before any HTTP I/O.
 	h.metadataMu.Lock()
@@ -1528,9 +1569,12 @@ func (h *OAuthHandler) extractBaseURL() (string, error) {
 	return baseURL, nil
 }
 
-// GetServerMetadata is a public wrapper for getServerMetadata
+// GetServerMetadata returns the metadata of the authorization server,
+// discovering it if necessary. A TokenStore may call it from SaveToken: if
+// discovery finds another authorization server while a token is being saved,
+// it returns ErrAuthorizationServerChanged rather than wait for the save.
 func (h *OAuthHandler) GetServerMetadata(ctx context.Context) (*AuthServerMetadata, error) {
-	return h.getServerMetadata(ctx)
+	return h.awaitServerMetadata(ctx, false)
 }
 
 // getDefaultEndpoints returns default OAuth endpoints based on the base URL
