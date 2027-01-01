@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"runtime"
+	"slices"
 	"testing"
 	"time"
 
@@ -200,7 +201,12 @@ func TestStreamableHTTPServer_GETDisconnectKeepsRequestSentOnPOST(t *testing.T) 
 					result <- err
 					return mcp.NewToolResultText("done"), nil
 				})
-				srv := NewStreamableHTTPServer(mcpServer, tt.opts...)
+				opts := slices.Clone(tt.opts)
+				if end == "delete" {
+					// The default session manager refuses DELETE with 405.
+					opts = append(opts, WithStateful(true))
+				}
+				srv := NewStreamableHTTPServer(mcpServer, opts...)
 				testServer := httptest.NewServer(srv)
 				defer testServer.Close()
 				defer testServer.CloseClientConnections()
