@@ -589,6 +589,37 @@ func TestSchemaFor_NonStringMapKeysEndlessValues(t *testing.T) {
 		Kind string    `json:"kind" jsonschema:"enum=a"`
 		Self selfSlice `json:"self"`
 	}
+	type taggedCycle struct {
+		Kind  string      `json:"kind" jsonschema:"enum=a"`
+		Queue queueEntry  `json:"queue"`
+		Self  selfPointer `json:"self"`
+	}
+	type cycleFirst struct {
+		Next *cycleFirst `json:"next,omitempty"`
+		Self selfPointer `json:"self,omitempty"`
+	}
+	type cycleLast struct {
+		Self selfPointer `json:"self,omitempty"`
+		Next *cycleLast  `json:"next,omitempty"`
+	}
+	type Embedded struct{ Self selfPointer }
+	type shadowed struct {
+		Embedded
+		Self string
+	}
+	type named struct {
+		Embedded `json:"embedded"`
+		Self     string
+	}
+	type Lower struct {
+		Self selfPointer `json:"self"`
+	}
+	type Upper struct{ Self string }
+	// Go promotes neither Self field, but JSON selects both.
+	type ambiguous struct {
+		Lower
+		Upper
+	}
 
 	const leftOut = `{"type": "object", "properties": {}, "additionalProperties": false}`
 	for name, tc := range map[string]struct {
@@ -604,7 +635,31 @@ func TestSchemaFor_NonStringMapKeysEndlessValues(t *testing.T) {
 		"inside a nested map": {SchemaForRaw[struct {
 			V map[string]map[int]selfPointer
 		}], leftOut},
-		"root map": {SchemaForRaw[map[int]selfPointer], `null`},
+		"root map":                     {SchemaForRaw[map[int]selfPointer], `null`},
+		"before a reported cycle":      {SchemaForRaw[struct{ V map[int]cycleLast }], leftOut},
+		"after a cycle behind a tag":   {SchemaForRaw[struct{ V map[int]taggedCycle }], leftOut},
+		"in a named embedded struct":   {SchemaForRaw[struct{ V map[int]named }], leftOut},
+		"in a field only JSON selects": {SchemaForRaw[struct{ V map[int]ambiguous }], leftOut},
+		"after a reported cycle": {SchemaForRaw[struct{ V map[int]cycleFirst }], `{
+			"type": "object",
+			"properties": {"V": {"type": ["null", "object"], "additionalProperties": true}},
+			"required": ["V"],
+			"additionalProperties": false
+		}`},
+		"in a shadowed field": {SchemaForRaw[struct{ V map[int]shadowed }], `{
+			"type": "object",
+			"properties": {"V": {
+				"type": ["null", "object"],
+				"additionalProperties": {
+					"type": "object",
+					"properties": {"Self": {"type": "string"}},
+					"required": ["Self"],
+					"additionalProperties": false
+				}
+			}},
+			"required": ["V"],
+			"additionalProperties": false
+		}`},
 		"slice in a tagged struct": {SchemaForRaw[struct{ V map[int]taggedSlice }], `{
 			"type": "object",
 			"properties": {"V": {

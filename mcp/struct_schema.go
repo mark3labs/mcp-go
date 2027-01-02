@@ -247,7 +247,7 @@ func (s *schemaFallbackState) schemaForMapValues(t reflect.Type, opts *jsonschem
 	if s.active[t] {
 		return &jsonschema.Schema{}, nil
 	}
-	if !nativeInferenceReturns(t.Elem()) {
+	if !nativeInferenceReportsCycle(t.Elem()) && !nativeInferenceReturns(t.Elem()) {
 		return nil, nil
 	}
 	s.active[t] = true
@@ -260,9 +260,63 @@ func (s *schemaFallbackState) schemaForMapValues(t reflect.Type, opts *jsonschem
 	return values, nil
 }
 
-// nativeInferenceReturns reports whether jsonschema.ForType returns for t. Its
-// cycle check covers only named types that are not pointers, so it never returns
+// nativeInferenceReportsCycle reports whether jsonschema.ForType stops at a
+// cycle error for t. It never reaches the types after that cycle, so they do
+// not matter. A rejected tag ends the search: the tag fallback that follows
+// goes on to the remaining fields.
+func nativeInferenceReportsCycle(t reflect.Type) bool {
+	reported := false
+	done := make(map[reflect.Type]bool)
+	var path []reflect.Type
+	// walk returns false where native inference stops or never returns.
+	var walk func(reflect.Type) bool
+	walk = func(t reflect.Type) bool {
+		if done[t] {
+			return true
+		}
+		if i := slices.Index(path, t); i >= 0 {
+			reported = slices.ContainsFunc(path[i:], hasNativeCycleCheck)
+			return false
+		}
+		path = append(path, t)
+		if t.Kind() == reflect.Struct {
+			for _, field := range nativeInferenceFields(t) {
+				if !walk(field.Type) || rejectsSchemaTag(field) {
+					return false
+				}
+			}
+		} else {
+			for _, next := range nativeInferenceTypes(t) {
+				if !walk(next) {
+					return false
+				}
+			}
+		}
+		path = path[:len(path)-1]
+		done[t] = true
+		return true
+	}
+	walk(t)
+	return reported
+}
+
+// hasNativeCycleCheck reports whether native inference notices that it visits t
+// again. It checks only named types that are not pointers, so it never returns
 // for a cycle without one, as in type P *P.
+func hasNativeCycleCheck(t reflect.Type) bool {
+	return t.Name() != "" && t.Kind() != reflect.Pointer
+}
+
+// rejectsSchemaTag reports whether native inference returns an error for the
+// jsonschema tag of field: an empty tag, or one that begins with "WORD=".
+func rejectsSchemaTag(field reflect.StructField) bool {
+	tag, ok := field.Tag.Lookup("jsonschema")
+	word, _, option := strings.Cut(tag, "=")
+	return ok && (tag == "" || option && !strings.ContainsAny(word, " \t\n"))
+}
+
+// nativeInferenceReturns reports whether jsonschema.ForType returns for t and
+// for every type inside it, in any order.
 func nativeInferenceReturns(t reflect.Type) bool {
 	const active, done = 1, 2
 	state := make(map[reflect.Type]int)
@@ -275,7 +329,7 @@ func nativeInferenceReturns(t reflect.Type) bool {
 		}
 		state[t] = active
 		for _, next := range nativeInferenceTypes(t) {
-			if next.Name() != "" && next.Kind() != reflect.Pointer {
+			if hasNativeCycleCheck(next) {
 				starts = append(starts, next)
 			} else if !walk(next) {
 				return false
@@ -294,7 +348,8 @@ func nativeInferenceReturns(t reflect.Type) bool {
 	return true
 }
 
-// nativeInferenceTypes returns the types inside t that native inference visits.
+// nativeInferenceTypes returns the types inside t that native inference visits,
+// either for t itself or for a field that is rebuilt because JSON selects it.
 func nativeInferenceTypes(t reflect.Type) []reflect.Type {
 	switch t.Kind() {
 	case reflect.Pointer, reflect.Array, reflect.Slice:
@@ -305,14 +360,25 @@ func nativeInferenceTypes(t reflect.Type) []reflect.Type {
 		}
 	case reflect.Struct:
 		var types []reflect.Type
-		for _, field := range reflect.VisibleFields(t) {
-			if (field.IsExported() || field.Anonymous) && !fieldJSONTagInfo(field).omit {
-				types = append(types, field.Type)
-			}
+		for _, field := range nativeInferenceFields(t) {
+			types = append(types, field.Type)
+		}
+		// A recursive embedding still returns the selected fields.
+		selected, _ := selectedJSONFields(t)
+		for _, field := range selected {
+			types = append(types, field.field.Type)
 		}
 		return types
 	}
 	return nil
+}
+
+// nativeInferenceFields returns the fields of struct type t in the order native
+// inference visits them. It skips embedded fields but not their promoted fields.
+func nativeInferenceFields(t reflect.Type) []reflect.StructField {
+	return slices.DeleteFunc(reflect.VisibleFields(t), func(field reflect.StructField) bool {
+		return field.Anonymous || fieldJSONInfo(field).omit
+	})
 }
 
 // isJSONObjectKey reports whether encoding/json can write t as an object key.
