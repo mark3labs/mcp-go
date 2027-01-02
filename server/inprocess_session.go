@@ -119,16 +119,27 @@ func (s *InProcessSession) stopForwarding() {
 	s.dropTracked(len(s.tracked))
 }
 
-// queueNotification queues the notification for session without blocking and
-// reports whether there was room.
+// queueNotification reports whether the session accepted the notification
+// without waiting for the client to read it.
 func queueNotification(ctx context.Context, session ClientSession, notification mcp.JSONRPCNotification) bool {
-	if s, ok := session.(*InProcessSession); ok {
+	switch s := session.(type) {
+	case *InProcessSession:
 		if tracker, ok := ctx.Value(notificationTrackerKey{}).(*notificationTracker); ok && tracker.session == s {
 			return s.queueTracked(tracker, notification)
 		}
+	case notificationPostSession:
+		return s.enqueueGETNotification(notification)
+	}
+	ch := session.NotificationChannel()
+	// HTTP decorators can hide notificationPostSession, even before the
+	// session is registered or when the caller replaces the POST context.
+	if ch != nil && cap(ch) == 0 {
+		if session, ok := getNotificationSessions.Load(ch); ok {
+			return session.(*streamableHttpSession).enqueueGETNotification(notification)
+		}
 	}
 	select {
-	case session.NotificationChannel() <- notification:
+	case ch <- notification:
 		return true
 	default:
 		return false
