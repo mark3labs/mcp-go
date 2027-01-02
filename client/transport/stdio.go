@@ -605,7 +605,7 @@ func (c *Stdio) readResponses(ready chan struct{}) {
 				handler := c.onNotification
 				c.notifyMu.RUnlock()
 				if handler != nil {
-					handler(notification)
+					c.handleNotification(handler, notification)
 				}
 				continue
 			}
@@ -747,6 +747,17 @@ func (c *Stdio) SendNotification(
 	return nil
 }
 
+// handleNotification calls handler, which runs on the read loop, and recovers
+// a panic in it, so that it can't end the loop or the process.
+func (c *Stdio) handleNotification(handler func(mcp.JSONRPCNotification), notification mcp.JSONRPCNotification) {
+	defer func() {
+		if r := recover(); r != nil {
+			c.logger.Error("panic in notification handler", "method", notification.Method, "panic", r)
+		}
+	}()
+	handler(notification)
+}
+
 // handleIncomingRequest processes incoming requests from the server.
 // It calls the registered request handler and sends the response back to the server.
 func (c *Stdio) handleIncomingRequest(request JSONRPCRequest) {
@@ -793,7 +804,7 @@ func (c *Stdio) handleIncomingRequest(request JSONRPCRequest) {
 			}
 		}()
 
-		response, err := handler(reqCtx, request)
+		response, err := c.callRequestHandler(reqCtx, handler, request)
 		if err != nil {
 			errorResponse := *NewJSONRPCErrorResponse(request.ID, mcp.INTERNAL_ERROR, err.Error(), nil)
 			c.sendResponse(errorResponse)
@@ -804,6 +815,18 @@ func (c *Stdio) handleIncomingRequest(request JSONRPCRequest) {
 			c.sendResponse(*response)
 		}
 	}()
+}
+
+// callRequestHandler calls handler and returns a panic in it as an error, so
+// that it can't end the process and the server still gets an answer.
+func (c *Stdio) callRequestHandler(ctx context.Context, handler RequestHandler, request JSONRPCRequest) (response *JSONRPCResponse, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			c.logger.Error("panic handling server request", "method", request.Method, "panic", r)
+			err = fmt.Errorf("internal error: panic in request handler: %v", r)
+		}
+	}()
+	return handler(ctx, request)
 }
 
 // sendResponse sends a response back to the server.
