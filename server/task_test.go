@@ -304,6 +304,44 @@ func TestMCPServer_HandleCancelTerminalTask(t *testing.T) {
 	assert.Equal(t, mcp.INVALID_PARAMS, errResp.Error.Code)
 }
 
+func TestMCPServer_TaskMethodCapabilities(t *testing.T) {
+	tests := []struct {
+		name   string
+		list   bool
+		cancel bool
+	}{
+		{name: "neither enabled"},
+		{name: "list only", list: true},
+		{name: "cancel only", cancel: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := t.Context()
+			server := NewMCPServer("test", "1.0.0", WithTaskCapabilities(tt.list, tt.cancel, true))
+			entry, err := server.createTask(ctx, "task-1", "work", nil, nil)
+			require.NoError(t, err)
+
+			list := server.HandleMessage(ctx, []byte(`{"jsonrpc":"2.0","id":1,"method":"tasks/list"}`))
+			if tt.list {
+				require.IsType(t, mcp.JSONRPCResponse{}, list)
+			} else {
+				require.IsType(t, mcp.JSONRPCError{}, list)
+				assert.Equal(t, mcp.METHOD_NOT_FOUND, list.(mcp.JSONRPCError).Error.Code)
+			}
+
+			cancel := server.HandleMessage(ctx, []byte(`{"jsonrpc":"2.0","id":2,"method":"tasks/cancel","params":{"taskId":"task-1"}}`))
+			if tt.cancel {
+				require.IsType(t, mcp.JSONRPCResponse{}, cancel)
+			} else {
+				require.IsType(t, mcp.JSONRPCError{}, cancel)
+				assert.Equal(t, mcp.METHOD_NOT_FOUND, cancel.(mcp.JSONRPCError).Error.Code)
+				assert.Equal(t, mcp.TaskStatusWorking, entry.task.Status)
+			}
+		})
+	}
+}
+
 func TestMCPServer_TaskWithoutCapabilities(t *testing.T) {
 	// Server without task capabilities
 	server := NewMCPServer("test-server", "1.0.0")

@@ -6,6 +6,7 @@ type MCPRequestType struct {
 	ResultType     string
 	HookName       string
 	Group          string
+	CapabilityFlag string // Optional boolean field within the capability group
 	GroupName      string
 	GroupHookName  string
 	UnmarshalError string
@@ -180,6 +181,7 @@ var MCPRequestTypes = []MCPRequestType{
 		ParamType:       "ListTasksRequest",
 		ResultType:      "ListTasksResult",
 		Group:           "tasks",
+		CapabilityFlag:  "list",
 		GroupName:       "Tasks",
 		GroupHookName:   "Task",
 		HookName:        "ListTasks",
@@ -202,6 +204,7 @@ var MCPRequestTypes = []MCPRequestType{
 		ParamType:      "CancelTaskRequest",
 		ResultType:     "CancelTaskResult",
 		Group:          "tasks",
+		CapabilityFlag: "cancel",
 		GroupName:      "Tasks",
 		GroupHookName:  "Task",
 		HookName:       "CancelTask",
