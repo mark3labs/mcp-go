@@ -30,7 +30,11 @@ type CORSConfig struct {
 	// AllowedHeaders is the list of headers a client may send with the
 	// actual request. When empty, a sensible MCP-aware default of
 	// Content-Type, Mcp-Session-Id, Mcp-Protocol-Version, Mcp-Method,
-	// Mcp-Name, Last-Event-ID and Authorization is advertised.
+	// Mcp-Name, Last-Event-ID and Authorization is advertised, together with
+	// any Mcp-Param-* headers the preflight request asks for. Those carry tool
+	// parameters annotated with x-mcp-header, so their names depend on the
+	// tools. A non-empty list is advertised exactly as given; include the
+	// Mcp-Param-* headers of your tools in it.
 	AllowedHeaders []string
 
 	// ExposedHeaders is the list of response headers the browser is
@@ -70,7 +74,8 @@ func WithCORSAllowedMethods(methods ...string) CORSOption {
 }
 
 // WithCORSAllowedHeaders sets the list of headers advertised in preflight
-// responses via Access-Control-Allow-Headers.
+// responses via Access-Control-Allow-Headers. It replaces the default list,
+// including the Mcp-Param-* headers that are otherwise allowed on request.
 func WithCORSAllowedHeaders(headers ...string) CORSOption {
 	return func(c *CORSConfig) {
 		c.AllowedHeaders = append(c.AllowedHeaders[:0:0], headers...)
@@ -184,6 +189,8 @@ func (c *CORSConfig) handlePreflight(w http.ResponseWriter, r *http.Request) boo
 			"Content-Type", HeaderKeySessionID, HeaderKeyProtocolVersion, mcp.HeaderMethod, mcp.HeaderName,
 			"Last-Event-ID", "Authorization",
 		}
+		headers = append(headers, requestedParamHeaders(r)...)
+		h.Add("Vary", "Access-Control-Request-Headers")
 	}
 	h.Set("Access-Control-Allow-Headers", strings.Join(headers, ", "))
 
@@ -193,6 +200,22 @@ func (c *CORSConfig) handlePreflight(w http.ResponseWriter, r *http.Request) boo
 
 	w.WriteHeader(http.StatusNoContent)
 	return true
+}
+
+// requestedParamHeaders returns the Mcp-Param-* headers named in the
+// Access-Control-Request-Headers of a preflight request.
+func requestedParamHeaders(r *http.Request) []string {
+	var names []string
+	for _, value := range r.Header.Values("Access-Control-Request-Headers") {
+		for name := range strings.SplitSeq(value, ",") {
+			name = strings.TrimSpace(name)
+			n := len(mcp.HeaderParamPrefix)
+			if len(name) > n && strings.EqualFold(name[:n], mcp.HeaderParamPrefix) {
+				names = append(names, name)
+			}
+		}
+	}
+	return names
 }
 
 // applySimple writes the headers for a non-preflight (simple) cross-origin

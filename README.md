@@ -736,8 +736,8 @@ simple responses with the appropriate `Access-Control-Allow-Origin`,
 `Vary` headers. Sensible defaults are used when the corresponding option is
 omitted (`GET, POST, DELETE, OPTIONS` for methods; `Content-Type,
 Mcp-Session-Id, Mcp-Protocol-Version, Mcp-Method, Mcp-Name, Last-Event-ID,
-Authorization` for request headers;
-`Mcp-Session-Id` for exposed headers). Combining `WithCORSAllowedOrigins("*")`
+Authorization` for request headers, plus any `Mcp-Param-*` headers the browser
+asks for; `Mcp-Session-Id` for exposed headers). Combining `WithCORSAllowedOrigins("*")`
 with `WithCORSAllowCredentials()` echoes the request `Origin` to remain
 spec-compliant.
 
