@@ -699,22 +699,20 @@ func (c *SSE) SendRequest(
 	// Register response channel
 	responseChan := make(chan *JSONRPCResponse, 1)
 	c.mu.Lock()
+	if c.closed.Load() {
+		c.mu.Unlock()
+		return nil, ErrTransportClosed
+	}
 	streamCtx := c.streamCtx
-	if c.streamEnded.Load() && !c.closed.Load() {
+	if c.streamEnded.Load() {
 		c.mu.Unlock()
 		return nil, streamEndErr(streamCtx)
 	}
 	c.responses[idKey] = responseChan
 	c.mu.Unlock()
 
-	postCtx, cancelPost := context.WithCancelCause(ctx)
-	defer cancelPost(nil)
-	if streamCtx != nil {
-		stop := context.AfterFunc(streamCtx, func() {
-			cancelPost(context.Cause(streamCtx))
-		})
-		defer stop()
-	}
+	postCtx, cleanupPost := derivePostContext(ctx, streamCtx)
+	defer cleanupPost()
 	req = req.WithContext(postCtx)
 	postErr := func(err error) error {
 		if ctx.Err() == nil && postCtx.Err() != nil {
@@ -854,6 +852,26 @@ func (c *SSE) SendRequest(
 	}
 }
 
+func derivePostContext(ctx, streamCtx context.Context) (context.Context, func()) {
+	postCtx, cancelPost := context.WithCancelCause(ctx)
+	var stop func() bool
+	if streamCtx != nil {
+		if streamCtx.Err() != nil {
+			cancelPost(context.Cause(streamCtx))
+		} else {
+			stop = context.AfterFunc(streamCtx, func() {
+				cancelPost(context.Cause(streamCtx))
+			})
+		}
+	}
+	return postCtx, func() {
+		if stop != nil {
+			stop()
+		}
+		cancelPost(nil)
+	}
+}
+
 func streamEndErr(streamCtx context.Context) error {
 	if streamCtx != nil {
 		if cause := context.Cause(streamCtx); cause != nil {
@@ -913,8 +931,14 @@ func (c *SSE) Close() error {
 		cancelSSEStream()
 	}
 
-	// Clean up any pending responses
-	c.failPendingResponses()
+	// Clean up any pending responses and cancel in-flight POSTs.
+	c.mu.Lock()
+	streamCancel := c.streamCancel
+	c.closePendingLocked()
+	c.mu.Unlock()
+	if streamCancel != nil {
+		streamCancel(ErrTransportClosed)
+	}
 
 	return nil
 }
@@ -936,7 +960,12 @@ func (c *SSE) SendNotification(ctx context.Context, notification mcp.JSONRPCNoti
 		return ErrTransportClosed
 	}
 	c.mu.RLock()
+	if c.closed.Load() {
+		c.mu.RUnlock()
+		return ErrTransportClosed
+	}
 	endpoint := c.endpoint
+	streamCtx := c.streamCtx
 	c.mu.RUnlock()
 
 	if endpoint == nil {
@@ -999,8 +1028,15 @@ func (c *SSE) SendNotification(ctx context.Context, notification mcp.JSONRPCNoti
 		req.Host = c.host
 	}
 
+	postCtx, cleanupPost := derivePostContext(ctx, streamCtx)
+	defer cleanupPost()
+	req = req.WithContext(postCtx)
+
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
+		if ctx.Err() == nil && postCtx.Err() != nil {
+			return fmt.Errorf("failed to send notification: %w", context.Cause(postCtx))
+		}
 		return fmt.Errorf("failed to send notification: %w", err)
 	}
 	defer resp.Body.Close()
