@@ -119,18 +119,25 @@ func (s *InProcessSession) stopForwarding() {
 	s.dropTracked(len(s.tracked))
 }
 
-// queueNotification queues the notification for session without blocking and
-// reports whether there was room.
+// queueNotification reports whether the session accepted the notification
+// without waiting for the client to read it.
 func queueNotification(ctx context.Context, session ClientSession, notification mcp.JSONRPCNotification) bool {
 	if s, ok := session.(*InProcessSession); ok {
 		if tracker, ok := ctx.Value(notificationTrackerKey{}).(*notificationTracker); ok && tracker.session == s {
 			return s.queueTracked(tracker, notification)
 		}
 	}
+	ch := session.NotificationChannel()
 	select {
-	case session.NotificationChannel() <- notification:
+	case ch <- notification:
 		return true
 	default:
+		// The GET pump always drains, but may be between receives. Match
+		// the channel through HTTP context wrappers. A cancellation can
+		// itself be sent on an already cancelled context.
+		if post, ok := ctx.Value(notificationPostKey{}).(*notificationPost); ok && post.session != nil && ch == post.session.getNotificationInput {
+			return sendWhileOpen(context.WithoutCancel(ctx), post.session.done, ch, notification)
+		}
 		return false
 	}
 }

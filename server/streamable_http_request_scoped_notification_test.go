@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -278,6 +279,118 @@ func TestStreamableHTTP_NotificationHandlerNotificationsReachGET(t *testing.T) {
 	}
 }
 
+func TestStreamableHTTP_NotificationHandlerDirectSendsBeforeGET(t *testing.T) {
+	tests := []struct {
+		name  string
+		store EventStore
+		count int
+		noGET bool
+	}{
+		{name: "standard", count: 150},
+		{name: "resumable", count: 150, store: NewInMemoryEventStore()},
+		{name: "overflow keeps oldest", count: maxGETNotificationBacklog + 50},
+		{name: "DELETE without GET", count: maxGETNotificationBacklog + 50, noGET: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				srv := NewMCPServer("test", "1")
+				release := make(chan struct{})
+				srv.AddNotificationHandler("notifications/test", func(ctx context.Context, _ mcp.JSONRPCNotification) {
+					ch := ClientSessionFromContext(ctx).NotificationChannel()
+					for i := range tt.count {
+						ch <- newNotification("test/direct", map[string]any{"n": i})
+					}
+					<-release
+				})
+				var logs bytes.Buffer
+				logger := slog.New(slog.NewTextHandler(&logs, nil))
+				handler := NewStreamableHTTPServer(srv, WithStateful(true), WithEventStore(tt.store), WithStreamableHTTPLogger(logger))
+				defer func() { _ = handler.Shutdown(t.Context()) }()
+				id := handler.sessionIdManager.Generate()
+				session := handler.newSession(id)
+				require.True(t, handler.registerInitializedSession(t.Context(), id, session))
+				header := http.Header{"Content-Type": {"application/json"}, HeaderKeySessionID: {id}}
+				post := newFlushableHTTPResponseWriter()
+				go handler.Handle(post, &HTTPRequest{
+					Method: http.MethodPost, Header: header, Context: t.Context(),
+					Body: []byte(`{"jsonrpc":"2.0","method":"notifications/test"}`),
+				})
+				synctest.Wait()
+				assert.False(t, post.wrote, "ordinary handlers must finish before the 202")
+				close(release)
+				synctest.Wait()
+				require.Equal(t, http.StatusAccepted, post.status, "POST must finish before GET opens")
+				require.Empty(t, post.body)
+				if tt.count > maxGETNotificationBacklog {
+					require.Contains(t, logs.String(), "level=WARN")
+				}
+				if tt.noGET {
+					del := newBufferingHTTPResponseWriter()
+					handler.Handle(del, &HTTPRequest{Method: http.MethodDelete, Header: header, Context: t.Context()})
+					require.Equal(t, http.StatusOK, del.status)
+					requireWithin(t, session.done, "DELETE to close the session")
+					return
+				}
+
+				get := newFlushableHTTPResponseWriter()
+				go handler.Handle(get, &HTTPRequest{Method: http.MethodGet, Header: header, Context: t.Context()})
+				synctest.Wait()
+				events := sseMessages(t, string(get.body))
+				require.Len(t, events, min(tt.count, maxGETNotificationBacklog))
+				for i, event := range events {
+					var notification mcp.JSONRPCNotification
+					require.NoError(t, json.Unmarshal(event, &notification))
+					require.Equal(t, "test/direct", notification.Method)
+					require.Equal(t, float64(i), notification.Params.AdditionalFields["n"])
+				}
+			})
+		})
+	}
+}
+
+func TestStreamableHTTP_NotificationHandlerDirectSendDuringTeardown(t *testing.T) {
+	for _, end := range []string{"disconnect", "idle sweep", "Shutdown"} {
+		t.Run(end, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				srv := NewMCPServer("test", "1")
+				srv.AddNotificationHandler("notifications/test", func(ctx context.Context, _ mcp.JSONRPCNotification) {
+					ch := ClientSessionFromContext(ctx).NotificationChannel()
+					ch <- newNotification("test/before", nil)
+					<-ctx.Done()
+					ch <- newNotification("test/last", nil)
+				})
+				handler := NewStreamableHTTPServer(srv, WithSessionIdleTTL(time.Hour))
+				defer func() { _ = handler.Shutdown(t.Context()) }()
+				id := handler.sessionIdManager.Generate()
+				session := handler.newSession(id)
+				require.True(t, handler.registerInitializedSession(t.Context(), id, session))
+				post := newBufferingHTTPResponseWriter()
+				go handler.Handle(post, &HTTPRequest{
+					Method: http.MethodPost, Context: t.Context(),
+					Header: http.Header{"Content-Type": {"application/json"}, HeaderKeySessionID: {id}},
+					Body:   []byte(`{"jsonrpc":"2.0","method":"notifications/test"}`),
+				})
+				synctest.Wait()
+				require.False(t, post.wrote)
+				switch end {
+				case "disconnect":
+					handler.disconnectGETStream(t.Context(), id)
+				case "idle sweep":
+					last, ok := handler.sessionLastActive.Load(id)
+					require.True(t, ok)
+					last.(*atomic.Int64).Store(time.Now().Add(-2 * time.Hour).UnixNano())
+					handler.sweepExpiredSessions()
+				case "Shutdown":
+					require.NoError(t, handler.Shutdown(t.Context()))
+				}
+				synctest.Wait()
+				require.Equal(t, http.StatusAccepted, post.status)
+			})
+		})
+	}
+}
+
 func TestStreamableHTTP_NotificationHandlerOutputDuringConcurrentPOST(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -456,6 +569,7 @@ func TestStreamableHTTP_NotificationHandlerRequestCancellation(t *testing.T) {
 	handler := NewStreamableHTTPServer(srv)
 	defer func() { _ = handler.Shutdown(t.Context()) }()
 	session := handler.newSession(handler.sessionIdManager.Generate())
+	defer session.closeDone()
 	ctx := srv.WithContext(t.Context(), notificationPostSession{session})
 	require.Nil(t, handler.handleNotificationPost(ctx, session, true, []byte(`{"jsonrpc":"2.0","method":"notifications/test"}`)))
 
@@ -466,8 +580,7 @@ func TestStreamableHTTP_NotificationHandlerRequestCancellation(t *testing.T) {
 	(<-cancelRequest)()
 	require.ErrorIs(t, requireWithin(t, finished, "roots cancellation"), context.Canceled)
 	require.Empty(t, session.notificationChannel, "a request POST could take the cancellation")
-	require.Len(t, session.getNotifications, 1)
-	requireCancels(t, <-session.getNotifications, item.requestID)
+	requireCancels(t, requireWithin(t, session.getNotifications, "GET cancellation"), item.requestID)
 }
 
 func TestStreamableHTTP_NotificationServerRequestsReachGET(t *testing.T) {

@@ -1482,9 +1482,12 @@ func (s *StreamableHTTPServer) writePostResponse(w HTTPResponseWriter, response 
 type notificationPostKey struct{}
 
 type notificationPost struct {
-	ready chan struct{} // closed after the first client request is registered, nil without GET
-	once  sync.Once
+	ready   chan struct{} // closed after the first client request is registered, nil without GET
+	once    sync.Once
+	session *streamableHttpSession // nil without GET
 }
+
+const maxGETNotificationBacklog = 1024
 
 // notificationPostSession is used only in the handler context. The registered
 // session and its shared notification channel remain available to request POSTs.
@@ -1492,7 +1495,50 @@ type notificationPostSession struct{ *streamableHttpSession }
 
 // NotificationChannel routes both direct sends and server helpers to GET.
 func (s notificationPostSession) NotificationChannel() chan<- mcp.JSONRPCNotification {
-	return s.getNotifications
+	s.getPumpOnce.Do(func() { go s.pumpGETNotifications() })
+	return s.getNotificationInput
+}
+
+// pumpGETNotifications owns the FIFO. Keep accepting sends even before GET
+// opens: the client may be waiting for this handler's 202. When full, drop
+// incoming notifications so the oldest queued messages keep their order.
+func (s *streamableHttpSession) pumpGETNotifications() {
+	logger := s.logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	var backlog [maxGETNotificationBacklog]mcp.JSONRPCNotification
+	var head, size int
+	var warned bool
+	for {
+		var out chan mcp.JSONRPCNotification
+		if size > 0 {
+			out = s.getNotifications
+		}
+		select {
+		case <-s.done:
+			return
+		case <-s.serverDone:
+			// Shutdown may have taken its snapshot before registration.
+			s.closeDone()
+			return
+		case n := <-s.getNotificationInput:
+			if size == len(backlog) {
+				if !warned {
+					logger.Warn("GET notification backlog full, dropping incoming notifications", "sessionID", s.sessionID, "limit", len(backlog))
+					warned = true
+				}
+				continue
+			}
+			backlog[(head+size)%len(backlog)] = n
+			size++
+		case out <- backlog[head]:
+			backlog[head] = mcp.JSONRPCNotification{}
+			head = (head + 1) % len(backlog)
+			size--
+			warned = false
+		}
+	}
 }
 
 // UpgradeToSSEWhenReceiveNotification has no POST response to upgrade here.
@@ -1518,19 +1564,29 @@ func (s *StreamableHTTPServer) handleNotificationPost(ctx context.Context, sessi
 	}
 
 	post.ready = make(chan struct{})
+	post.session = session
 	handlerCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	stop := context.AfterFunc(ctx, cancel)
 	defer stop()
+	finished := make(chan struct{})
 	go func() {
 		select {
-		case <-handlerCtx.Done():
+		case <-finished:
+			return
 		case <-session.done:
-			cancel()
 		case <-s.tasksCtx.Done():
-			cancel()
+		}
+		cancel()
+		// A direct send cannot select on cancellation. Drain sends racing
+		// teardown until the handler returns, even after the pump exits.
+		for {
+			select {
+			case <-finished:
+				return
+			case <-session.getNotificationInput:
+			}
 		}
 	}()
-	finished := make(chan struct{})
 	var response mcp.JSONRPCMessage
 	go func() {
 		defer close(finished)
@@ -3103,12 +3159,19 @@ type streamableHttpSession struct {
 	doneOnce            sync.Once
 	sessionID           string
 	notificationChannel chan mcp.JSONRPCNotification // server -> client notifications
-	getNotifications    chan mcp.JSONRPCNotification // consumed only by the standalone GET stream
 	tools               *sessionToolsStore
 	resources           *sessionResourcesStore
 	resourceTemplates   *sessionResourceTemplatesStore
 	upgradeToSSE        atomic.Bool
 	logLevels           *sessionLogLevelsStore
+
+	// Only notification POSTs start the pump. Both channels are unbuffered
+	// so the pump's FIFO accounts for the entire GET-only backlog.
+	getPumpOnce          sync.Once
+	getNotificationInput chan mcp.JSONRPCNotification
+	getNotifications     chan mcp.JSONRPCNotification
+	logger               *slog.Logger
+	serverDone           <-chan struct{}
 
 	// Sampling support for bidirectional communication
 	samplingRequestChan    chan *samplingRequestItem    // server -> client sampling requests
@@ -3156,7 +3219,8 @@ func newStreamableHttpSession(sessionID string, toolStore *sessionToolsStore, re
 		requestIDCounter:       requestIDCounter,
 	}
 	if sessionID != "" {
-		s.getNotifications = make(chan mcp.JSONRPCNotification, 100)
+		s.getNotificationInput = make(chan mcp.JSONRPCNotification)
+		s.getNotifications = make(chan mcp.JSONRPCNotification)
 	}
 	return s
 }
@@ -3165,6 +3229,8 @@ func newStreamableHttpSession(sessionID string, toolStore *sessionToolsStore, re
 // request ID counter and table of pending server requests.
 func (s *StreamableHTTPServer) newSession(sessionID string) *streamableHttpSession {
 	session := newStreamableHttpSession(sessionID, s.sessionTools, s.sessionResources, s.sessionResourceTemplates, s.sessionLogLevels, &s.requestIDCounter)
+	session.logger = s.logger
+	session.serverDone = s.tasksCtx.Done()
 	session.pendingRequests = s.pendingRequests
 	session.lifetime = s.pendingRequests.lifetime(sessionID)
 	if sessionID == "" {
