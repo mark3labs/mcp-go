@@ -2348,6 +2348,13 @@ func (s *MCPServer) handleToolCall(
 		tracing.String(attrToolName, request.Params.Name),
 	)
 
+	s.capabilitiesMu.RLock()
+	supportsToolCallTasks := s.capabilities.tasks != nil && s.capabilities.tasks.toolCallTasks
+	s.capabilitiesMu.RUnlock()
+	if !supportsToolCallTasks {
+		request.Params.Task = nil
+	}
+
 	// Admit before lookup and before task-augmented execution so a denial is
 	// a JSON-RPC error on tools/call and does not create a task. Tool handler
 	// middleware runs too late for that on the task path.
@@ -2412,14 +2419,12 @@ func (s *MCPServer) handleToolCall(
 	}
 	s.nameMessageSpan(ctx, mcp.MethodToolsCall, request.Params.Name)
 
-	// Validate task support requirements
-	if tool.Tool.Execution != nil && tool.Tool.Execution.TaskSupport == mcp.TaskSupportRequired {
-		if request.Params.Task == nil {
-			return nil, &requestError{
-				id:   id,
-				code: mcp.METHOD_NOT_FOUND,
-				err:  fmt.Errorf("tool '%s' requires task augmentation", request.Params.Name),
-			}
+	if request.Params.Task == nil &&
+		tool.Tool.Execution != nil && tool.Tool.Execution.TaskSupport == mcp.TaskSupportRequired {
+		return nil, &requestError{
+			id:   id,
+			code: mcp.METHOD_NOT_FOUND,
+			err:  fmt.Errorf("tool '%s' requires task augmentation", request.Params.Name),
 		}
 	}
 

@@ -328,7 +328,7 @@ func TestTaskHooks_IntegrationWithTaskTool(t *testing.T) {
 
 	server := NewMCPServer("test-server", "1.0.0",
 		WithTaskHooks(hooks),
-		WithTaskCapabilities(true, false, false),
+		WithTaskCapabilities(true, false, true),
 	)
 
 	// Register a task tool

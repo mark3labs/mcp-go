@@ -310,7 +310,10 @@ func TestServerMetrics_UndeliveredNotificationIsNotARequest(t *testing.T) {
 
 func TestServerMetrics_NativeTaskToolCallIsRecorded(t *testing.T) {
 	reader, meter := newManualMeter(t)
-	s := server.NewMCPServer("metrics-srv", "1.0", otelmcp.WithServerMetrics(meter))
+	s := server.NewMCPServer("metrics-srv", "1.0",
+		otelmcp.WithServerMetrics(meter),
+		server.WithTaskCapabilities(true, true, true),
+	)
 	s.AddTaskTool(mcp.Tool{
 		Name:      "slow",
 		Execution: &mcp.ToolExecution{TaskSupport: mcp.TaskSupportRequired},
@@ -334,7 +337,10 @@ func TestServerMetrics_NativeTaskToolCallIsRecorded(t *testing.T) {
 
 func TestServerMetrics_FailedTaskToolCallIsBounded(t *testing.T) {
 	reader, meter := newManualMeter(t)
-	s := server.NewMCPServer("metrics-srv", "1.0", otelmcp.WithServerMetrics(meter))
+	s := server.NewMCPServer("metrics-srv", "1.0",
+		otelmcp.WithServerMetrics(meter),
+		server.WithTaskCapabilities(true, true, true),
+	)
 	s.AddTaskTool(mcp.Tool{
 		Name:      "slow",
 		Execution: &mcp.ToolExecution{TaskSupport: mcp.TaskSupportRequired},

@@ -4562,7 +4562,7 @@ func TestMCPServer_Complete(t *testing.T) {
 
 func TestMCPServer_TaskSupportValidation(t *testing.T) {
 	t.Run("tool with TaskSupportRequired fails without task param", func(t *testing.T) {
-		server := NewMCPServer("test", "1.0.0")
+		server := NewMCPServer("test", "1.0.0", WithTaskCapabilities(true, true, true))
 
 		// Add a tool with TaskSupportRequired
 		tool := mcp.NewTool("required_task_tool",
@@ -4591,7 +4591,7 @@ func TestMCPServer_TaskSupportValidation(t *testing.T) {
 	})
 
 	t.Run("tool with TaskSupportRequired succeeds with task param", func(t *testing.T) {
-		server := NewMCPServer("test", "1.0.0")
+		server := NewMCPServer("test", "1.0.0", WithTaskCapabilities(true, true, true))
 
 		// Add a tool with TaskSupportRequired
 		tool := mcp.NewTool("required_task_tool",
@@ -4658,7 +4658,7 @@ func TestMCPServer_TaskSupportValidation(t *testing.T) {
 	})
 
 	t.Run("tool with TaskSupportOptional works with task param", func(t *testing.T) {
-		server := NewMCPServer("test", "1.0.0")
+		server := NewMCPServer("test", "1.0.0", WithTaskCapabilities(true, true, true))
 
 		// Add a tool with TaskSupportOptional
 		tool := mcp.NewTool("optional_task_tool",
@@ -4817,7 +4817,7 @@ func TestMCPServer_HybridModeDetection(t *testing.T) {
 	})
 
 	t.Run("TaskSupportOptional with task param routes to task execution", func(t *testing.T) {
-		server := NewMCPServer("test", "1.0.0")
+		server := NewMCPServer("test", "1.0.0", WithTaskCapabilities(true, true, true))
 
 		// Add a tool with TaskSupportOptional
 		tool := mcp.NewTool("hybrid_tool",
@@ -4859,7 +4859,7 @@ func TestMCPServer_HybridModeDetection(t *testing.T) {
 	})
 
 	t.Run("TaskSupportRequired with task param routes to task execution", func(t *testing.T) {
-		server := NewMCPServer("test", "1.0.0")
+		server := NewMCPServer("test", "1.0.0", WithTaskCapabilities(true, true, true))
 
 		// Add a tool with TaskSupportRequired
 		tool := mcp.NewTool("task_only_tool",
