@@ -284,6 +284,16 @@ var (
 
 StreamableHTTP clients communicate with servers using traditional HTTP requests.
 
+### Checking a Connection
+
+From the repository root, point the [simple client](https://github.com/mark3labs/mcp-go/tree/main/examples/simple_client) at a Streamable HTTP endpoint:
+
+```sh
+go run ./examples/simple_client --http "$MCP_URL"
+```
+
+It connects, pings the server (a no-op from protocol `2026-07-28`), lists tools and resources if the server advertises them, and exits. It never calls a tool; see [Calling Tools](/clients/operations#calling-tools) for that. It has no option for a token or header, so against a server that answers `401 Unauthorized` it fails at initialization with `authorization required`.
+
 ### Automatic Fallback to Legacy SSE
 
 When connecting to a server that only supports the legacy SSE transport, the StreamableHTTP client will receive a 400, 404 or 405 error during initialization. Use the `ErrLegacySSEServer` sentinel error to detect this and fall back automatically:
