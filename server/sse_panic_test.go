@@ -59,7 +59,7 @@ func TestSSEServer_MessageHandlerPanicRecovery(t *testing.T) {
 
 	// Verify the error response was delivered via SSE
 	assert.Equal(t, mcp.INTERNAL_ERROR, errResp.Error.Code, "client should receive INTERNAL_ERROR code for panicking tool call")
-	assert.Contains(t, errResp.Error.Message, "internal panic", "error message should indicate a panic occurred")
+	assert.Equal(t, "internal error", errResp.Error.Message)
 	// The client matches the error to its pending call by id, so it must be
 	// the id of the request that panicked.
 	assert.Equal(t, toolCall.ID, errResp.ID, "error response should carry the request's id")

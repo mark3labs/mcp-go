@@ -76,16 +76,15 @@ func TestStdioServer_ToolCallWorkerPanicRecovery(t *testing.T) {
 	var foundPanicError, foundSafeResponse bool
 	for _, resp := range responses {
 		var msg struct {
-			ID     any             `json:"id"`
-			Result json.RawMessage `json:"result,omitempty"`
-			Error  json.RawMessage `json:"error,omitempty"`
+			ID     any                      `json:"id"`
+			Result json.RawMessage          `json:"result,omitempty"`
+			Error  *mcp.JSONRPCErrorDetails `json:"error,omitempty"`
 		}
 		if err := json.Unmarshal(resp, &msg); err != nil {
 			continue
 		}
 
-		// The panic recovery sends id:null (request ID not available in recover scope)
-		if msg.Error != nil && strings.Contains(string(msg.Error), "internal panic") {
+		if msg.ID == float64(2) && msg.Error != nil && msg.Error.Code == mcp.INTERNAL_ERROR && msg.Error.Message == "internal error" {
 			foundPanicError = true
 		}
 
@@ -153,7 +152,7 @@ func TestStdioServer_PromptPanicFiresErrorHook(t *testing.T) {
 
 	responses := stdioResponses(t, NewStdioServer(s),
 		`{"jsonrpc":"2.0","id":7,"method":"prompts/get","params":{"name":"boom"}}`+"\n")
-	assert.JSONEq(t, `{"jsonrpc":"2.0","id":7,"error":{"code":-32603,"message":"internal panic: boom"}}`, string(responses[7]))
+	assert.JSONEq(t, `{"jsonrpc":"2.0","id":7,"error":{"code":-32603,"message":"internal error"}}`, string(responses[7]))
 	assert.Equal(t, []string{"before", "error"}, calls)
 }
 
@@ -212,7 +211,7 @@ func TestStdioServer_QueueFullRejectsToolCalls(t *testing.T) {
 		if response.Error.Message == "Tool call queue is full" {
 			rejected++
 		} else {
-			assert.Contains(t, response.Error.Message, "internal panic")
+			assert.Equal(t, "internal error", response.Error.Message)
 		}
 	}
 	assert.NotZero(t, rejected, "a full queue must reject overflowing requests")

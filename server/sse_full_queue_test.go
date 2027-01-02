@@ -125,7 +125,9 @@ func TestSSEServer_DeliversResponseDespiteFullQueue(t *testing.T) {
 			name:   "panic",
 			finish: func() (*mcp.CallToolResult, error) { panic("flood") },
 			isResponse: func(message map[string]json.RawMessage) bool {
-				return strings.Contains(string(message["error"]), "internal panic: flood")
+				var rpcErr mcp.JSONRPCErrorDetails
+				return string(message["id"]) == "2" && json.Unmarshal(message["error"], &rpcErr) == nil &&
+					rpcErr.Code == mcp.INTERNAL_ERROR && rpcErr.Message == "internal error"
 			},
 		},
 	}
