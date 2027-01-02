@@ -120,6 +120,32 @@ func TestTaskHooksCreatedHookMayCancelItsOwnTask(t *testing.T) {
 	assert.Equal(t, []string{"created", "cancelled"}, events)
 }
 
+func TestTaskHooksPanickingCreatedHookRollsBackTask(t *testing.T) {
+	hooks := &TaskHooks{}
+	server := NewMCPServer("test", "1", WithTaskHooks(hooks), WithMaxConcurrentTasks(1))
+	var done chan struct{}
+	hooks.AddOnTaskCreated(func(ctx context.Context, m TaskMetrics) {
+		if m.TaskID == "task-1" {
+			var err error
+			_, done, err = server.getTask(ctx, m.TaskID)
+			require.NoError(t, err)
+			panic("hook bug")
+		}
+	})
+
+	require.PanicsWithValue(t, "hook bug", func() {
+		_, _ = server.createTask(t.Context(), "task-1", "tool", nil, nil)
+	})
+	assert.Empty(t, server.listTasks(t.Context()))
+	select {
+	case <-done:
+	default:
+		t.Error("task result waiters were not released")
+	}
+	_, err := server.createTask(t.Context(), "task-2", "tool", nil, nil)
+	require.NoError(t, err)
+}
+
 // A created hook that panics does not leave the task's later hooks waiting:
 // a cancellation that landed while it ran still gets its hook.
 func TestTaskHooksPanickingCreatedHookDoesNotLoseCancellation(t *testing.T) {
@@ -142,6 +168,8 @@ func TestTaskHooksPanickingCreatedHookDoesNotLoseCancellation(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("the cancelled hook never ran after the created hook panicked")
 	}
+	assert.Zero(t, server.activeTasks)
+	assert.Empty(t, server.listTasks(t.Context()))
 }
 
 // A hook that waited for the created hook runs with the values of the
