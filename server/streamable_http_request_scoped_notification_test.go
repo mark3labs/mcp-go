@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -279,6 +280,132 @@ func TestStreamableHTTP_NotificationHandlerNotificationsReachGET(t *testing.T) {
 	}
 }
 
+// notificationsAfterPOST opens GET only after the 202 and collects all queued
+// events. It must run inside synctest.
+func notificationsAfterPOST(t *testing.T, srv *MCPServer, opts ...StreamableHTTPOption) []json.RawMessage {
+	t.Helper()
+	handler := NewStreamableHTTPServer(srv, opts...)
+	defer func() { _ = handler.Shutdown(t.Context()) }()
+	id := handler.sessionIdManager.Generate()
+	require.True(t, handler.registerInitializedSession(t.Context(), id, handler.newSession(id)))
+	header := http.Header{"Content-Type": {"application/json"}, HeaderKeySessionID: {id}}
+	post := newFlushableHTTPResponseWriter()
+	go handler.Handle(post, &HTTPRequest{
+		Method: http.MethodPost, Header: header, Context: t.Context(),
+		Body: []byte(`{"jsonrpc":"2.0","method":"notifications/test"}`),
+	})
+	synctest.Wait()
+	require.Equal(t, http.StatusAccepted, post.status, "POST must finish before GET opens")
+	require.Empty(t, post.body)
+
+	get := newFlushableHTTPResponseWriter()
+	go handler.Handle(get, &HTTPRequest{Method: http.MethodGet, Header: header, Context: t.Context()})
+	synctest.Wait()
+	return sseMessages(t, string(get.body))
+}
+
+func sendElicitationCompleteWithBackground(ctx context.Context, srv *MCPServer) error {
+	return srv.SendElicitationComplete(context.Background(), ClientSessionFromContext(ctx), "e")
+}
+
+func withDecoratedSession(srv *MCPServer) StreamableHTTPOption {
+	type decoratedSession struct{ ClientSession }
+	return WithHTTPContextFunc(func(ctx context.Context, _ *http.Request) context.Context {
+		return srv.WithContext(ctx, decoratedSession{ClientSessionFromContext(ctx)})
+	})
+}
+
+func TestStreamableHTTP_NotificationHandlerExplicitSessionBeforeGET(t *testing.T) {
+	tests := []struct {
+		name string
+		wrap bool
+	}{
+		{name: "default"},
+		{name: "decorated", wrap: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				srv := NewMCPServer("test", "1")
+				var opts []StreamableHTTPOption
+				if tt.wrap {
+					opts = append(opts, withDecoratedSession(srv))
+				}
+				srv.AddNotificationHandler("notifications/test", func(ctx context.Context, _ mcp.JSONRPCNotification) {
+					assert.NoError(t, sendElicitationCompleteWithBackground(ctx, srv))
+				})
+				events := notificationsAfterPOST(t, srv, opts...)
+				require.Len(t, events, 1)
+				require.JSONEq(t, `{"jsonrpc":"2.0","method":"notifications/elicitation/complete","params":{"elicitationId":"e"}}`, string(events[0]))
+			})
+		})
+	}
+}
+
+func TestStreamableHTTP_NotificationHandlerDecoratedSessionBeforeRegistration(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		srv := NewMCPServer("test", "1")
+		var results []error
+		srv.AddNotificationHandler("notifications/test", func(ctx context.Context, _ mcp.JSONRPCNotification) {
+			for range maxGETNotificationBacklog + 1 {
+				results = append(results, sendElicitationCompleteWithBackground(ctx, srv))
+			}
+		})
+		handler := NewStreamableHTTPServer(srv, withDecoratedSession(srv))
+		defer func() { _ = handler.Shutdown(t.Context()) }()
+		id := handler.sessionIdManager.Generate()
+		// A concurrent initialize or GET has claimed the ID but has yet to call RegisterSession.
+		handler.activeSessions.Store(id, handler.newSession(id))
+		post := newFlushableHTTPResponseWriter()
+		go handler.Handle(post, &HTTPRequest{
+			Method: http.MethodPost, Context: t.Context(),
+			Header: http.Header{"Content-Type": {"application/json"}, HeaderKeySessionID: {id}},
+			Body:   []byte(`{"jsonrpc":"2.0","method":"notifications/test"}`),
+		})
+		synctest.Wait()
+		require.Equal(t, http.StatusAccepted, post.status)
+		_, registered := srv.sessions.Load(id)
+		require.False(t, registered)
+		require.Len(t, results, maxGETNotificationBacklog+1)
+		for i, err := range results[:maxGETNotificationBacklog] {
+			require.NoError(t, err, "notification %d", i+1)
+		}
+		require.ErrorIs(t, results[maxGETNotificationBacklog], ErrNotificationChannelBlocked)
+	})
+}
+
+func TestStreamableHTTP_NotificationHandlerHelperOverflowBeforeGET(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		blocked := make(chan string, 2)
+		hooks := &Hooks{}
+		hooks.AddOnError(func(_ context.Context, _ any, method mcp.MCPMethod, message any, err error) {
+			assert.Equal(t, mcp.MCPMethod("notification"), method)
+			assert.ErrorIs(t, err, ErrNotificationChannelBlocked)
+			blocked <- message.(map[string]any)["method"].(string)
+		})
+		srv := NewMCPServer("test", "1", WithHooks(hooks))
+		srv.AddNotificationHandler("notifications/test", func(ctx context.Context, _ mcp.JSONRPCNotification) {
+			for i := range maxGETNotificationBacklog {
+				if !assert.NoError(t, srv.SendNotificationToClient(ctx, "test/queued", map[string]any{"n": i})) {
+					return
+				}
+			}
+			assert.ErrorIs(t, srv.SendNotificationToClient(ctx, "test/overflow", nil), ErrNotificationChannelBlocked)
+			assert.ErrorIs(t, sendElicitationCompleteWithBackground(ctx, srv), ErrNotificationChannelBlocked)
+		})
+		events := notificationsAfterPOST(t, srv)
+		require.Len(t, blocked, 2)
+		require.ElementsMatch(t, []string{"test/overflow", "notifications/elicitation/complete"}, []string{<-blocked, <-blocked})
+		require.Len(t, events, maxGETNotificationBacklog)
+		for i, event := range events {
+			var notification mcp.JSONRPCNotification
+			require.NoError(t, json.Unmarshal(event, &notification))
+			require.Equal(t, "test/queued", notification.Method)
+			require.Equal(t, float64(i), notification.Params.AdditionalFields["n"])
+		}
+	})
+}
+
 func TestStreamableHTTP_NotificationHandlerDirectSendsBeforeGET(t *testing.T) {
 	tests := []struct {
 		name  string
@@ -324,6 +451,7 @@ func TestStreamableHTTP_NotificationHandlerDirectSendsBeforeGET(t *testing.T) {
 				require.Empty(t, post.body)
 				if tt.count > maxGETNotificationBacklog {
 					require.Contains(t, logs.String(), "level=WARN")
+					require.Equal(t, 1, strings.Count(logs.String(), "GET notification backlog full"))
 				}
 				if tt.noGET {
 					del := newBufferingHTTPResponseWriter()
@@ -350,21 +478,31 @@ func TestStreamableHTTP_NotificationHandlerDirectSendsBeforeGET(t *testing.T) {
 }
 
 func TestStreamableHTTP_NotificationHandlerDirectSendDuringTeardown(t *testing.T) {
-	for _, end := range []string{"disconnect", "idle sweep", "Shutdown"} {
+	for _, end := range []string{"disconnect", "idle sweep", "Shutdown", "pump already stopped"} {
 		t.Run(end, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				srv := NewMCPServer("test", "1")
+				release := make(chan struct{})
 				srv.AddNotificationHandler("notifications/test", func(ctx context.Context, _ mcp.JSONRPCNotification) {
 					ch := ClientSessionFromContext(ctx).NotificationChannel()
 					ch <- newNotification("test/before", nil)
 					<-ctx.Done()
+					<-release
+					assert.ErrorIs(t, srv.SendNotificationToClient(ctx, "test/closed", nil), ErrNotificationChannelBlocked)
+					assert.ErrorIs(t, sendElicitationCompleteWithBackground(ctx, srv), ErrNotificationChannelBlocked)
 					ch <- newNotification("test/last", nil)
 				})
-				handler := NewStreamableHTTPServer(srv, WithSessionIdleTTL(time.Hour))
+				handler := NewStreamableHTTPServer(srv, WithSessionIdleTTL(time.Hour), withDecoratedSession(srv))
 				defer func() { _ = handler.Shutdown(t.Context()) }()
 				id := handler.sessionIdManager.Generate()
 				session := handler.newSession(id)
 				require.True(t, handler.registerInitializedSession(t.Context(), id, session))
+				if end == "pump already stopped" {
+					// CloseSessions signals done before removing the session from activeSessions.
+					session.startGETPump()
+					session.closeDone()
+					synctest.Wait()
+				}
 				post := newBufferingHTTPResponseWriter()
 				go handler.Handle(post, &HTTPRequest{
 					Method: http.MethodPost, Context: t.Context(),
@@ -384,8 +522,13 @@ func TestStreamableHTTP_NotificationHandlerDirectSendDuringTeardown(t *testing.T
 				case "Shutdown":
 					require.NoError(t, handler.Shutdown(t.Context()))
 				}
+				// Let the pump exit so only the teardown drain can receive direct sends.
+				synctest.Wait()
+				close(release)
 				synctest.Wait()
 				require.Equal(t, http.StatusAccepted, post.status)
+				_, retained := getNotificationSessions.Load((chan<- mcp.JSONRPCNotification)(session.getNotificationInput))
+				require.False(t, retained, "the last GET input reader must release the session")
 			})
 		})
 	}

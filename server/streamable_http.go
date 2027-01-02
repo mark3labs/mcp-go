@@ -1482,26 +1482,84 @@ func (s *StreamableHTTPServer) writePostResponse(w HTTPResponseWriter, response 
 type notificationPostKey struct{}
 
 type notificationPost struct {
-	ready   chan struct{} // closed after the first client request is registered, nil without GET
-	once    sync.Once
-	session *streamableHttpSession // nil without GET
+	ready chan struct{} // closed after the first client request is registered, nil without GET
+	once  sync.Once
 }
 
 const maxGETNotificationBacklog = 1024
+
+// getNotificationSessions maps send-only GET input channels to their sessions
+// while the pump or a notification POST's teardown drain can receive on them.
+var getNotificationSessions sync.Map
+
+type getNotificationEnqueue struct {
+	notification mcp.JSONRPCNotification
+	accepted     chan bool
+}
 
 // notificationPostSession is used only in the handler context. The registered
 // session and its shared notification channel remain available to request POSTs.
 type notificationPostSession struct{ *streamableHttpSession }
 
-// NotificationChannel routes both direct sends and server helpers to GET.
+// NotificationChannel routes direct sends to GET.
 func (s notificationPostSession) NotificationChannel() chan<- mcp.JSONRPCNotification {
-	s.getPumpOnce.Do(func() { go s.pumpGETNotifications() })
+	s.startGETPump()
 	return s.getNotificationInput
 }
 
+func (s *streamableHttpSession) startGETPump() {
+	s.getPumpOnce.Do(func() {
+		s.retainGETInputReader()
+		go func() {
+			defer s.releaseGETInputReader()
+			s.pumpGETNotifications()
+		}()
+	})
+}
+
+// A POST can still start its drain after the pump exits but before the
+// session leaves activeSessions. Publish the mapping before either reader runs.
+func (s *streamableHttpSession) retainGETInputReader() {
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+	if s.getInputReaders.Add(1) == 1 {
+		getNotificationSessions.Store((chan<- mcp.JSONRPCNotification)(s.getNotificationInput), s)
+	}
+}
+
+func (s *streamableHttpSession) releaseGETInputReader() {
+	if s.getInputReaders.Add(-1) != 0 {
+		return
+	}
+	s.lifecycleMu.Lock()
+	defer s.lifecycleMu.Unlock()
+	// A new reader may have registered while we acquired the lock.
+	if s.getInputReaders.Load() == 0 {
+		getNotificationSessions.Delete((chan<- mcp.JSONRPCNotification)(s.getNotificationInput))
+	}
+}
+
+// enqueueGETNotification waits for the pump's admission decision, not for GET.
+// A request withdrawal may already have a cancelled context.
+func (s *streamableHttpSession) enqueueGETNotification(notification mcp.JSONRPCNotification) bool {
+	if s == nil || s.getNotificationQueue == nil {
+		return false
+	}
+	s.startGETPump()
+	req := getNotificationEnqueue{notification: notification, accepted: make(chan bool, 1)}
+	select {
+	case s.getNotificationQueue <- req:
+		return <-req.accepted
+	case <-s.done:
+		return false
+	case <-s.serverDone:
+		return false
+	}
+}
+
 // pumpGETNotifications owns the FIFO. Keep accepting sends even before GET
-// opens: the client may be waiting for this handler's 202. When full, drop
-// incoming notifications so the oldest queued messages keep their order.
+// opens: the client may be waiting for this handler's 202. When full, reject
+// helper calls and drop direct sends so the oldest messages keep their order.
 func (s *streamableHttpSession) pumpGETNotifications() {
 	logger := s.logger
 	if logger == nil {
@@ -1522,6 +1580,14 @@ func (s *streamableHttpSession) pumpGETNotifications() {
 			// Shutdown may have taken its snapshot before registration.
 			s.closeDone()
 			return
+		case req := <-s.getNotificationQueue:
+			if size == len(backlog) {
+				req.accepted <- false
+				continue
+			}
+			backlog[(head+size)%len(backlog)] = req.notification
+			size++
+			req.accepted <- true
 		case n := <-s.getNotificationInput:
 			if size == len(backlog) {
 				if !warned {
@@ -1564,17 +1630,19 @@ func (s *StreamableHTTPServer) handleNotificationPost(ctx context.Context, sessi
 	}
 
 	post.ready = make(chan struct{})
-	post.session = session
 	handlerCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	stop := context.AfterFunc(ctx, cancel)
 	defer stop()
 	finished := make(chan struct{})
+	session.retainGETInputReader()
 	go func() {
+		defer session.releaseGETInputReader()
 		select {
 		case <-finished:
 			return
 		case <-session.done:
 		case <-s.tasksCtx.Done():
+			session.closeDone()
 		}
 		cancel()
 		// A direct send cannot select on cancellation. Drain sends racing
@@ -3165,10 +3233,12 @@ type streamableHttpSession struct {
 	upgradeToSSE        atomic.Bool
 	logLevels           *sessionLogLevelsStore
 
-	// Only notification POSTs start the pump. Both channels are unbuffered
+	// Only notification POSTs start the pump. All channels are unbuffered
 	// so the pump's FIFO accounts for the entire GET-only backlog.
 	getPumpOnce          sync.Once
+	getInputReaders      atomic.Int32
 	getNotificationInput chan mcp.JSONRPCNotification
+	getNotificationQueue chan getNotificationEnqueue
 	getNotifications     chan mcp.JSONRPCNotification
 	logger               *slog.Logger
 	serverDone           <-chan struct{}
@@ -3199,7 +3269,7 @@ type streamableHttpSession struct {
 	listening          bool
 	subscriptionFilter mcp.SubscriptionFilter
 	// lifecycleMu serializes listening stream registration against session
-	// termination so teardown cannot race ahead of stream/pump setup.
+	// termination and protects GET input registration and removal.
 	lifecycleMu sync.Mutex
 }
 
@@ -3220,6 +3290,7 @@ func newStreamableHttpSession(sessionID string, toolStore *sessionToolsStore, re
 	}
 	if sessionID != "" {
 		s.getNotificationInput = make(chan mcp.JSONRPCNotification)
+		s.getNotificationQueue = make(chan getNotificationEnqueue)
 		s.getNotifications = make(chan mcp.JSONRPCNotification)
 	}
 	return s
@@ -3336,7 +3407,7 @@ func requestClient[T interface {
 				if item.markCancelled(&cancellation) {
 					if post != nil {
 						// The withdrawal belongs to the notification handler's GET stream too.
-						queueNotification(ctx, notificationPostSession{s}, cancellation)
+						s.enqueueGETNotification(cancellation)
 					} else {
 						s.cancelRequest(nil, cancellation)
 					}
