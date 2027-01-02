@@ -57,7 +57,9 @@ type OAuthConfig struct {
 	TokenEndpointAuthMethod string
 	// RedirectURI is the redirect URI for the OAuth flow
 	RedirectURI string
-	// Scopes is the list of OAuth scopes to request
+	// Scopes is the list of OAuth scopes to request. When empty, all scopes
+	// that the protected resource metadata lists in scopes_supported are
+	// requested.
 	Scopes []string
 	// TokenStore is the storage for OAuth tokens
 	TokenStore TokenStore
@@ -368,13 +370,15 @@ type OAuthHandler struct {
 	baseURL        string
 	// metadataMu protects baseURL, serverMetadata, metadataFetchErr,
 	// metadataGen, metadataFlight, config.ProtectedResourceMetadataURL,
-	// knownIssuer, and resourceURL.
+	// knownIssuer, resourceURL, and resourceScopes.
 	// It MUST NOT be held across HTTP I/O — see getServerMetadata for the
 	// snapshot/publish discipline that keeps network round trips out of
 	// the critical section (#871).
 	metadataMu  sync.Mutex
 	knownIssuer string // last successfully discovered issuer; retained across resets
 	resourceURL string // RFC 8707 resource indicator; set from protected resource metadata
+	// resourceScopes is scopes_supported from the protected resource metadata.
+	resourceScopes []string
 
 	// registeredAuthMethod is the token_endpoint_auth_method the
 	// authorization server registered for the client during dynamic client
@@ -683,6 +687,7 @@ func (h *OAuthHandler) SetProtectedResourceMetadataURL(u string) {
 		h.metadataFlight = nil
 	}
 	h.resourceURL = ""
+	h.resourceScopes = nil
 }
 
 // HandleUnauthorizedResponse inspects a 401 response for RFC 9728 §5.1
@@ -761,6 +766,24 @@ func (h *OAuthHandler) getResourceURL() string {
 	h.metadataMu.Lock()
 	defer h.metadataMu.Unlock()
 	return h.resourceURL
+}
+
+// getRequestScope returns requestScopeLocked under metadataMu.
+func (h *OAuthHandler) getRequestScope() string {
+	h.metadataMu.Lock()
+	defer h.metadataMu.Unlock()
+	return h.requestScopeLocked()
+}
+
+// requestScopeLocked returns the scope parameter to request, or "" to leave it
+// out. Without configured scopes the MCP authorization spec has clients request
+// every scope in the protected resource metadata. metadataMu must be held.
+func (h *OAuthHandler) requestScopeLocked() string {
+	scopes := h.config.Scopes
+	if len(scopes) == 0 {
+		scopes = h.resourceScopes
+	}
+	return strings.Join(scopes, " ")
 }
 
 // GetClientSecret returns the client secret
@@ -866,6 +889,7 @@ type OAuthProtectedResource struct {
 	AuthorizationServers []string `json:"authorization_servers"`
 	Resource             string   `json:"resource"`
 	ResourceName         string   `json:"resource_name,omitempty"`
+	ScopesSupported      []string `json:"scopes_supported,omitempty"`
 }
 
 // metadataDiscoveryResult bundles the outputs of a single OAuth server
@@ -873,8 +897,9 @@ type OAuthProtectedResource struct {
 // to getServerMetadata for publication under metadataMu, instead of
 // mutating shared state directly while holding the lock across HTTP I/O.
 type metadataDiscoveryResult struct {
-	metadata    *AuthServerMetadata
-	resourceURL string
+	metadata       *AuthServerMetadata
+	resourceURL    string
+	resourceScopes []string
 }
 
 // getServerMetadata fetches the OAuth server metadata.
@@ -997,6 +1022,7 @@ func (h *OAuthHandler) publishMetadataDiscoveryLocked(
 	if result.metadata != nil {
 		h.serverMetadata = result.metadata
 		h.knownIssuer = result.metadata.Issuer
+		h.resourceScopes = result.resourceScopes
 	}
 	if result.resourceURL != "" {
 		h.resourceURL = result.resourceURL
@@ -1183,6 +1209,7 @@ func (h *OAuthHandler) fetchServerMetadata(ctx context.Context) (metadataDiscove
 	if resourceURL == "" {
 		resourceURL = baseURL
 	}
+	result := metadataDiscoveryResult{resourceURL: resourceURL, resourceScopes: protectedResource.ScopesSupported}
 
 	// If no authorization servers are specified, fall back to default endpoints
 	if len(protectedResource.AuthorizationServers) == 0 {
@@ -1190,7 +1217,8 @@ func (h *OAuthHandler) fetchServerMetadata(ctx context.Context) (metadataDiscove
 		if err != nil {
 			return metadataDiscoveryResult{}, fmt.Errorf("failed to get default endpoints: %w", err)
 		}
-		return metadataDiscoveryResult{metadata: metadata, resourceURL: resourceURL}, nil
+		result.metadata = metadata
+		return result, nil
 	}
 
 	// Use the first authorization server
@@ -1217,7 +1245,8 @@ func (h *OAuthHandler) fetchServerMetadata(ctx context.Context) (metadataDiscove
 				u, metadata.Issuer, authServerURL,
 			)
 		}
-		return metadataDiscoveryResult{metadata: metadata, resourceURL: resourceURL}, nil
+		result.metadata = metadata
+		return result, nil
 	}
 
 	// As above, a caller that gave up must not leave default endpoints behind.
@@ -1230,7 +1259,8 @@ func (h *OAuthHandler) fetchServerMetadata(ctx context.Context) (metadataDiscove
 	if err != nil {
 		return metadataDiscoveryResult{}, fmt.Errorf("failed to get default endpoints: %w", err)
 	}
-	return metadataDiscoveryResult{metadata: metadata, resourceURL: resourceURL}, nil
+	result.metadata = metadata
+	return result, nil
 }
 
 // configuredResourceURL returns the RFC 8707 resource indicator for the MCP
@@ -1654,8 +1684,8 @@ func (h *OAuthHandler) performRegistration(ctx context.Context, metadata *AuthSe
 
 	// RFC 7591 §2: a server may give the client default scopes only when scope
 	// is omitted, so an empty one must not be sent.
-	if len(h.config.Scopes) > 0 {
-		regRequest["scope"] = strings.Join(h.config.Scopes, " ")
+	if scope := h.getRequestScope(); scope != "" {
+		regRequest["scope"] = scope
 	}
 
 	if h.config.ClientURI != "" {
@@ -2057,6 +2087,7 @@ func (h *OAuthHandler) GetAuthorizationURL(ctx context.Context, state, codeChall
 		pkceEnabled: h.config.PKCEEnabled, authMethod: h.tokenEndpointAuthMethod(metadata, credentials),
 	}
 	authorizationEndpoint := metadata.AuthorizationEndpoint
+	scope := h.requestScopeLocked()
 	h.metadataMu.Unlock()
 	// RFC 6749 section 3.1: the endpoint may carry a query, which must be
 	// retained, but must not carry a fragment.
@@ -2083,8 +2114,8 @@ func (h *OAuthHandler) GetAuthorizationURL(ctx context.Context, state, codeChall
 	params.Set("redirect_uri", transaction.redirectURI)
 	params.Set("state", state)
 
-	if len(h.config.Scopes) > 0 {
-		params.Set("scope", strings.Join(h.config.Scopes, " "))
+	if scope != "" {
+		params.Set("scope", scope)
 	}
 
 	// Without PKCE, a challenge carried in the endpoint query has no verifier.
