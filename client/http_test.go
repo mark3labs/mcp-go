@@ -210,6 +210,90 @@ func TestHTTPClient(t *testing.T) {
 	})
 }
 
+type taskInputHandler struct {
+	roots, sampling, elicitation *mcp.Meta
+}
+
+func (h *taskInputHandler) ListRoots(_ context.Context, req mcp.ListRootsRequest) (*mcp.ListRootsResult, error) {
+	h.roots = req.Params.Meta
+	return &mcp.ListRootsResult{Roots: []mcp.Root{{URI: "file:///reports"}}}, nil
+}
+
+func (h *taskInputHandler) CreateMessage(_ context.Context, req mcp.CreateMessageRequest) (*mcp.CreateMessageResult, error) {
+	h.sampling = req.Params.Meta
+	return &mcp.CreateMessageResult{
+		SamplingMessage: mcp.SamplingMessage{Role: mcp.RoleAssistant, Content: mcp.NewTextContent("ok")},
+		Model:           "test-model",
+	}, nil
+}
+
+func (h *taskInputHandler) Elicit(_ context.Context, req mcp.ElicitationRequest) (*mcp.ElicitationResult, error) {
+	h.elicitation = req.Params.Meta
+	return &mcp.ElicitationResult{ElicitationResponse: mcp.ElicitationResponse{Action: mcp.ElicitationResponseActionAccept}}, nil
+}
+
+func TestStreamableHTTPTaskInputOnResultStream(t *testing.T) {
+	srv := server.NewMCPServer("test", "1", server.WithTaskCapabilities(true, true, true))
+	release := make(chan struct{})
+	meta := mcp.NewMetaFromMap(map[string]any{"trace": "original"})
+	srv.AddTool(mcp.NewTool("find", mcp.WithTaskSupport(mcp.TaskSupportOptional)),
+		func(ctx context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			if answer := server.RootsResponse(req.Params.InputResponses, "folders"); answer != nil {
+				return mcp.NewToolResultText(answer.Roots[0].URI), nil
+			}
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			return server.NewInputRequestBuilder("choose").
+				Roots("folders").
+				Sample("sample", mcp.CreateMessageParams{
+					Messages: []mcp.SamplingMessage{{Role: mcp.RoleUser, Content: mcp.NewTextContent("hi")}}, MaxTokens: 10,
+				}).
+				Elicit("confirm", mcp.ElicitationParams{
+					Message: "Continue?", RequestedSchema: map[string]any{"type": "object"}, Meta: meta,
+				}).ToolResult(), nil
+		})
+	httpServer := servertest.NewTestStreamableHTTPServer(srv)
+	defer httpServer.Close()
+	tr, err := transport.NewStreamableHTTP(httpServer.URL)
+	require.NoError(t, err)
+	handler := &taskInputHandler{}
+	c := NewClient(tr, WithProtocolVersion(mcp.ProtocolVersion20251125),
+		WithRootsHandler(handler), WithSamplingHandler(handler), WithElicitationHandler(handler))
+	defer c.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	require.NoError(t, c.Start(ctx))
+	_, err = c.Initialize(ctx, mcp.InitializeRequest{Params: mcp.InitializeParams{
+		ProtocolVersion: mcp.ProtocolVersion20251125, ClientInfo: mcp.Implementation{Name: "test", Version: "1"},
+	}})
+	require.NoError(t, err)
+	created, err := c.CallTool(ctx, mcp.CallToolRequest{Params: mcp.CallToolParams{Name: "find", Task: &mcp.TaskParams{}}})
+	require.NoError(t, err)
+	close(release)
+	require.NotNil(t, created.Task)
+	id := created.Task.TaskId
+	get := mcp.GetTaskRequest{Params: mcp.GetTaskParams{TaskId: id}}
+	require.Eventually(t, func() bool {
+		task, err := c.GetTask(ctx, get)
+		return err == nil && task.Status == mcp.TaskStatusInputRequired
+	}, 2*time.Second, 10*time.Millisecond)
+	final, err := c.WaitForTask(ctx, get, 10*time.Millisecond)
+	require.NoError(t, err)
+	require.Equal(t, mcp.TaskStatusCompleted, final.Status)
+	result, err := c.TaskResult(ctx, mcp.TaskResultRequest{Params: mcp.TaskResultParams{TaskId: id}})
+	require.NoError(t, err)
+	require.Len(t, result.Content, 1)
+	require.Equal(t, "file:///reports", result.Content[0].(mcp.TextContent).Text)
+	for _, received := range []*mcp.Meta{handler.roots, handler.sampling, handler.elicitation} {
+		require.Equal(t, mcp.RelatedTaskMeta(id), received.GetMetaField(mcp.RelatedTaskMetaKey))
+	}
+	require.Equal(t, "original", handler.elicitation.GetMetaField("trace"))
+	require.Nil(t, meta.GetMetaField(mcp.RelatedTaskMetaKey))
+}
+
 type forwardSamplingResult struct{}
 
 func (forwardSamplingResult) CreateMessage(_ context.Context, request mcp.CreateMessageRequest) (*mcp.CreateMessageResult, error) {

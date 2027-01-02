@@ -19,6 +19,8 @@ var (
 )
 
 // WaitForTask polls a task until it reaches a terminal state or the context is done.
+// For legacy tasks awaiting input, it opens the result stream so the server
+// can reach the client's input handlers even without a listening GET.
 // The server-provided poll interval takes precedence over fallbackPollInterval.
 func (c *Client) WaitForTask(
 	ctx context.Context,
@@ -29,6 +31,7 @@ func (c *Client) WaitForTask(
 		return nil, ErrInvalidFallbackPollInterval
 	}
 
+	var inputErr error
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil, err
@@ -40,6 +43,18 @@ func (c *Client) WaitForTask(
 		}
 		if result.Status.IsTerminal() {
 			return result, nil
+		}
+		if inputErr != nil {
+			return nil, fmt.Errorf("task input: %w", inputErr)
+		}
+		if result.Status == mcp.TaskStatusInputRequired && !c.isModern() {
+			// A failed or cancelled task also returns a JSON-RPC error from
+			// tasks/result. Check its terminal status before reporting the error.
+			_, inputErr = c.TaskResult(ctx, mcp.TaskResultRequest{
+				Header: outboundHeader(request.Header, request.Method),
+				Params: mcp.TaskResultParams{TaskId: request.Params.TaskId},
+			})
+			continue
 		}
 
 		interval := fallbackPollInterval

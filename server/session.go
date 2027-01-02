@@ -12,6 +12,32 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 )
 
+// Sampling has both method-specific parameters and common request metadata.
+// Both belong in the same params object on the wire.
+func samplingRPCRequest(id int64, req mcp.CreateMessageRequest) mcp.JSONRPCRequest {
+	return mcp.JSONRPCRequest{
+		JSONRPC: mcp.JSONRPC_VERSION,
+		ID:      mcp.NewRequestId(id),
+		Request: mcp.Request{Method: string(mcp.MethodSamplingCreateMessage)},
+		Params: struct {
+			mcp.CreateMessageParams
+			mcp.RequestParams
+		}{req.CreateMessageParams, req.Params},
+	}
+}
+
+func rootsRPCRequest(id int64, req mcp.ListRootsRequest) mcp.JSONRPCRequest {
+	rpc := mcp.JSONRPCRequest{
+		JSONRPC: mcp.JSONRPC_VERSION,
+		ID:      mcp.NewRequestId(id),
+		Request: mcp.Request{Method: string(mcp.MethodListRoots)},
+	}
+	if req.Params.Meta != nil {
+		rpc.Params = req.Params
+	}
+	return rpc
+}
+
 // ClientSession represents an active session that can be used by MCPServer to interact with client.
 type ClientSession interface {
 	// Initialize marks session as fully initialized and ready for notifications

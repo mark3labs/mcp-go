@@ -54,6 +54,8 @@ type taskEntry struct {
 	cancelFunc context.CancelFunc // Function to cancel the task
 	done       chan struct{}      // Channel to signal task completion
 	completed  bool               // Whether the task has been completed (guards done channel closure)
+	// A waiting tasks/result POST offers its stream only to this task.
+	resultStreams chan *requestScopedSSE
 	// createdHookDone, under tasksMu, says the created hook has returned;
 	// until then the hook of a completion or cancellation waits in
 	// pendingHooks, which createTask runs after the created hook. A task's
@@ -2472,22 +2474,7 @@ func (s *MCPServer) handleToolCall(
 		finalHandler = m(finalHandler)
 	}
 
-	result, err := finalHandler(ctx, request)
-	if err != nil {
-		return nil, handlerError(ctx, id, err)
-	}
-
-	// A handler may ask the client for more input before it can finish
-	// (SEP-2322). Clients using protocol version 2026-07-28 or later receive
-	// the request and retry; for older clients the requests are fulfilled here
-	// with the server-initiated calls they understand, and the handler is
-	// re-invoked with the answers.
-	result, err = resolveMultiRoundTrip(ctx, s, result, callToolResultNeedsInput,
-		func(ctx context.Context, roundTrip mcp.MultiRoundTripParams) (*mcp.CallToolResult, error) {
-			retried := request
-			retried.Params.MultiRoundTripParams = roundTrip
-			return finalHandler(ctx, retried)
-		})
+	result, err := s.callToolWithInput(ctx, finalHandler, request, nil)
 	if err != nil {
 		return nil, handlerError(ctx, id, err)
 	}
@@ -2515,6 +2502,31 @@ func (s *MCPServer) handleToolCall(
 	}
 
 	return s.limitToolResult(result), nil
+}
+
+// callToolWithInput runs the handler and fulfills input requests on behalf
+// of clients that predate multi round-trip support (SEP-2322).
+func (s *MCPServer) callToolWithInput(
+	ctx context.Context,
+	handler ToolHandlerFunc,
+	request mcp.CallToolRequest,
+	task *taskEntry,
+) (*mcp.CallToolResult, error) {
+	result, err := handler(ctx, request)
+	if err != nil {
+		return nil, err
+	}
+
+	bridgeCtx := ctx
+	if task != nil {
+		bridgeCtx = context.WithValue(ctx, taskInputKey{}, task)
+	}
+	return resolveMultiRoundTrip(bridgeCtx, s, result, callToolResultNeedsInput,
+		func(_ context.Context, roundTrip mcp.MultiRoundTripParams) (*mcp.CallToolResult, error) {
+			retried := request
+			retried.Params.MultiRoundTripParams = roundTrip
+			return handler(ctx, retried)
+		})
 }
 
 // limitToolResult returns result when it fits in the configured limit.
@@ -2790,8 +2802,7 @@ func (s *MCPServer) executeRegularToolAsTask(
 		finalHandler = m(finalHandler)
 	}
 
-	result, err := finalHandler(taskCtx, request)
-
+	result, err := s.callToolWithInput(taskCtx, finalHandler, request, entry)
 	if err != nil {
 		// If the error is due to context cancellation, don't mark as failed.
 		// The cancelTask method will handle setting the proper status.
@@ -2943,13 +2954,37 @@ func (s *MCPServer) handleListTasks(
 	return &result, nil
 }
 
+// A result request can arrive before the task asks for input. Offer this
+// POST's stream until completion, including across multiple rounds of input.
+func (entry *taskEntry) waitForResult(ctx context.Context) error {
+	select {
+	case <-entry.done:
+		return nil
+	default:
+	}
+	var streams chan<- *requestScopedSSE
+	stream, _ := ctx.Value(requestScopedSSEKey{}).(*requestScopedSSE)
+	if stream != nil {
+		streams = entry.resultStreams
+	}
+	for {
+		select {
+		case <-entry.done:
+			return nil
+		case streams <- stream:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
 // handleTaskResult handles tasks/result requests to get task results.
 func (s *MCPServer) handleTaskResult(
 	ctx context.Context,
 	id any,
 	request mcp.TaskResultRequest,
 ) (*mcp.TaskResultResult, *requestError) {
-	task, done, err := s.getTask(ctx, request.Params.TaskId)
+	entry, err := s.getTaskEntry(ctx, request.Params.TaskId)
 	if err != nil {
 		return nil, &requestError{
 			id:   id,
@@ -2958,22 +2993,12 @@ func (s *MCPServer) handleTaskResult(
 		}
 	}
 
-	// Wait for task completion if not terminal
-	if !task.Status.IsTerminal() {
-		select {
-		case <-done:
-			// Task completed
-		case <-ctx.Done():
-			return nil, &requestError{
-				id:   id,
-				code: mcp.REQUEST_INTERRUPTED,
-				err:  ctx.Err(),
-			}
-		}
+	if err := entry.waitForResult(ctx); err != nil {
+		return nil, &requestError{id: id, code: mcp.REQUEST_INTERRUPTED, err: err}
 	}
 
 	// Re-fetch the task entry to get the final result/error under lock
-	entry, err := s.getTaskEntry(ctx, request.Params.TaskId)
+	entry, err = s.getTaskEntry(ctx, request.Params.TaskId)
 	if err != nil {
 		return nil, &requestError{
 			id:   id,
@@ -3163,6 +3188,9 @@ func (s *MCPServer) createTask(ctx context.Context, taskID string, toolName stri
 		done:      make(chan struct{}),
 	}
 	entry.stdioOwner, _ = ClientSessionFromContext(ctx).(*stdioListener)
+	if _, ok := ClientSessionFromContext(ctx).(*streamableHttpSession); ok {
+		entry.resultStreams = make(chan *requestScopedSSE)
+	}
 
 	// Single critical section for check + increment + insert
 	s.tasksMu.Lock()

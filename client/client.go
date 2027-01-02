@@ -1135,6 +1135,16 @@ func invalidParams(request transport.JSONRPCRequest, err error) *transport.JSONR
 	return transport.NewJSONRPCErrorResponse(request.ID, mcp.INVALID_PARAMS, err.Error(), nil)
 }
 
+// incomingRequestParams preserves the common _meta field on methods whose
+// typed parameters do not include it.
+func incomingRequestParams(request transport.JSONRPCRequest) mcp.RequestParams {
+	params, _ := request.Params.(map[string]any)
+	if meta, ok := params["_meta"].(map[string]any); ok {
+		return mcp.RequestParams{Meta: mcp.NewMetaFromMap(meta)}
+	}
+	return mcp.RequestParams{}
+}
+
 // handleSamplingRequestTransport handles sampling requests at the transport level.
 func (c *Client) handleSamplingRequestTransport(ctx context.Context, request transport.JSONRPCRequest) (*transport.JSONRPCResponse, error) {
 	if c.samplingHandler == nil {
@@ -1183,6 +1193,7 @@ func (c *Client) handleSamplingRequestTransport(ctx context.Context, request tra
 	mcpRequest := mcp.CreateMessageRequest{
 		Request: mcp.Request{
 			Method: string(mcp.MethodSamplingCreateMessage),
+			Params: incomingRequestParams(request),
 		},
 		CreateMessageParams: params,
 	}
@@ -1230,6 +1241,7 @@ func (c *Client) handleListRootsRequestTransport(ctx context.Context, request tr
 	mcpRequest := mcp.ListRootsRequest{
 		Request: mcp.Request{
 			Method: string(mcp.MethodListRoots),
+			Params: incomingRequestParams(request),
 		},
 	}
 
