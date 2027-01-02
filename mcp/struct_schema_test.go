@@ -2,7 +2,11 @@ package mcp
 
 import (
 	"encoding/json"
+	"maps"
+	"slices"
+	"strconv"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -401,13 +405,293 @@ func TestSchemaFor_NilMaps(t *testing.T) {
 
 func TestSchemaFor_UnsupportedRoot(t *testing.T) {
 	for name, schemaForRaw := range map[string]func() (json.RawMessage, error){
-		"map with integer keys": SchemaForRaw[map[int]int],
-		"func":                  SchemaForRaw[func()],
+		"map with struct keys": SchemaForRaw[map[struct{}]int],
+		"custom encoded map":   SchemaForRaw[seatSet],
+		"func":                 SchemaForRaw[func()],
 	} {
 		t.Run(name, func(t *testing.T) {
 			raw, err := schemaForRaw()
 			require.NoError(t, err)
 			assert.JSONEq(t, "null", string(raw))
+		})
+	}
+}
+
+type textKey struct{ id int }
+
+func (k textKey) MarshalText() ([]byte, error) { return []byte(strconv.Itoa(k.id)), nil }
+
+func (k *textKey) UnmarshalText(text []byte) (err error) {
+	k.id, err = strconv.Atoi(string(text))
+	return err
+}
+
+type floorPlan struct {
+	Name   string             `json:"name"`
+	Floors map[int]*floorPlan `json:"floors"`
+}
+
+type seatTree map[int]seatTree
+
+type seatSet map[int]bool
+
+func (s seatSet) MarshalJSON() ([]byte, error) {
+	return json.Marshal(slices.Sorted(maps.Keys(s)))
+}
+
+func (s *seatSet) UnmarshalJSON(data []byte) error {
+	var seats []int
+	if err := json.Unmarshal(data, &seats); err != nil || seats == nil {
+		return err
+	}
+	*s = make(seatSet, len(seats))
+	for _, seat := range seats {
+		(*s)[seat] = true
+	}
+	return nil
+}
+
+type queueEntry struct {
+	Name string      `json:"name"`
+	Next *queueEntry `json:"next,omitempty"`
+}
+
+func TestSchemaFor_NonStringMapKeys(t *testing.T) {
+	type guest struct {
+		Name string `json:"name" jsonschema_description:"Guest name"`
+		Age  int    `json:"age,string"`
+	}
+	type request struct {
+		First    string                    `json:"first"`
+		Seats    map[int]string            `json:"seats" jsonschema:"Guest by seat number"`
+		Unsigned map[uint8]bool            `json:"unsigned,omitempty"`
+		Text     map[textKey]float64       `json:"text"`
+		Pointer  *map[int64]string         `json:"pointer"`
+		Slice    []map[int]string          `json:"slice"`
+		Array    [1]map[int]string         `json:"array"`
+		Nested   map[string]map[int][]bool `json:"nested"`
+		Guests   map[int]guest             `json:"guests"`
+		Tree     seatTree                  `json:"tree"`
+		Plan     floorPlan                 `json:"plan"`
+		Queues   map[int][]queueEntry      `json:"queues"`
+		Set      seatSet                   `json:"set" jsonschema:"Free seats"`
+		Sets     map[int]seatSet           `json:"sets"`
+		Last     string                    `json:"last"`
+	}
+
+	raw, err := SchemaForRaw[request]()
+	require.NoError(t, err)
+	compiled := compileRoundTripSchema(t, raw)
+
+	for name, value := range map[string]request{
+		"nil maps": {},
+		"filled maps": {
+			Seats:    map[int]string{-1: "a", 12: "b"},
+			Unsigned: map[uint8]bool{255: true},
+			Text:     map[textKey]float64{{id: 7}: 0.5},
+			Pointer:  &map[int64]string{1: "a"},
+			Slice:    []map[int]string{{1: "a"}, nil},
+			Array:    [1]map[int]string{{1: "a"}},
+			Nested:   map[string]map[int][]bool{"a": {1: {true}, 2: nil}},
+			Guests:   map[int]guest{1: {Name: "Ana", Age: 30}},
+			Tree:     seatTree{1: {2: nil}},
+			Plan:     floorPlan{Floors: map[int]*floorPlan{1: {Name: "a"}, 2: nil}},
+			Queues:   map[int][]queueEntry{1: {{Name: "a", Next: &queueEntry{Name: "b"}}}},
+			Set:      seatSet{2: true, 1: true},
+			Sets:     map[int]seatSet{1: {3: true}},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			encoded, err := json.Marshal(value)
+			require.NoError(t, err)
+			assert.NoError(t, compiled.Validate(decodeRoundTripJSON(t, string(encoded))))
+
+			var decoded request
+			require.NoError(t, json.Unmarshal(encoded, &decoded))
+			assert.Equal(t, value, decoded)
+		})
+	}
+
+	var schema struct {
+		Properties map[string]map[string]any `json:"properties"`
+		Required   []string                  `json:"required"`
+	}
+	require.NoError(t, json.Unmarshal(raw, &schema))
+
+	t.Run("checks values and keeps field tags", func(t *testing.T) {
+		assert.Equal(t, map[string]any{
+			"type":                 []any{"null", "object"},
+			"description":          "Guest by seat number",
+			"additionalProperties": map[string]any{"type": "string"},
+		}, schema.Properties["seats"])
+		assert.Equal(t, map[string]any{
+			"name": map[string]any{"type": "string", "description": "Guest name"},
+			"age":  map[string]any{"type": "string"},
+		}, schema.Properties["guests"]["additionalProperties"].(map[string]any)["properties"])
+		assert.Equal(t, map[string]any{"description": "Free seats"}, schema.Properties["set"])
+	})
+
+	t.Run("keeps field order and omitempty", func(t *testing.T) {
+		assert.Equal(t, []string{
+			"first", "seats", "text", "pointer", "slice", "array", "nested", "guests", "tree", "plan", "queues", "set", "sets", "last",
+		}, schema.Required)
+	})
+
+	t.Run("a root map is an object", func(t *testing.T) {
+		root, err := SchemaForRaw[map[int]string]()
+		require.NoError(t, err)
+		assert.JSONEq(t, `{"type": "object", "additionalProperties": {"type": "string"}}`, string(root))
+
+		root, err = SchemaForRaw[map[int]queueEntry]()
+		require.NoError(t, err)
+		assert.JSONEq(t, `{"type": "object", "additionalProperties": true}`, string(root))
+	})
+
+	t.Run("types encoding/json cannot write stay out", func(t *testing.T) {
+		type unsupported struct {
+			Name      string           `json:"name"`
+			StructKey map[struct{}]int `json:"struct_key"`
+			FloatKey  map[float64]int  `json:"float_key"`
+			Func      func()           `json:"func"`
+			Funcs     map[int]func()   `json:"funcs"`
+			Pointer   *func()          `json:"pointer"`
+			Slice     []chan int       `json:"slice"`
+		}
+		raw, err := SchemaForRaw[unsupported]()
+		require.NoError(t, err)
+		assert.JSONEq(t, `{
+			"type": "object",
+			"properties": {"name": {"type": "string"}},
+			"required": ["name"],
+			"additionalProperties": false
+		}`, string(raw))
+	})
+}
+
+type (
+	selfPointer   *selfPointer
+	firstPointer  *secondPointer
+	secondPointer *firstPointer
+	pointerSlice  *[]pointerSlice
+	pointerStruct *struct{ Next pointerStruct }
+	selfSlice     []selfSlice
+)
+
+func TestSchemaFor_NonStringMapKeysEndlessValues(t *testing.T) {
+	type holder struct {
+		Nested map[string][]selfPointer `json:"nested"`
+	}
+	type taggedPointer struct {
+		Kind string      `json:"kind" jsonschema:"enum=a"`
+		Self selfPointer `json:"self"`
+	}
+	type taggedSlice struct {
+		Kind string    `json:"kind" jsonschema:"enum=a"`
+		Self selfSlice `json:"self"`
+	}
+	type taggedCycle struct {
+		Kind  string      `json:"kind" jsonschema:"enum=a"`
+		Queue queueEntry  `json:"queue"`
+		Self  selfPointer `json:"self"`
+	}
+	type cycleFirst struct {
+		Next *cycleFirst `json:"next,omitempty"`
+		Self selfPointer `json:"self,omitempty"`
+	}
+	type cycleLast struct {
+		Self selfPointer `json:"self,omitempty"`
+		Next *cycleLast  `json:"next,omitempty"`
+	}
+	type Embedded struct{ Self selfPointer }
+	type shadowed struct {
+		Embedded
+		Self string
+	}
+	type named struct {
+		Embedded `json:"embedded"`
+		Self     string
+	}
+	type Lower struct {
+		Self selfPointer `json:"self"`
+	}
+	type Upper struct{ Self string }
+	// Go promotes neither Self field, but JSON selects both.
+	type ambiguous struct {
+		Lower
+		Upper
+	}
+
+	const leftOut = `{"type": "object", "properties": {}, "additionalProperties": false}`
+	for name, tc := range map[string]struct {
+		schema func() (json.RawMessage, error)
+		want   string
+	}{
+		"pointer to itself":      {SchemaForRaw[struct{ V map[int]selfPointer }], leftOut},
+		"pointers to each other": {SchemaForRaw[struct{ V map[int]firstPointer }], leftOut},
+		"pointer to its slice":   {SchemaForRaw[struct{ V map[int]pointerSlice }], leftOut},
+		"pointer to its struct":  {SchemaForRaw[struct{ V map[int]pointerStruct }], leftOut},
+		"inside a struct value":  {SchemaForRaw[struct{ V map[int]holder }], leftOut},
+		"inside a tagged struct": {SchemaForRaw[struct{ V map[int]taggedPointer }], leftOut},
+		"inside a nested map": {SchemaForRaw[struct {
+			V map[string]map[int]selfPointer
+		}], leftOut},
+		"root map":                     {SchemaForRaw[map[int]selfPointer], `null`},
+		"before a reported cycle":      {SchemaForRaw[struct{ V map[int]cycleLast }], leftOut},
+		"after a cycle behind a tag":   {SchemaForRaw[struct{ V map[int]taggedCycle }], leftOut},
+		"in a named embedded struct":   {SchemaForRaw[struct{ V map[int]named }], leftOut},
+		"in a field only JSON selects": {SchemaForRaw[struct{ V map[int]ambiguous }], leftOut},
+		"after a reported cycle": {SchemaForRaw[struct{ V map[int]cycleFirst }], `{
+			"type": "object",
+			"properties": {"V": {"type": ["null", "object"], "additionalProperties": true}},
+			"required": ["V"],
+			"additionalProperties": false
+		}`},
+		"in a shadowed field": {SchemaForRaw[struct{ V map[int]shadowed }], `{
+			"type": "object",
+			"properties": {"V": {
+				"type": ["null", "object"],
+				"additionalProperties": {
+					"type": "object",
+					"properties": {"Self": {"type": "string"}},
+					"required": ["Self"],
+					"additionalProperties": false
+				}
+			}},
+			"required": ["V"],
+			"additionalProperties": false
+		}`},
+		"slice in a tagged struct": {SchemaForRaw[struct{ V map[int]taggedSlice }], `{
+			"type": "object",
+			"properties": {"V": {
+				"type": ["null", "object"],
+				"additionalProperties": {
+					"type": "object",
+					"properties": {"kind": {"type": "string", "enum": ["a"]}},
+					"required": ["kind"],
+					"additionalProperties": false
+				}
+			}},
+			"required": ["V"],
+			"additionalProperties": false
+		}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			type result struct {
+				raw json.RawMessage
+				err error
+			}
+			done := make(chan result, 1)
+			go func() {
+				raw, err := tc.schema()
+				done <- result{raw, err}
+			}()
+			select {
+			case got := <-done:
+				require.NoError(t, got.err)
+				assert.JSONEq(t, tc.want, string(got.raw))
+			case <-time.After(10 * time.Second):
+				t.Fatal("schema generation did not return")
+			}
 		})
 	}
 }

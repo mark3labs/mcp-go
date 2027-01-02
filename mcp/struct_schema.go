@@ -30,7 +30,14 @@ func schemaFor[T any]() (*jsonschema.Schema, error) {
 			return nil, err
 		}
 		schema, err = state.schemaForFieldType(reflect.TypeFor[T](), opts, false)
-	} else if schema != nil { // nil if native inference does not support T
+	} else if schema == nil { // native inference does not support T
+		if !hasCustomJSONEncoding(reflect.TypeFor[T](), false) {
+			schema, err = state.schemaForFieldType(reflect.TypeFor[T](), opts, false)
+		}
+		if schema != nil && reflect.TypeFor[T]().Kind() == reflect.Map {
+			schema.Type, schema.Types = "object", nil
+		}
+	} else {
 		rootType := schema.Type
 		schema, err = state.reconcileNativeSchema(reflect.TypeFor[T](), schema, opts, false)
 		if err == nil && rootType == "object" {
@@ -56,16 +63,16 @@ func supportsSchemaTagFallback(t reflect.Type) bool {
 }
 
 func supportsSchemaTagFallbackType(t reflect.Type, seen map[reflect.Type]bool) bool {
+	if seen[t] {
+		return true
+	}
+	seen[t] = true
 	switch t.Kind() {
 	case reflect.Pointer, reflect.Array, reflect.Slice:
 		return supportsSchemaTagFallbackType(t.Elem(), seen)
 	case reflect.Map:
 		return supportsSchemaTagFallbackType(t.Elem(), seen)
 	case reflect.Struct:
-		if seen[t] {
-			return true
-		}
-		seen[t] = true
 		for i := 0; i < t.NumField(); i++ {
 			field := t.Field(i)
 			fieldType := field.Type
@@ -175,17 +182,24 @@ func (s *schemaFallbackState) schemaForFieldType(
 	addressable bool,
 ) (*jsonschema.Schema, error) {
 	schema, err := jsonschema.ForType(t, opts)
-	if err == nil {
+	switch {
+	case err == nil && schema != nil:
 		return s.reconcileNativeSchema(t, schema, opts, addressable)
-	}
-	if !isJSONSchemaTagOptionError(err) || !supportsSchemaTagFallback(t) {
+	case err == nil:
+		// Native inference leaves out maps without string keys and every type
+		// built from them. The cases below describe those; the rest stay out,
+		// unless they write their own JSON, which can be any value.
+		if hasCustomJSONEncoding(t, addressable) {
+			return &jsonschema.Schema{}, nil
+		}
+	case !isJSONSchemaTagOptionError(err) || !supportsSchemaTagFallback(t):
 		return schema, err
 	}
 
 	switch t.Kind() {
 	case reflect.Pointer:
 		schema, err := s.schemaForFieldType(t.Elem(), opts, true)
-		if err == nil && schema.Type != "" {
+		if err == nil && schema != nil && schema.Type != "" {
 			schema.Types = []string{"null", schema.Type}
 			schema.Type = ""
 		}
@@ -194,7 +208,7 @@ func (s *schemaFallbackState) schemaForFieldType(
 		return s.schemaForStructFields(t, opts, addressable)
 	case reflect.Array, reflect.Slice:
 		items, itemErr := s.schemaForFieldType(t.Elem(), opts, addressable || t.Kind() == reflect.Slice)
-		if itemErr != nil {
+		if itemErr != nil || items == nil {
 			return nil, itemErr
 		}
 		schema := &jsonschema.Schema{Type: "array", Items: items}
@@ -208,11 +222,11 @@ func (s *schemaFallbackState) schemaForFieldType(
 		}
 		return schema, nil
 	case reflect.Map:
-		if t.Key().Kind() != reflect.String {
+		if !isJSONObjectKey(t.Key()) {
 			return nil, err
 		}
-		values, valueErr := s.schemaForFieldType(t.Elem(), opts, false)
-		if valueErr != nil {
+		values, valueErr := s.schemaForMapValues(t, opts)
+		if valueErr != nil || values == nil {
 			return nil, valueErr
 		}
 		return &jsonschema.Schema{Types: []string{"null", "object"}, AdditionalProperties: values}, nil
@@ -221,8 +235,167 @@ func (s *schemaFallbackState) schemaForFieldType(
 	}
 }
 
+// schemaForMapValues describes the values of map type t. Native inference does
+// not look inside maps without string keys, so it never reports a value type it
+// cannot describe there, such as a recursive one. Those maps allow any value
+// instead of being left out of the schema. They do stay out if native inference
+// would never return for the value type.
+func (s *schemaFallbackState) schemaForMapValues(t reflect.Type, opts *jsonschema.ForOptions) (*jsonschema.Schema, error) {
+	if t.Key().Kind() == reflect.String {
+		return s.schemaForFieldType(t.Elem(), opts, false)
+	}
+	if s.active[t] {
+		return &jsonschema.Schema{}, nil
+	}
+	if !nativeInferenceReportsCycle(t.Elem()) && !nativeInferenceReturns(t.Elem()) {
+		return nil, nil
+	}
+	s.active[t] = true
+	defer delete(s.active, t)
+
+	values, err := s.schemaForFieldType(t.Elem(), opts, false)
+	if err != nil {
+		return &jsonschema.Schema{}, nil
+	}
+	return values, nil
+}
+
+// nativeInferenceReportsCycle reports whether jsonschema.ForType stops at a
+// cycle error for t. It never reaches the types after that cycle, so they do
+// not matter. A rejected tag ends the search: the tag fallback that follows
+// goes on to the remaining fields.
+func nativeInferenceReportsCycle(t reflect.Type) bool {
+	reported := false
+	done := make(map[reflect.Type]bool)
+	var path []reflect.Type
+	// walk returns false where native inference stops or never returns.
+	var walk func(reflect.Type) bool
+	walk = func(t reflect.Type) bool {
+		if done[t] {
+			return true
+		}
+		if i := slices.Index(path, t); i >= 0 {
+			reported = slices.ContainsFunc(path[i:], hasNativeCycleCheck)
+			return false
+		}
+		path = append(path, t)
+		if t.Kind() == reflect.Struct {
+			for _, field := range nativeInferenceFields(t) {
+				if !walk(field.Type) || rejectsSchemaTag(field) {
+					return false
+				}
+			}
+		} else {
+			for _, next := range nativeInferenceTypes(t) {
+				if !walk(next) {
+					return false
+				}
+			}
+		}
+		path = path[:len(path)-1]
+		done[t] = true
+		return true
+	}
+	walk(t)
+	return reported
+}
+
+// hasNativeCycleCheck reports whether native inference notices that it visits t
+// again. It checks only named types that are not pointers, so it never returns
+// for a cycle without one, as in type P *P.
+func hasNativeCycleCheck(t reflect.Type) bool {
+	return t.Name() != "" && t.Kind() != reflect.Pointer
+}
+
+// rejectsSchemaTag reports whether native inference returns an error for the
+// jsonschema tag of field: an empty tag, or one that begins with "WORD=".
+func rejectsSchemaTag(field reflect.StructField) bool {
+	tag, ok := field.Tag.Lookup("jsonschema")
+	word, _, option := strings.Cut(tag, "=")
+	return ok && (tag == "" || option && !strings.ContainsAny(word, " \t\n"))
+}
+
+// nativeInferenceReturns reports whether jsonschema.ForType returns for t and
+// for every type inside it, in any order.
+func nativeInferenceReturns(t reflect.Type) bool {
+	const active, done = 1, 2
+	state := make(map[reflect.Type]int)
+	// A cycle through one of these types is safe, so each starts a new walk.
+	starts := []reflect.Type{t}
+	var walk func(reflect.Type) bool
+	walk = func(t reflect.Type) bool {
+		if state[t] != 0 {
+			return state[t] == done
+		}
+		state[t] = active
+		for _, next := range nativeInferenceTypes(t) {
+			if hasNativeCycleCheck(next) {
+				starts = append(starts, next)
+			} else if !walk(next) {
+				return false
+			}
+		}
+		state[t] = done
+		return true
+	}
+	for len(starts) > 0 {
+		next := starts[0]
+		starts = starts[1:]
+		if !walk(next) {
+			return false
+		}
+	}
+	return true
+}
+
+// nativeInferenceTypes returns the types inside t that native inference visits,
+// either for t itself or for a field that is rebuilt because JSON selects it.
+func nativeInferenceTypes(t reflect.Type) []reflect.Type {
+	switch t.Kind() {
+	case reflect.Pointer, reflect.Array, reflect.Slice:
+		return []reflect.Type{t.Elem()}
+	case reflect.Map:
+		if t.Key().Kind() == reflect.String {
+			return []reflect.Type{t.Elem()}
+		}
+	case reflect.Struct:
+		var types []reflect.Type
+		for _, field := range nativeInferenceFields(t) {
+			types = append(types, field.Type)
+		}
+		// A recursive embedding still returns the selected fields.
+		selected, _ := selectedJSONFields(t)
+		for _, field := range selected {
+			types = append(types, field.field.Type)
+		}
+		return types
+	}
+	return nil
+}
+
+// nativeInferenceFields returns the fields of struct type t in the order native
+// inference visits them. It skips embedded fields but not their promoted fields.
+func nativeInferenceFields(t reflect.Type) []reflect.StructField {
+	return slices.DeleteFunc(reflect.VisibleFields(t), func(field reflect.StructField) bool {
+		return field.Anonymous || fieldJSONInfo(field).omit
+	})
+}
+
+// isJSONObjectKey reports whether encoding/json can write t as an object key.
+func isJSONObjectKey(t reflect.Type) bool {
+	switch t.Kind() {
+	case reflect.String,
+		reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+		return true
+	default:
+		return t.Implements(reflect.TypeFor[encoding.TextMarshaler]())
+	}
+}
+
 // reconcileNativeSchema preserves native leaf schemas and rebuilds struct
-// properties only when Go-name visibility disagrees with JSON field selection.
+// properties only when Go-name visibility disagrees with JSON field selection
+// or native inference left a field out.
 // It also lets maps be null: encoding/json encodes a nil map as null, like a
 // nil slice, but native inference allows null only for slices and pointers.
 func (s *schemaFallbackState) reconcileNativeSchema(
@@ -249,7 +422,10 @@ func (s *schemaFallbackState) reconcileNativeSchema(
 		if selectionErr != nil {
 			return nil, selectionErr
 		}
-		if !matches {
+		omitted := slices.ContainsFunc(fields, func(field jsonSchemaField) bool {
+			return schema.Properties[field.info.name] == nil
+		})
+		if !matches || omitted {
 			preserved := make(map[string]*jsonschema.Schema, len(fields))
 			for _, field := range fields {
 				source, ok := native[field.info.name]
@@ -280,7 +456,7 @@ func (s *schemaFallbackState) reconcileNativeSchema(
 		if schema.Type == "object" {
 			schema.Type, schema.Types = "", []string{"null", "object"}
 		}
-		if t.Key().Kind() == reflect.String {
+		if isJSONObjectKey(t.Key()) {
 			schema.AdditionalProperties, err = s.reconcileNativeSchema(t.Elem(), schema.AdditionalProperties, opts, false)
 		}
 	}
@@ -476,7 +652,7 @@ func optionalOutputFields(t reflect.Type, properties map[string]any, additional 
 	if hasCustomJSONEncoding(t, addressable) {
 		return nil
 	}
-	if t.Kind() == reflect.Map && t.Key().Kind() == reflect.String {
+	if t.Kind() == reflect.Map && isJSONObjectKey(t.Key()) {
 		adjustOutputProperty(t.Elem(), additional, false)
 	}
 	if t.Kind() != reflect.Struct || len(properties) == 0 {
@@ -530,7 +706,7 @@ func applyQuotedFieldTags(t reflect.Type, schema *jsonschema.Schema, addressable
 	case reflect.Array:
 		applyQuotedFieldTags(t.Elem(), schema.Items, addressable)
 	case reflect.Map:
-		if t.Key().Kind() == reflect.String {
+		if isJSONObjectKey(t.Key()) {
 			applyQuotedFieldTags(t.Elem(), schema.AdditionalProperties, false)
 		}
 	case reflect.Struct:
@@ -617,7 +793,7 @@ func applyStructFieldTagsToType(t reflect.Type, schema *jsonschema.Schema, apply
 	case reflect.Array, reflect.Slice:
 		applyStructFieldTagsToType(t.Elem(), schema.Items, applyTags)
 	case reflect.Map:
-		if t.Key().Kind() == reflect.String {
+		if isJSONObjectKey(t.Key()) {
 			applyStructFieldTagsToType(t.Elem(), schema.AdditionalProperties, applyTags)
 		}
 	}
