@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"errors"
 
 	"github.com/mark3labs/mcp-go/mcp"
 )
@@ -27,4 +28,22 @@ func resourceNotFoundCode(ctx context.Context) int {
 // invalid parameter, so clients need the URI to recognize it.
 func resourceNotFoundData(uri string) any {
 	return map[string]any{"uri": uri}
+}
+
+// resourceHandlerError reports an error returned by a resource handler.
+//
+// A handler can find that there is no resource at the requested URI, above all
+// the handler of a template. It says so with ErrResourceNotFound, and the
+// client gets the same error as for a URI without a handler.
+func resourceHandlerError(ctx context.Context, id any, uri string, err error) *requestError {
+	var exposed *exposedHandlerError
+	if errors.As(err, &exposed) || !errors.Is(err, ErrResourceNotFound) {
+		return handlerError(ctx, id, err)
+	}
+	return &requestError{
+		id:   id,
+		code: resourceNotFoundCode(ctx),
+		err:  err,
+		data: resourceNotFoundData(uri),
+	}
 }

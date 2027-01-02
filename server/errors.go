@@ -9,7 +9,10 @@ import (
 
 var (
 	// Common server errors
-	ErrUnsupported      = errors.New("not supported")
+	ErrUnsupported = errors.New("not supported")
+	// ErrResourceNotFound indicates that there is no resource at the requested
+	// URI. A resource handler returns it, or an error that wraps it, to report
+	// that to the client.
 	ErrResourceNotFound = errors.New("resource not found")
 	ErrPromptNotFound   = errors.New("prompt not found")
 	ErrToolNotFound     = errors.New("tool not found")
