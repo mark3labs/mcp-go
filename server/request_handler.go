@@ -765,6 +765,7 @@ func invokeRequestHandler[Request, Result any](
 			} else {
 				cause = fmt.Errorf("internal panic: %v", recovered)
 			}
+			logRequestPanic(ctx, id, cause)
 			message := "internal error"
 			err = &requestError{id: id, code: mcp.INTERNAL_ERROR, err: cause, message: &message}
 		}

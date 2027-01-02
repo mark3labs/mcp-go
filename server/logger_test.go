@@ -49,6 +49,46 @@ func TestWithLogger_NilIsNoOp(t *testing.T) {
 	require.Nil(t, s.requestLogger, "WithLogger(nil) must leave requestLogger unset")
 }
 
+func TestRequestPanicLogsDetailsWithoutErrorHook(t *testing.T) {
+	tests := []struct {
+		name       string
+		withLogger bool
+	}{
+		{name: "default logger"},
+		{name: "configured logger", withLogger: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			logger := newLoggerCapturingTo(&buf)
+			var opts []ServerOption
+			if tt.withLogger {
+				opts = append(opts, WithLogger(logger))
+			} else {
+				previous := slog.Default()
+				slog.SetDefault(logger)
+				t.Cleanup(func() { slog.SetDefault(previous) })
+			}
+
+			s := NewMCPServer("logger-srv", "1.0", opts...)
+			s.AddPrompt(mcp.NewPrompt("boom"), func(context.Context, mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+				panic(errors.New("private handler detail"))
+			})
+			resp := s.HandleMessage(t.Context(), []byte(`{"jsonrpc":"2.0","id":7,"method":"prompts/get","params":{"name":"boom"}}`))
+			rpcErr, ok := resp.(mcp.JSONRPCError)
+			require.True(t, ok)
+			assert.Equal(t, "internal error", rpcErr.Error.Message)
+
+			line := findLine(decodeLines(t, &buf), "mcp.request.panic")
+			require.NotNil(t, line)
+			assert.Equal(t, "ERROR", line["level"])
+			assert.Equal(t, float64(7), line["mcp.request.id"])
+			assert.Equal(t, "internal panic: private handler detail", line["error"])
+			assert.Contains(t, line["stack"], "(*MCPServer).handleGetPrompt")
+		})
+	}
+}
+
 // TestWithLogger_RequestLine covers startMessageLog's two outcomes — a
 // successful dispatch (resp == nil) and a JSON-RPC error response.
 func TestWithLogger_RequestLine(t *testing.T) {

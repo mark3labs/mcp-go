@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"net/http"
+	"runtime/debug"
 	"slices"
 	"time"
 
@@ -36,8 +37,11 @@ const (
 //   - One mcp.tool line per tool handler invocation, at level INFO, with
 //     attributes mcp.tool.name, duration_s, outcome
 //     (ok|error|error_result), and error (when set).
+//   - One mcp.request.panic line per panic recovered by the request dispatcher,
+//     at level ERROR, with the request ID, cause, and stack trace.
 //
-// A nil logger is treated as a no-op (no lines are emitted).
+// A nil logger disables request and tool logs. Panic logs use slog.Default()
+// when no logger is configured.
 //
 // The provided slog.Handler is invoked with the request's context.Context,
 // so handlers that read trace context (e.g. the OpenTelemetry slog bridge
@@ -53,6 +57,18 @@ func WithLogger(logger *slog.Logger) ServerOption {
 			s.toolMiddlewareMu.Unlock()
 		}
 	}
+}
+
+func logRequestPanic(ctx context.Context, id any, cause error) {
+	logger := slog.Default()
+	if s := ServerFromContext(ctx); s != nil && s.requestLogger != nil {
+		logger = s.requestLogger
+	}
+	logger.LogAttrs(ctx, slog.LevelError, "mcp.request.panic",
+		slog.Any("mcp.request.id", id),
+		slog.Any(logKeyError, cause),
+		slog.String("stack", string(debug.Stack())),
+	)
 }
 
 // startMessageLog opens a per-request log scope and returns a finalizer
