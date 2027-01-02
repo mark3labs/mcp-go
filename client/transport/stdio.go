@@ -622,7 +622,11 @@ func (c *Stdio) readResponses(ready chan struct{}) {
 			// Otherwise, it's a response to our request
 			var response JSONRPCResponse
 			if err := json.Unmarshal([]byte(line), &response); err != nil {
-				continue
+				undecodable := undecodableResponse([]byte(line), err)
+				if undecodable == nil {
+					continue
+				}
+				response = *undecodable
 			}
 
 			// Create string key for map lookup

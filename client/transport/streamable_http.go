@@ -1243,7 +1243,11 @@ func (c *StreamableHTTP) handleSSEResponse(ctx, handlerCtx context.Context, read
 			var message JSONRPCResponse
 			if err := json.Unmarshal([]byte(data), &message); err != nil {
 				c.logger.Info("failed to unmarshal message (non-fatal)", "err", err, "message_len", len(data))
-				return
+				undecodable := undecodableResponse([]byte(data), err)
+				if undecodable == nil {
+					return
+				}
+				message = *undecodable
 			}
 
 			// Handle notification

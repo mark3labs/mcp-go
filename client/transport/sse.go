@@ -553,7 +553,11 @@ func (c *SSE) handleSSEEvent(event, data string, endpointChan chan struct{}, end
 		}
 		if err := json.Unmarshal([]byte(data), &baseMessage); err != nil {
 			c.logger.Error("Error unmarshaling message", "err", err)
-			return
+			undecodable := undecodableResponse([]byte(data), err)
+			if undecodable == nil {
+				return
+			}
+			baseMessage.JSONRPCResponse = *undecodable
 		}
 
 		// Handle notification
