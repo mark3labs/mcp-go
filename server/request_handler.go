@@ -651,7 +651,7 @@ func (s *MCPServer) handleMessage(
 				code: mcp.METHOD_NOT_FOUND,
 				err:  fmt.Errorf("%q %w", baseMessage.Method, ErrRemovedInProtocolVersion),
 			}
-		} else if capabilities.tasks == nil {
+		} else if capabilities.tasks == nil || !capabilities.tasks.list {
 			err = &requestError{
 				id:   baseMessage.ID,
 				code: mcp.METHOD_NOT_FOUND,
@@ -709,7 +709,7 @@ func (s *MCPServer) handleMessage(
 	case mcp.MethodTasksCancel:
 		var request mcp.CancelTaskRequest
 		var result *mcp.CancelTaskResult
-		if capabilities.tasks == nil {
+		if capabilities.tasks == nil || !capabilities.tasks.cancel {
 			err = &requestError{
 				id:   baseMessage.ID,
 				code: mcp.METHOD_NOT_FOUND,
