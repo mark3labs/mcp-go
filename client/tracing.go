@@ -2,6 +2,7 @@ package client
 
 import (
 	"context"
+	"maps"
 	"net/http"
 
 	"github.com/mark3labs/mcp-go/mcp"
@@ -66,6 +67,14 @@ func (c *Client) injectMeta(ctx context.Context, meta *mcp.Meta) *mcp.Meta {
 	p := c.metaPropagator
 	if p == nil {
 		return meta
+	}
+	// InjectMeta writes into the Meta it is given, which belongs to the caller
+	// and may be reused by later or concurrent requests.
+	if meta != nil {
+		meta = &mcp.Meta{
+			ProgressToken:    meta.ProgressToken,
+			AdditionalFields: maps.Clone(meta.AdditionalFields),
+		}
 	}
 	return p.InjectMeta(ctx, meta)
 }
