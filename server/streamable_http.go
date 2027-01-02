@@ -864,6 +864,8 @@ func (s *StreamableHTTPServer) handlePost(w HTTPResponseWriter, r *HTTPRequest) 
 	// session look unbound.
 	sessionOwnerBound := false
 	var lifetime *sessionLifetime
+	var initSessionIdManager SessionIdManager
+	initSessionExists := false
 	listening := false
 	if era.modern {
 		if !s.validateModernRequest(w, r, era, requestID) {
@@ -891,7 +893,10 @@ func (s *StreamableHTTPServer) handlePost(w HTTPResponseWriter, r *HTTPRequest) 
 		sessionIdManager := s.resolveSessionIdManager(r)
 		if isInitializeRequest {
 			// generate a new one for initialize request
+			initSessionIdManager = sessionIdManager
 			sessionID = sessionIdManager.Generate()
+			// A custom manager may return the ID of a live session.
+			_, initSessionExists = s.server.sessions.Load(sessionID)
 			if sessionID != "" {
 				s.pendingRequests.beginPOST(sessionID)
 				defer s.pendingRequests.endPOST(sessionID)
@@ -1391,6 +1396,14 @@ func (s *StreamableHTTPServer) handlePost(w HTTPResponseWriter, r *HTTPRequest) 
 	<-forwarderExited
 	mu.Lock()
 
+	if _, failed := response.(mcp.JSONRPCError); failed && isInitializeRequest && sessionID != "" {
+		// No session was created, so none is announced or registered below.
+		isInitializeRequest = false
+		if !initSessionExists {
+			defer s.discardFailedSession(context.WithoutCancel(ctx), initSessionIdManager, sessionID)
+		}
+	}
+
 drainLoop:
 	for {
 		select {
@@ -1463,6 +1476,16 @@ drainLoop:
 		// owner record is only rolled back when no live session is left.
 		ownerKept = s.registerInitializedSession(ctx, sessionID, session)
 	}
+}
+
+// discardFailedSession drops the session ID generated for an initialize request
+// that was answered with an error, along with a GET stream the client may have
+// opened with it: a notification sent before the error carries the ID.
+func (s *StreamableHTTPServer) discardFailedSession(ctx context.Context, mgr SessionIdManager, sessionID string) {
+	if _, err := mgr.Terminate(sessionID); err != nil {
+		s.logger.Error("Failed to terminate session after a failed initialize", "err", err)
+	}
+	s.cleanupSessionState(ctx, sessionID)
 }
 
 // registerInitializedSession registers the session an initialize request
@@ -1666,6 +1689,24 @@ func (s *StreamableHTTPServer) handleGet(w HTTPResponseWriter, r *HTTPRequest) {
 		// A resumable session outlives the connection so that
 		// messages produced while the client is away are recorded for
 		// replay; it is cleaned up on DELETE or by the idle sweeper.
+	}
+
+	if sessionIDSupplied {
+		// The session may have ended after the check above, in which case its
+		// cleanup ran too early to see what this GET registered.
+		terminated, err := resolveManager().Validate(sessionID)
+		if err != nil || terminated {
+			// A failed lookup alone must not end a session this GET only joined.
+			if terminated || !loaded {
+				s.cleanupSessionState(context.WithoutCancel(r.ctx()), sessionID)
+			}
+			if err != nil {
+				writeHTTPError(w, "Invalid session ID", http.StatusNotFound)
+				return
+			}
+			writeHTTPError(w, "Session terminated", http.StatusNotFound)
+			return
+		}
 	}
 
 	s.touchSession(sessionID)
