@@ -99,6 +99,39 @@ func TestJSONRPCErrorDetails_AsError(t *testing.T) {
 	}
 }
 
+// Since protocol version 2026-07-28 a missing resource has the code of every
+// other invalid parameter. Its data tells them apart.
+func TestJSONRPCErrorDetails_AsError_InvalidParamsForMissingResource(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		data     any
+		notFound bool
+	}{
+		{name: "only the URI", data: map[string]any{"uri": "file:///nonexistent.txt"}, notFound: true},
+		{name: "only the URI in another type", data: map[string]string{"uri": "file:///nonexistent.txt"}, notFound: true},
+		{name: "URI with other details", data: map[string]any{"uri": "file:///a b.txt", "reason": "malformed"}},
+		{name: "URI is not a string", data: map[string]any{"uri": nil}},
+		{name: "other details", data: map[string]any{"param": "name"}},
+		{name: "not an object", data: "file:///nonexistent.txt"},
+		{name: "no data"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			details := NewJSONRPCErrorDetails(INVALID_PARAMS, "No such file", tc.data)
+
+			err := details.AsError()
+
+			require.ErrorIs(t, err, ErrInvalidParams)
+			require.Equal(t, tc.notFound, errors.Is(err, ErrResourceNotFound))
+			require.ErrorContains(t, err, "No such file")
+		})
+	}
+}
+
 func TestJSONRPCErrorDetails_AsError_WithPointer(t *testing.T) {
 	t.Parallel()
 

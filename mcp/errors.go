@@ -27,6 +27,8 @@ var (
 	ErrRequestInterrupted = errors.New("request interrupted")
 
 	// ErrResourceNotFound indicates a requested resource was not found (code: RESOURCE_NOT_FOUND).
+	// Since protocol version 2026-07-28 the code is INVALID_PARAMS, and the error's data holds
+	// only the requested URI. That error matches ErrInvalidParams, too.
 	ErrResourceNotFound = errors.New("resource not found")
 
 	// ErrEmbeddedResourceMissingVariant indicates an embedded resource has neither text nor blob content.
@@ -187,6 +189,9 @@ func (e *JSONRPCErrorDetails) AsError() error {
 		err = ErrMethodNotFound
 	case INVALID_PARAMS:
 		err = ErrInvalidParams
+		if isResourceNotFoundData(e.Data) {
+			err = fmt.Errorf("%w: %w", ErrInvalidParams, ErrResourceNotFound)
+		}
 	case INTERNAL_ERROR:
 		err = ErrInternalError
 	case REQUEST_INTERRUPTED:
@@ -247,4 +252,22 @@ func (e *JSONRPCErrorDetails) AsError() error {
 	}
 
 	return err
+}
+
+// isResourceNotFoundData reports whether data is that of an INVALID_PARAMS
+// error for a missing resource: the requested URI and nothing else. With more
+// details in it, the error may be about something else, such as a malformed URI.
+func isResourceNotFoundData(data any) bool {
+	// Round-trip through JSON, so that data of any Go type is judged by what
+	// it looks like on the wire.
+	dataBytes, err := json.Marshal(data)
+	if err != nil {
+		return false
+	}
+	var members map[string]any
+	if err := json.Unmarshal(dataBytes, &members); err != nil || len(members) != 1 {
+		return false
+	}
+	_, ok := members["uri"].(string)
+	return ok
 }
