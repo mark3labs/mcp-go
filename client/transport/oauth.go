@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
@@ -106,6 +107,10 @@ type TokenStore interface {
 	// SaveToken saves a token.
 	// Returns context.Canceled or context.DeadlineExceeded if ctx is cancelled.
 	// Returns other errors for operational failures (I/O, database, etc.).
+	// It may call OAuthHandler.GetServerMetadata, which returns
+	// ErrAuthorizationServerChanged if the authorization server has changed
+	// and the token is out of date. Methods of the OAuthHandler that use the
+	// client credentials wait for SaveToken, so it must not wait for them.
 	SaveToken(ctx context.Context, token *Token) error
 }
 
@@ -344,7 +349,10 @@ func (t AuthorizationTransaction) GoString() string {
 }
 
 type metadataDiscoveryFlight struct {
-	done       chan struct{}
+	done chan struct{}
+	// held is closed when the discovery found another issuer during a token
+	// save, whose end publishes it.
+	held       chan struct{}
 	gen        uint64
 	waiters    int
 	cancel     context.CancelFunc
@@ -368,13 +376,17 @@ type OAuthHandler struct {
 	baseURL        string
 	// metadataMu protects baseURL, serverMetadata, metadataFetchErr,
 	// metadataGen, metadataFlight, config.ProtectedResourceMetadataURL,
-	// knownIssuer, and resourceURL.
+	// knownIssuer, savingToken, heldDiscoveries, and resourceURL.
 	// It MUST NOT be held across HTTP I/O — see getServerMetadata for the
 	// snapshot/publish discipline that keeps network round trips out of
 	// the critical section (#871).
 	metadataMu  sync.Mutex
 	knownIssuer string // last successfully discovered issuer; retained across resets
-	resourceURL string // RFC 8707 resource indicator; set from protected resource metadata
+	// savingToken is set while saveBoundToken stores a token. knownIssuer must
+	// not change meanwhile, so heldDiscoveries publish once it is done.
+	savingToken     bool
+	heldDiscoveries []func()
+	resourceURL     string // RFC 8707 resource indicator; set from protected resource metadata
 
 	// registeredAuthMethod is the token_endpoint_auth_method the
 	// authorization server registered for the client during dynamic client
@@ -384,12 +396,17 @@ type OAuthHandler struct {
 	// credentialsMu protects mutable credentials, binding, registration flights and
 	// publication. Lock order is credentialsMu then metadataMu; neither is held
 	// during HTTP I/O. Publication may hold credentialsMu during TokenStore I/O.
+	// Discovery must not need it, as a TokenStore may wait for discovery.
 	credentialsMu      sync.Mutex
 	credentialsVersion uint64
-	credentialsDCR     bool
-	registrationName   string
-	registering        *registrationFlight
-	flowIssuer         string
+	// tokenVersion increments whenever saveBoundToken has saved a token. It is
+	// atomic since a refresh reads it without credentialsMu, which is held while
+	// a TokenStore saves.
+	tokenVersion     atomic.Uint64
+	credentialsDCR   bool
+	registrationName string
+	registering      *registrationFlight
+	flowIssuer       string
 
 	mu                       sync.RWMutex // Protects expectedState, flowIssuer and authorizationTransaction
 	expectedState            string       // Expected state value for CSRF protection
@@ -533,6 +550,7 @@ func (h *OAuthHandler) startRefresh(ctx context.Context) *tokenRefresh {
 // refreshStoredToken refreshes the stored token, unless a refresh that
 // finished since the caller read the store has already replaced it.
 func (h *OAuthHandler) refreshStoredToken(ctx context.Context) (*Token, error) {
+	tokenVersion := h.tokenVersion.Load()
 	token, err := h.config.TokenStore.GetToken(ctx)
 	if err != nil {
 		return nil, err
@@ -546,11 +564,13 @@ func (h *OAuthHandler) refreshStoredToken(ctx context.Context) (*Token, error) {
 	if token.RefreshToken == "" {
 		return nil, ErrOAuthAuthorizationRequired
 	}
-	return h.refreshToken(ctx, token.RefreshToken, token.Issuer)
+	return h.refreshToken(ctx, token.RefreshToken, token.Issuer, tokenVersion)
 }
 
-// refreshToken refreshes an OAuth token
-func (h *OAuthHandler) refreshToken(ctx context.Context, refreshToken, issuer string) (*Token, error) {
+// refreshToken refreshes an OAuth token. tokenVersion is the handler's from
+// before the stored token was read, so that saveBoundToken notices a token
+// saved since then.
+func (h *OAuthHandler) refreshToken(ctx context.Context, refreshToken, issuer string, tokenVersion uint64) (*Token, error) {
 	if issuer == "" {
 		return nil, ErrOAuthAuthorizationRequired
 	}
@@ -569,11 +589,12 @@ func (h *OAuthHandler) refreshToken(ctx context.Context, refreshToken, issuer st
 	if err != nil {
 		return nil, err
 	}
+	credentials.tokenVersion = tokenVersion
 	data := url.Values{}
 	data.Set("grant_type", "refresh_token")
 	data.Set("refresh_token", refreshToken)
 	// RFC 8707: Include resource parameter on refresh requests
-	if resourceURL := h.getResourceURL(); resourceURL != "" {
+	if resourceURL := credentials.resourceURL; resourceURL != "" {
 		data.Set("resource", resourceURL)
 	}
 
@@ -630,6 +651,7 @@ func (h *OAuthHandler) refreshToken(ctx context.Context, refreshToken, issuer st
 // refresh token requires an explicitly configured CredentialsIssuer; a learned
 // first-use binding alone is not an assertion of that token's origin.
 func (h *OAuthHandler) RefreshToken(ctx context.Context, refreshToken string) (*Token, error) {
+	tokenVersion := h.tokenVersion.Load()
 	token, err := h.config.TokenStore.GetToken(ctx)
 	if err != nil && !errors.Is(err, ErrNoToken) {
 		return nil, err
@@ -638,7 +660,7 @@ func (h *OAuthHandler) RefreshToken(ctx context.Context, refreshToken string) (*
 	if err == nil && token != nil && token.RefreshToken == refreshToken {
 		issuer = token.Issuer
 	}
-	return h.refreshToken(ctx, refreshToken, issuer)
+	return h.refreshToken(ctx, refreshToken, issuer, tokenVersion)
 }
 
 // GetClientID returns the client ID
@@ -888,6 +910,14 @@ type metadataDiscoveryResult struct {
 // inputs before the fetch and to publish the result afterwards; it is
 // intentionally NOT held while HTTP requests are in flight (#871).
 func (h *OAuthHandler) getServerMetadata(ctx context.Context) (*AuthServerMetadata, error) {
+	return h.awaitServerMetadata(ctx, true)
+}
+
+// awaitServerMetadata implements getServerMetadata. A discovery that found
+// another issuer is published only after a token save in progress. With
+// awaitSave false, the call then returns ErrAuthorizationServerChanged instead
+// of waiting, since the TokenStore may be the caller.
+func (h *OAuthHandler) awaitServerMetadata(ctx context.Context, awaitSave bool) (*AuthServerMetadata, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -903,6 +933,7 @@ func (h *OAuthHandler) getServerMetadata(ctx context.Context) (*AuthServerMetada
 		fetchCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 		flight = &metadataDiscoveryFlight{
 			done:   make(chan struct{}),
+			held:   make(chan struct{}),
 			gen:    h.metadataGen,
 			cancel: cancel,
 		}
@@ -912,7 +943,18 @@ func (h *OAuthHandler) getServerMetadata(ctx context.Context) (*AuthServerMetada
 	flight.waiters++
 	h.metadataMu.Unlock()
 
+	var held <-chan struct{}
+	if !awaitSave {
+		held = flight.held
+	}
 	select {
+	case <-held:
+		select {
+		case <-flight.done:
+		default:
+			// Stay counted as a waiter, so that the result is published.
+			return nil, serverChanged()
+		}
 	case <-ctx.Done():
 		h.metadataMu.Lock()
 		flight.waiters--
@@ -960,23 +1002,39 @@ func (h *OAuthHandler) runMetadataDiscovery(ctx context.Context, flight *metadat
 		}
 
 		h.metadataMu.Lock()
-		active := h.metadataFlight == flight
-		if active {
-			h.metadataFlight = nil
+		defer h.metadataMu.Unlock()
+		finish := func() { h.finishMetadataDiscoveryLocked(result, fetchErr, flight) }
+		if h.savingToken && result.metadata != nil && result.metadata.Issuer != h.knownIssuer {
+			h.heldDiscoveries = append(h.heldDiscoveries, finish)
+			close(flight.held)
+			return
 		}
-		if !flight.panicked {
-			if active && h.metadataGen == flight.gen {
-				h.publishMetadataDiscoveryLocked(result, fetchErr, flight)
-			} else {
-				flight.err = errors.New("authorization server metadata unavailable")
-			}
-		}
-		h.metadataMu.Unlock()
-		close(flight.done)
+		finish()
 	}()
 
 	result, fetchErr = h.fetchServerMetadata(ctx)
 	completed = true
+}
+
+// finishMetadataDiscoveryLocked publishes the outcome of flight, unless it is
+// out of date, and releases its waiters. It is called with metadataMu held.
+func (h *OAuthHandler) finishMetadataDiscoveryLocked(
+	result metadataDiscoveryResult,
+	err error,
+	flight *metadataDiscoveryFlight,
+) {
+	active := h.metadataFlight == flight
+	if active {
+		h.metadataFlight = nil
+	}
+	if !flight.panicked {
+		if active && h.metadataGen == flight.gen {
+			h.publishMetadataDiscoveryLocked(result, err, flight)
+		} else {
+			flight.err = errors.New("authorization server metadata unavailable")
+		}
+	}
+	close(flight.done)
 }
 
 func (h *OAuthHandler) publishMetadataDiscoveryLocked(
@@ -1595,9 +1653,12 @@ func (h *OAuthHandler) extractBaseURL() (string, error) {
 	return baseURL, nil
 }
 
-// GetServerMetadata is a public wrapper for getServerMetadata
+// GetServerMetadata returns the metadata of the authorization server,
+// discovering it if necessary. A TokenStore may call it from SaveToken: if
+// discovery finds another authorization server while a token is being saved,
+// it returns ErrAuthorizationServerChanged rather than wait for the save.
 func (h *OAuthHandler) GetServerMetadata(ctx context.Context) (*AuthServerMetadata, error) {
-	return h.getServerMetadata(ctx)
+	return h.awaitServerMetadata(ctx, false)
 }
 
 // getDefaultEndpoints returns default OAuth endpoints based on the base URL
@@ -1864,7 +1925,7 @@ func (h *OAuthHandler) processAuthorizationResponse(ctx context.Context, code, s
 	if transaction == nil {
 		// Preserve state-only reconstruction for the legacy response API.
 		transaction = &AuthorizationTransaction{
-			metadata: *metadata, resourceURL: h.getResourceURL(),
+			metadata: *metadata, resourceURL: credentials.resourceURL,
 			clientID: credentials.id, clientSecret: credentials.secret,
 			redirectURI: h.config.RedirectURI, pkceEnabled: h.config.PKCEEnabled,
 			authMethod: h.tokenEndpointAuthMethod(metadata, credentials),
