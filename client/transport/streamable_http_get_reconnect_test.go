@@ -227,6 +227,10 @@ func TestStreamableHTTP_ServerRequestCancelledWhileReconnecting(t *testing.T) {
 						w.WriteHeader(http.StatusNotFound)
 					}
 				case http.MethodGet:
+					if r.Header.Get(HeaderKeySessionID) != "session" {
+						w.WriteHeader(http.StatusMethodNotAllowed)
+						return
+					}
 					w.Header().Set("Content-Type", "text/event-stream")
 					fmt.Fprint(w, "data: {\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"elicitation/create\"}\n\n")
 					w.(http.Flusher).Flush()
@@ -242,7 +246,7 @@ func TestStreamableHTTP_ServerRequestCancelledWhileReconnecting(t *testing.T) {
 			client, err := NewStreamableHTTP(server.URL, WithContinuousListening(), WithSession("session"),
 				WithHTTPLogger(slog.New(slog.NewTextHandler(logs, nil))))
 			require.NoError(t, err)
-			// The stream does not reconnect during the test.
+			// The stream does not reconnect while the session lasts.
 			client.retryInterval = time.Hour
 
 			called := make(chan struct{})
@@ -316,13 +320,13 @@ func TestStreamableHTTP_GETStaysOnTheSessionOfItsHandlers(t *testing.T) {
 	handlerCtx, cancel := client.handlerContext(t.Context(), "session", 0)
 	defer cancel()
 
-	opened, err := client.createGETConnectionToServer(t.Context(), handlerCtx)
+	opened, err := client.createGETConnectionToServer(t.Context(), handlerCtx, &sseCursor{})
 	require.NoError(t, err)
 	assert.True(t, opened)
 	assert.Equal(t, "session", <-sessions)
 
 	client.publishSessionID("next-session")
-	opened, err = client.createGETConnectionToServer(t.Context(), handlerCtx)
+	opened, err = client.createGETConnectionToServer(t.Context(), handlerCtx, &sseCursor{})
 	require.ErrorIs(t, err, ErrSessionTerminated)
 	assert.False(t, opened)
 	assert.Empty(t, sessions)

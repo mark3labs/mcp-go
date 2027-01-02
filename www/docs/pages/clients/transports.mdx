@@ -540,6 +540,8 @@ func createStreamableHTTPClientWithSession() {
 
 Once the server has answered 404 for the session, every request fails with `transport.ErrSessionTerminated` until `Initialize` succeeds again. With continuous listening, the GET stream moves to the new session.
 
+When the GET stream of continuous listening ends, the client reconnects with the ID of the last event it received, so that a server with an [event store](/transports/http) can replay the notifications it sent in between. It waits the time the server asked for with the SSE `retry` field, or else its own reconnect delay.
+
 ### Bounding Message Size
 
 The StreamableHTTP and SSE clients read at most `transport.DefaultMaxMessageBytes` (32 MiB) of one message from the server: a JSON response body, or the data of one SSE event. A request whose response is larger fails with `transport.ErrMessageTooLarge`; on the SSE transport, a larger event ends the stream and the connection-lost handler gets the error. Zero or a negative value removes the bound.
