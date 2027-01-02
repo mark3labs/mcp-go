@@ -3193,10 +3193,10 @@ func (s *MCPServer) createTask(ctx context.Context, taskID string, toolName stri
 			SessionID: getSessionID(ctx),
 		}
 		func() {
-			// However the hook ends: one that panics must not leave the
-			// task's later hooks waiting.
-			defer s.finishCreatedHook(entry)
+			returned := false
+			defer func() { s.finishCreatedHook(entry, returned) }()
 			s.taskHooks.taskCreated(ctx, metrics)
+			returned = true
 		}()
 	}
 
@@ -3208,10 +3208,19 @@ func (s *MCPServer) createTask(ctx context.Context, taskID string, toolName stri
 	return entry, nil
 }
 
-// finishCreatedHook records that entry's created hook has returned and runs
-// the hooks that waited for it, in the order they arrived.
-func (s *MCPServer) finishCreatedHook(entry *taskEntry) {
+// finishCreatedHook rolls back creation if the hook panicked, then runs
+// any waiting hooks in the order they arrived.
+func (s *MCPServer) finishCreatedHook(entry *taskEntry, returned bool) {
 	s.tasksMu.Lock()
+	if !returned {
+		delete(s.tasks, entry.task.TaskId)
+		// The hook may have cancelled its own task before panicking.
+		if !entry.completed {
+			entry.completed = true
+			close(entry.done)
+			s.activeTasks--
+		}
+	}
 	entry.createdHookDone = true
 	pending := entry.pendingHooks
 	entry.pendingHooks = nil
