@@ -112,5 +112,14 @@ func TestStdio_NotificationHandlerPanicRecovery(t *testing.T) {
 		t.Fatal("the read loop did not go on")
 	}
 	assert.True(t, logger.hasMessageContaining("panic in notification handler"))
-	assert.Empty(t, lines)
+
+	// Answers are written in order, so the first line is the answer to this
+	// request only if the notification got none.
+	send(`{"jsonrpc":"2.0","id":9,"method":"ping"}`)
+	select {
+	case line := <-lines:
+		assert.Contains(t, line, `"id":9`)
+	case <-time.After(5 * time.Second):
+		t.Fatal("the server request was not answered")
+	}
 }
