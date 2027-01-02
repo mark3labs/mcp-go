@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"testing"
 	"time"
@@ -35,6 +36,11 @@ func TestIsLoopbackHost(t *testing.T) {
 		{"[::1]", true},
 		{"[::1]:3000", true},
 		{"::1", true},
+		{"::ffff:127.0.0.1", true},
+		{"[::ffff:127.0.0.1]", true},
+		{"[::ffff:127.0.0.1]:3000", true},
+		{"[::ffff:127.0.0.2]:8080", true},
+		{"[::FFFF:7f00:1]:8080", true},
 		{"", false},
 		{"evil.com", false},
 		{"evil.com:80", false},
@@ -43,6 +49,8 @@ func TestIsLoopbackHost(t *testing.T) {
 		{"localhost..:3000", false},
 		{"127.0.0.1.evil.com", false},
 		{"192.168.1.10:8080", false},
+		{"[::ffff:192.0.2.1]", false},
+		{"[::ffff:192.0.2.1]:8080", false},
 		{"[2001:db8::1]:8080", false},
 	}
 
@@ -241,6 +249,11 @@ func TestHostAllowed(t *testing.T) {
 		{name: "compressed ipv6 host matches expanded entry", reqHost: "[2001:db8::1]", allowedHosts: []string{"[2001:0DB8::0001]"}, want: true},
 		{name: "ipv6 port entry rejects other port", reqHost: "[fe80::1]:8081", allowedHosts: []string{"[fe80::1]:8080"}, want: false},
 		{name: "different ipv6 rejected", reqHost: "[fe80::2]", allowedHosts: []string{"fe80::1"}, want: false},
+		{name: "ipv4-mapped ipv6 host matches ipv4 entry", reqHost: "[::ffff:10.0.0.1]:8080", allowedHosts: []string{"10.0.0.1"}, want: true},
+		{name: "ipv4-mapped ipv6 hex host matches ipv4 entry", reqHost: "[::ffff:0a00:0001]:8080", allowedHosts: []string{"10.0.0.1"}, want: true},
+		{name: "ipv4 host matches ipv4-mapped ipv6 entry", reqHost: "10.0.0.1:8080", allowedHosts: []string{"[::ffff:10.0.0.1]"}, want: true},
+		{name: "ipv4-mapped ipv6 loopback host matches ipv4 port entry", reqHost: "[::ffff:127.0.0.1]:3000", allowedHosts: []string{"127.0.0.1:3000"}, want: true},
+		{name: "ipv4-mapped ipv6 host rejects different ipv4 entry", reqHost: "[::ffff:192.0.2.2]:8080", allowedHosts: []string{"192.0.2.1"}, want: false},
 	}
 
 	for _, tt := range tests {
@@ -249,6 +262,14 @@ func TestHostAllowed(t *testing.T) {
 		})
 	}
 }
+
+// staticAddr is a net.Addr whose String returns an exact formatted address,
+// preserving IPv4-mapped IPv6 forms (such as "[::ffff:127.0.0.1]:8080") that
+// net.TCPAddr.String collapses to IPv4.
+type staticAddr string
+
+func (a staticAddr) Network() string { return "tcp" }
+func (a staticAddr) String() string  { return string(a) }
 
 // withLocalAddr returns r with http.LocalAddrContextKey set to ip, simulating
 // a request that net/http delivered on that interface.
@@ -263,17 +284,39 @@ func TestRejectDNSRebinding(t *testing.T) {
 	tests := []struct {
 		name          string
 		localIP       string
+		localAddr     net.Addr
 		hostHeader    string
 		allowedHosts  []string
 		wantForbidden bool
 	}{
 		{name: "no allowlist, loopback conn, loopback host", localIP: "127.0.0.1", hostHeader: "localhost:8080"},
+		{name: "no allowlist, loopback conn, ipv4-mapped loopback host", localIP: "127.0.0.1", hostHeader: "[::ffff:127.0.0.1]:3000"},
 		{name: "no allowlist, loopback conn, foreign host", localIP: "127.0.0.1", hostHeader: "evil.com", wantForbidden: true},
+		{
+			name:          "no allowlist, ipv4-mapped loopback TCPAddr, foreign host",
+			localAddr:     net.TCPAddrFromAddrPort(netip.MustParseAddrPort("[::ffff:127.0.0.1]:8080")),
+			hostHeader:    "evil.com",
+			wantForbidden: true,
+		},
+		{
+			name:          "no allowlist, ipv4-mapped loopback raw addr, foreign host",
+			localAddr:     staticAddr("[::ffff:127.0.0.1]:8080"),
+			hostHeader:    "evil.com",
+			wantForbidden: true,
+		},
+		{
+			name:          "no allowlist, ipv4-mapped non-loopback raw addr, foreign host",
+			localAddr:     staticAddr("[::ffff:192.0.2.1]:8080"),
+			hostHeader:    "evil.com",
+			wantForbidden: false,
+		},
 		{name: "no allowlist, non-loopback conn, foreign host", localIP: "192.168.1.10", hostHeader: "evil.com"},
 		{name: "no allowlist, no local addr, foreign host", hostHeader: "evil.com"},
 		{name: "allowlist, non-loopback conn, foreign host", localIP: "192.168.1.10", hostHeader: "evil.com", allowedHosts: []string{"mcp.example.com"}, wantForbidden: true},
 		{name: "allowlist, non-loopback conn, allowed host", localIP: "192.168.1.10", hostHeader: "mcp.example.com:8080", allowedHosts: []string{"mcp.example.com"}},
+		{name: "allowlist, non-loopback conn, ipv4-mapped allowed host", localIP: "192.168.1.10", hostHeader: "[::ffff:10.0.0.1]:8080", allowedHosts: []string{"10.0.0.1"}},
 		{name: "allowlist, non-loopback conn, loopback host", localIP: "192.168.1.10", hostHeader: "127.0.0.1:8080", allowedHosts: []string{"mcp.example.com"}},
+		{name: "allowlist, non-loopback conn, ipv4-mapped loopback host", localIP: "192.168.1.10", hostHeader: "[::ffff:127.0.0.1]:3000", allowedHosts: []string{"mcp.example.com"}},
 		{name: "allowlist, loopback conn, allowed host", localIP: "127.0.0.1", hostHeader: "mcp.example.com", allowedHosts: []string{"mcp.example.com"}},
 		{name: "allowlist, loopback conn, foreign host", localIP: "::1", hostHeader: "evil.com", allowedHosts: []string{"mcp.example.com"}, wantForbidden: true},
 		{name: "allowlist, no local addr, foreign host", hostHeader: "evil.com", allowedHosts: []string{"mcp.example.com"}, wantForbidden: true},
@@ -285,7 +328,10 @@ func TestRejectDNSRebinding(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodPost, "/mcp", nil)
 			req.Host = tt.hostHeader
-			if tt.localIP != "" {
+			switch {
+			case tt.localAddr != nil:
+				req = req.WithContext(context.WithValue(req.Context(), http.LocalAddrContextKey, tt.localAddr))
+			case tt.localIP != "":
 				req = withLocalAddr(req, tt.localIP)
 			}
 

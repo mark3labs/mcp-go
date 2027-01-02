@@ -30,7 +30,7 @@ func isLoopbackHost(addr string) bool {
 	if err != nil {
 		return false
 	}
-	return ip.IsLoopback()
+	return ip.Unmap().IsLoopback()
 }
 
 // trimRootDot removes a single trailing DNS root dot from a host name or
@@ -47,8 +47,9 @@ func trimRootDot(host string) string {
 
 // splitAuthority splits a Host header value or allowlist entry into a
 // lowercased host and an optional port. IP literals are returned in canonical
-// form without brackets, so "[fe80::1]", "fe80::1", "[FE80:0:0::1]" and
-// "[fe80::1]:8080" all yield the host "fe80::1".
+// form without brackets and with IPv4-mapped IPv6 addresses unmapped to IPv4,
+// so "[fe80::1]", "fe80::1", "[FE80:0:0::1]" and "[fe80::1]:8080" all yield
+// the host "fe80::1", and "[::ffff:10.0.0.1]:8080" yields "10.0.0.1".
 func splitAuthority(authority string) (host, port string) {
 	authority = strings.ToLower(strings.TrimSpace(authority))
 	host, port, err := net.SplitHostPort(authority)
@@ -57,7 +58,7 @@ func splitAuthority(authority string) (host, port string) {
 	}
 	host = trimRootDot(host)
 	if addr, err := netip.ParseAddr(host); err == nil {
-		host = addr.String()
+		host = addr.Unmap().String()
 	}
 	return host, port
 }
