@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -83,6 +84,33 @@ func decodeJSONRPC(t *testing.T, resp *http.Response) map[string]any {
 	var message map[string]any
 	require.NoError(t, json.NewDecoder(resp.Body).Decode(&message))
 	return message
+}
+
+func TestStreamableHTTP_PromptPanicHidesDetails(t *testing.T) {
+	panicErr := errors.New("private handler detail")
+	var errorCalls atomic.Int32
+	hooks := &Hooks{}
+	hooks.AddOnError(func(_ context.Context, _ any, method mcp.MCPMethod, _ any, err error) {
+		assert.Equal(t, mcp.MethodPromptsGet, method)
+		assert.ErrorIs(t, err, panicErr)
+		errorCalls.Add(1)
+	})
+	s := NewMCPServer("test", "1.0.0", WithHooks(hooks))
+	s.AddPrompt(mcp.NewPrompt("boom"), func(context.Context, mcp.GetPromptRequest) (*mcp.GetPromptResult, error) {
+		panic(panicErr)
+	})
+	httpServer := NewTestStreamableHTTPServer(s)
+	t.Cleanup(httpServer.Close)
+
+	resp := postModern(t, httpServer.URL, mcp.MethodPromptsGet, map[string]any{"name": "boom"})
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	var response mcp.JSONRPCError
+	require.NoError(t, json.NewDecoder(resp.Body).Decode(&response))
+	assert.Equal(t, mcp.NewRequestId(int64(1)), response.ID)
+	assert.Equal(t, mcp.INTERNAL_ERROR, response.Error.Code)
+	assert.Equal(t, "internal error", response.Error.Message)
+	assert.Nil(t, response.Error.Data)
+	assert.EqualValues(t, 1, errorCalls.Load())
 }
 
 func TestModernProtocol_TaskSessionIsolation(t *testing.T) {

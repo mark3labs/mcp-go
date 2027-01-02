@@ -251,8 +251,7 @@ func (s *MCPServer) handleMessage(
 			}
 		} else {
 			request.Header = headers
-			s.hooks.beforeInitialize(ctx, baseMessage.ID, &request)
-			result, err = s.handleInitialize(ctx, baseMessage.ID, request)
+			result, err = invokeRequestHandler(ctx, baseMessage.ID, &request, s.hooks.beforeInitialize, s.handleInitialize)
 		}
 		if err != nil {
 			s.hooks.onError(ctx, baseMessage.ID, baseMessage.Method, &request, err)
@@ -277,8 +276,7 @@ func (s *MCPServer) handleMessage(
 			}
 		} else {
 			request.Header = headers
-			s.hooks.beforePing(ctx, baseMessage.ID, &request)
-			result, err = s.handlePing(ctx, baseMessage.ID, request)
+			result, err = invokeRequestHandler(ctx, baseMessage.ID, &request, s.hooks.beforePing, s.handlePing)
 		}
 		if err != nil {
 			s.hooks.onError(ctx, baseMessage.ID, baseMessage.Method, &request, err)
@@ -303,8 +301,7 @@ func (s *MCPServer) handleMessage(
 			}
 		} else {
 			request.Header = headers
-			s.hooks.beforeDiscover(ctx, baseMessage.ID, &request)
-			result, err = s.handleDiscover(ctx, baseMessage.ID, request)
+			result, err = invokeRequestHandler(ctx, baseMessage.ID, &request, s.hooks.beforeDiscover, s.handleDiscover)
 		}
 		if err != nil {
 			s.hooks.onError(ctx, baseMessage.ID, baseMessage.Method, &request, err)
@@ -329,8 +326,7 @@ func (s *MCPServer) handleMessage(
 			}
 		} else {
 			request.Header = headers
-			s.hooks.beforeSubscriptionsListen(ctx, baseMessage.ID, &request)
-			result, err = s.handleSubscriptionsListen(ctx, baseMessage.ID, request)
+			result, err = invokeRequestHandler(ctx, baseMessage.ID, &request, s.hooks.beforeSubscriptionsListen, s.handleSubscriptionsListen)
 		}
 		if err != nil {
 			s.hooks.onError(ctx, baseMessage.ID, baseMessage.Method, &request, err)
@@ -361,8 +357,7 @@ func (s *MCPServer) handleMessage(
 			}
 		} else {
 			request.Header = headers
-			s.hooks.beforeSetLevel(ctx, baseMessage.ID, &request)
-			result, err = s.handleSetLevel(ctx, baseMessage.ID, request)
+			result, err = invokeRequestHandler(ctx, baseMessage.ID, &request, s.hooks.beforeSetLevel, s.handleSetLevel)
 		}
 		if err != nil {
 			s.hooks.onError(ctx, baseMessage.ID, baseMessage.Method, &request, err)
@@ -387,8 +382,7 @@ func (s *MCPServer) handleMessage(
 			}
 		} else {
 			request.Header = headers
-			s.hooks.beforeListResources(ctx, baseMessage.ID, &request)
-			result, err = s.handleListResources(ctx, baseMessage.ID, request)
+			result, err = invokeRequestHandler(ctx, baseMessage.ID, &request, s.hooks.beforeListResources, s.handleListResources)
 		}
 		if err != nil {
 			s.hooks.onError(ctx, baseMessage.ID, baseMessage.Method, &request, err)
@@ -413,8 +407,7 @@ func (s *MCPServer) handleMessage(
 			}
 		} else {
 			request.Header = headers
-			s.hooks.beforeListResourceTemplates(ctx, baseMessage.ID, &request)
-			result, err = s.handleListResourceTemplates(ctx, baseMessage.ID, request)
+			result, err = invokeRequestHandler(ctx, baseMessage.ID, &request, s.hooks.beforeListResourceTemplates, s.handleListResourceTemplates)
 		}
 		if err != nil {
 			s.hooks.onError(ctx, baseMessage.ID, baseMessage.Method, &request, err)
@@ -439,8 +432,7 @@ func (s *MCPServer) handleMessage(
 			}
 		} else {
 			request.Header = headers
-			s.hooks.beforeReadResource(ctx, baseMessage.ID, &request)
-			result, err = s.handleReadResource(ctx, baseMessage.ID, request)
+			result, err = invokeRequestHandler(ctx, baseMessage.ID, &request, s.hooks.beforeReadResource, s.handleReadResource)
 		}
 		if err != nil {
 			s.hooks.onError(ctx, baseMessage.ID, baseMessage.Method, &request, err)
@@ -471,8 +463,7 @@ func (s *MCPServer) handleMessage(
 			}
 		} else {
 			request.Header = headers
-			s.hooks.beforeSubscribe(ctx, baseMessage.ID, &request)
-			result, err = s.handleSubscribe(ctx, baseMessage.ID, request)
+			result, err = invokeRequestHandler(ctx, baseMessage.ID, &request, s.hooks.beforeSubscribe, s.handleSubscribe)
 		}
 		if err != nil {
 			s.hooks.onError(ctx, baseMessage.ID, baseMessage.Method, &request, err)
@@ -503,8 +494,7 @@ func (s *MCPServer) handleMessage(
 			}
 		} else {
 			request.Header = headers
-			s.hooks.beforeUnsubscribe(ctx, baseMessage.ID, &request)
-			result, err = s.handleUnsubscribe(ctx, baseMessage.ID, request)
+			result, err = invokeRequestHandler(ctx, baseMessage.ID, &request, s.hooks.beforeUnsubscribe, s.handleUnsubscribe)
 		}
 		if err != nil {
 			s.hooks.onError(ctx, baseMessage.ID, baseMessage.Method, &request, err)
@@ -529,8 +519,7 @@ func (s *MCPServer) handleMessage(
 			}
 		} else {
 			request.Header = headers
-			s.hooks.beforeListPrompts(ctx, baseMessage.ID, &request)
-			result, err = s.handleListPrompts(ctx, baseMessage.ID, request)
+			result, err = invokeRequestHandler(ctx, baseMessage.ID, &request, s.hooks.beforeListPrompts, s.handleListPrompts)
 		}
 		if err != nil {
 			s.hooks.onError(ctx, baseMessage.ID, baseMessage.Method, &request, err)
@@ -555,8 +544,7 @@ func (s *MCPServer) handleMessage(
 			}
 		} else {
 			request.Header = headers
-			s.hooks.beforeGetPrompt(ctx, baseMessage.ID, &request)
-			result, err = s.handleGetPrompt(ctx, baseMessage.ID, request)
+			result, err = invokeRequestHandler(ctx, baseMessage.ID, &request, s.hooks.beforeGetPrompt, s.handleGetPrompt)
 		}
 		if err != nil {
 			s.hooks.onError(ctx, baseMessage.ID, baseMessage.Method, &request, err)
@@ -581,8 +569,7 @@ func (s *MCPServer) handleMessage(
 			}
 		} else {
 			request.Header = headers
-			s.hooks.beforeListTools(ctx, baseMessage.ID, &request)
-			result, err = s.handleListTools(ctx, baseMessage.ID, request)
+			result, err = invokeRequestHandler(ctx, baseMessage.ID, &request, s.hooks.beforeListTools, s.handleListTools)
 		}
 		if err != nil {
 			s.hooks.onError(ctx, baseMessage.ID, baseMessage.Method, &request, err)
@@ -607,8 +594,7 @@ func (s *MCPServer) handleMessage(
 			}
 		} else {
 			request.Header = headers
-			s.hooks.beforeCallTool(ctx, baseMessage.ID, &request)
-			result, err = s.handleToolCall(ctx, baseMessage.ID, request)
+			result, err = invokeRequestHandler(ctx, baseMessage.ID, &request, s.hooks.beforeCallTool, s.handleToolCall)
 		}
 		if err != nil {
 			s.hooks.onError(ctx, baseMessage.ID, baseMessage.Method, &request, err)
@@ -633,8 +619,7 @@ func (s *MCPServer) handleMessage(
 			}
 		} else {
 			request.Header = headers
-			s.hooks.beforeGetTask(ctx, baseMessage.ID, &request)
-			result, err = s.handleGetTask(ctx, baseMessage.ID, request)
+			result, err = invokeRequestHandler(ctx, baseMessage.ID, &request, s.hooks.beforeGetTask, s.handleGetTask)
 		}
 		if err != nil {
 			s.hooks.onError(ctx, baseMessage.ID, baseMessage.Method, &request, err)
@@ -665,8 +650,7 @@ func (s *MCPServer) handleMessage(
 			}
 		} else {
 			request.Header = headers
-			s.hooks.beforeListTasks(ctx, baseMessage.ID, &request)
-			result, err = s.handleListTasks(ctx, baseMessage.ID, request)
+			result, err = invokeRequestHandler(ctx, baseMessage.ID, &request, s.hooks.beforeListTasks, s.handleListTasks)
 		}
 		if err != nil {
 			s.hooks.onError(ctx, baseMessage.ID, baseMessage.Method, &request, err)
@@ -697,8 +681,7 @@ func (s *MCPServer) handleMessage(
 			}
 		} else {
 			request.Header = headers
-			s.hooks.beforeTaskResult(ctx, baseMessage.ID, &request)
-			result, err = s.handleTaskResult(ctx, baseMessage.ID, request)
+			result, err = invokeRequestHandler(ctx, baseMessage.ID, &request, s.hooks.beforeTaskResult, s.handleTaskResult)
 		}
 		if err != nil {
 			s.hooks.onError(ctx, baseMessage.ID, baseMessage.Method, &request, err)
@@ -723,8 +706,7 @@ func (s *MCPServer) handleMessage(
 			}
 		} else {
 			request.Header = headers
-			s.hooks.beforeCancelTask(ctx, baseMessage.ID, &request)
-			result, err = s.handleCancelTask(ctx, baseMessage.ID, request)
+			result, err = invokeRequestHandler(ctx, baseMessage.ID, &request, s.hooks.beforeCancelTask, s.handleCancelTask)
 		}
 		if err != nil {
 			s.hooks.onError(ctx, baseMessage.ID, baseMessage.Method, &request, err)
@@ -749,8 +731,7 @@ func (s *MCPServer) handleMessage(
 			}
 		} else {
 			request.Header = headers
-			s.hooks.beforeComplete(ctx, baseMessage.ID, &request)
-			result, err = s.handleComplete(ctx, baseMessage.ID, request)
+			result, err = invokeRequestHandler(ctx, baseMessage.ID, &request, s.hooks.beforeComplete, s.handleComplete)
 		}
 		if err != nil {
 			s.hooks.onError(ctx, baseMessage.ID, baseMessage.Method, &request, err)
@@ -765,4 +746,30 @@ func (s *MCPServer) handleMessage(
 			fmt.Sprintf("Method %s not found", baseMessage.Method),
 		)
 	}
+}
+
+// invokeRequestHandler recovers panics during dispatch so the caller can run
+// the error hooks with the same request passed to the before hooks.
+func invokeRequestHandler[Request, Result any](
+	ctx context.Context,
+	id any,
+	request *Request,
+	before func(context.Context, any, *Request),
+	handle func(context.Context, any, Request) (Result, *requestError),
+) (result Result, err *requestError) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			var cause error
+			if panicErr, ok := recovered.(error); ok {
+				cause = fmt.Errorf("internal panic: %w", panicErr)
+			} else {
+				cause = fmt.Errorf("internal panic: %v", recovered)
+			}
+			logRequestPanic(ctx, id, cause)
+			message := "internal error"
+			err = &requestError{id: id, code: mcp.INTERNAL_ERROR, err: cause, message: &message}
+		}
+	}()
+	before(ctx, id, request)
+	return handle(ctx, id, *request)
 }
