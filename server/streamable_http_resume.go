@@ -350,14 +350,7 @@ func (s *StreamableHTTPServer) startListeningPump(session *streamableHttpSession
 				if !samplingReq.take() {
 					continue
 				}
-				st.deliver(ctx, mcp.JSONRPCRequest{
-					JSONRPC: "2.0",
-					ID:      mcp.NewRequestId(samplingReq.requestID),
-					Request: mcp.Request{
-						Method: string(mcp.MethodSamplingCreateMessage),
-					},
-					Params: samplingReq.request.CreateMessageParams,
-				}, false)
+				st.deliver(ctx, samplingRPCRequest(samplingReq.requestID, samplingReq.request), false)
 				if cancel := samplingReq.wrote(); cancel != nil {
 					// The request's wait ended before its write finished:
 					// deliver the cancellation right behind it, on this
@@ -388,13 +381,7 @@ func (s *StreamableHTTPServer) startListeningPump(session *streamableHttpSession
 				if !rootsReq.take() {
 					continue
 				}
-				st.deliver(ctx, mcp.JSONRPCRequest{
-					JSONRPC: "2.0",
-					ID:      mcp.NewRequestId(rootsReq.requestID),
-					Request: mcp.Request{
-						Method: string(mcp.MethodListRoots),
-					},
-				}, false)
+				st.deliver(ctx, rootsRPCRequest(rootsReq.requestID, rootsReq.request), false)
 				if cancel := rootsReq.wrote(); cancel != nil {
 					// The request's wait ended before its write finished:
 					// deliver the cancellation right behind it, on this

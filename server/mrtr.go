@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"sync"
+	"time"
 
 	"github.com/mark3labs/mcp-go/mcp"
 )
@@ -184,6 +186,28 @@ func clientSupportsMultiRoundTrip(ctx context.Context) bool {
 	return mcp.IsModernProtocol(RequestProtocolVersion(ctx))
 }
 
+type taskInputKey struct{}
+
+// advanceInputRound checks cancellation before requesting input and before
+// retrying the handler. A late answer must not revive a terminal task.
+func (s *MCPServer) advanceInputRound(ctx context.Context, status mcp.TaskStatus) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	entry, ok := ctx.Value(taskInputKey{}).(*taskEntry)
+	if !ok {
+		return nil
+	}
+	s.tasksMu.Lock()
+	defer s.tasksMu.Unlock()
+	if entry.completed || s.tasks[entry.task.TaskId] != entry {
+		return context.Canceled
+	}
+	entry.task.Status = status
+	entry.task.LastUpdatedAt = time.Now().UTC().Format(time.RFC3339)
+	return nil
+}
+
 // resolveMultiRoundTrip bridges a handler that returned input requests to a
 // client that predates the multi round-trip pattern.
 //
@@ -219,8 +243,14 @@ func resolveMultiRoundTrip[T any](
 				maxLegacyInputRoundTrips)
 		}
 
+		if err := s.advanceInputRound(ctx, mcp.TaskStatusInputRequired); err != nil {
+			return nil, err
+		}
 		responses, err := s.fulfillInputRequests(ctx, requests)
 		if err != nil {
+			return nil, err
+		}
+		if err := s.advanceInputRound(ctx, mcp.TaskStatusWorking); err != nil {
 			return nil, err
 		}
 
@@ -275,6 +305,21 @@ func (s *MCPServer) fulfillInputRequests(
 	return responses, nil
 }
 
+func taskInputMeta(ctx context.Context, meta *mcp.Meta) *mcp.Meta {
+	entry, _ := ctx.Value(taskInputKey{}).(*taskEntry)
+	if entry == nil {
+		return meta
+	}
+	if meta == nil {
+		return mcp.WithRelatedTask(entry.task.TaskId)
+	}
+	// A handler may reuse its params across requests or concurrent tasks.
+	merged := *meta
+	merged.AdditionalFields = maps.Clone(meta.AdditionalFields)
+	merged.SetMetaField(mcp.RelatedTaskMetaKey, mcp.RelatedTaskMeta(entry.task.TaskId))
+	return &merged
+}
+
 // fulfillInputRequest issues a single server-initiated request.
 func (s *MCPServer) fulfillInputRequest(
 	ctx context.Context,
@@ -285,9 +330,11 @@ func (s *MCPServer) fulfillInputRequest(
 		if request.Elicitation == nil {
 			return mcp.InputResponse{}, fmt.Errorf("elicitation input request has no params")
 		}
+		params := *request.Elicitation
+		params.Meta = taskInputMeta(ctx, params.Meta)
 		result, err := s.RequestElicitation(ctx, mcp.ElicitationRequest{
 			Request: mcp.Request{Method: string(mcp.MethodElicitationCreate)},
-			Params:  *request.Elicitation,
+			Params:  params,
 		})
 		if err != nil {
 			return mcp.InputResponse{}, err
@@ -302,7 +349,10 @@ func (s *MCPServer) fulfillInputRequest(
 			return mcp.InputResponse{}, fmt.Errorf("sampling input request has no params")
 		}
 		result, err := s.RequestSampling(ctx, mcp.CreateMessageRequest{
-			Request:             mcp.Request{Method: string(mcp.MethodSamplingCreateMessage)},
+			Request: mcp.Request{
+				Method: string(mcp.MethodSamplingCreateMessage),
+				Params: mcp.RequestParams{Meta: taskInputMeta(ctx, nil)},
+			},
 			CreateMessageParams: *request.Sampling,
 		})
 		if err != nil {
@@ -315,7 +365,10 @@ func (s *MCPServer) fulfillInputRequest(
 
 	case mcp.MethodListRoots:
 		result, err := s.RequestRoots(ctx, mcp.ListRootsRequest{
-			Request: mcp.Request{Method: string(mcp.MethodListRoots)},
+			Request: mcp.Request{
+				Method: string(mcp.MethodListRoots),
+				Params: mcp.RequestParams{Meta: taskInputMeta(ctx, nil)},
+			},
 		})
 		if err != nil {
 			return mcp.InputResponse{}, err

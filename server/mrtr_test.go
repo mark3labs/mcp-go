@@ -139,6 +139,99 @@ func TestMultiRoundTrip_LegacyClientIsBridged(t *testing.T) {
 	assert.Equal(t, "hello Legacy", result.Content[0].(mcp.TextContent).Text)
 }
 
+func TestMultiRoundTrip_LegacyToolAsTask(t *testing.T) {
+	tests := []struct {
+		name       string
+		rootsErr   error
+		wantStatus mcp.TaskStatus
+	}{
+		{name: "success", wantStatus: mcp.TaskStatusCompleted},
+		{name: "failure", rootsErr: ErrRootsNotSupported, wantStatus: mcp.TaskStatusFailed},
+		{name: "cancellation", rootsErr: context.Canceled, wantStatus: mcp.TaskStatusCancelled},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := NewMCPServer("mrtr-test", "1.0.0", WithRoots(), WithTaskCapabilities(true, true, true))
+			srv.AddTool(mcp.NewTool("find", mcp.WithTaskSupport(mcp.TaskSupportOptional)),
+				func(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+					if answer := RootsResponse(req.Params.InputResponses, "folders"); answer != nil {
+						return mcp.NewToolResultText(answer.Roots[0].URI), nil
+					}
+					return NewInputRequestBuilder("choose").Roots("folders").ToolResult(), nil
+				})
+			ctx := srv.WithContext(t.Context(), &mockRootsSession{
+				sessionID: "legacy",
+				result:    &mcp.ListRootsResult{Roots: []mcp.Root{{URI: "file:///reports"}}},
+				err:       tt.rootsErr,
+			})
+			ctx = WithRequestProtocolInfo(ctx, &RequestProtocolInfo{ProtocolVersion: mcp.ProtocolVersion20251125})
+
+			created, reqErr := srv.handleToolCall(ctx, 1, mcp.CallToolRequest{
+				Params: mcp.CallToolParams{Name: "find", Task: &mcp.TaskParams{}},
+			})
+			require.Nil(t, reqErr)
+			taskID := created.(*mcp.CreateTaskResult).Task.TaskId
+			result, reqErr := srv.handleTaskResult(ctx, 2, mcp.TaskResultRequest{
+				Params: mcp.TaskResultParams{TaskId: taskID},
+			})
+			task, _, err := srv.getTask(ctx, taskID)
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantStatus, task.Status)
+			if tt.rootsErr != nil {
+				require.NotNil(t, reqErr)
+				assert.ErrorIs(t, reqErr, tt.rootsErr)
+				return
+			}
+			require.Nil(t, reqErr)
+			require.Len(t, result.Content, 1)
+			assert.Equal(t, "file:///reports", result.Content[0].(mcp.TextContent).Text)
+		})
+	}
+}
+
+type cancellingRootsSession struct {
+	mockBasicRootsSession
+	cancelTask func() error
+	calls      int
+}
+
+func (s *cancellingRootsSession) ListRoots(context.Context, mcp.ListRootsRequest) (*mcp.ListRootsResult, error) {
+	s.calls++
+	return &mcp.ListRootsResult{}, s.cancelTask()
+}
+
+func TestMultiRoundTrip_CancelledTaskStopsBeforeNextCall(t *testing.T) {
+	for _, when := range []string{"before input", "during input"} {
+		t.Run(when, func(t *testing.T) {
+			srv := NewMCPServer("test", "1", WithTaskCapabilities(true, true, true))
+			session := &cancellingRootsSession{mockBasicRootsSession: mockBasicRootsSession{sessionID: "legacy"}}
+			ctx := srv.WithContext(t.Context(), session)
+			entry, err := srv.createTask(ctx, "task", "find", nil, nil)
+			require.NoError(t, err)
+			session.cancelTask = func() error { return srv.cancelTask(ctx, "task") }
+			calls := 0
+			tool := ServerTool{Handler: func(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+				calls++
+				if req.Params.InputResponses != nil {
+					return mcp.NewToolResultText("late"), nil
+				}
+				if when == "before input" {
+					require.NoError(t, session.cancelTask())
+				}
+				return NewInputRequestBuilder("choose").Roots("folders").ToolResult(), nil
+			}}
+			srv.executeRegularToolAsTask(ctx, entry, tool, mcp.CallToolRequest{})
+			assert.Equal(t, mcp.TaskStatusCancelled, entry.task.Status)
+			assert.Equal(t, 1, calls)
+			if when == "before input" {
+				assert.Zero(t, session.calls)
+			} else {
+				assert.Equal(t, 1, session.calls)
+			}
+		})
+	}
+}
+
 func TestMultiRoundTrip_ServerInitiatedRequestsRejectedOnModern(t *testing.T) {
 	srv := NewMCPServer("mrtr-test", "1.0.0", WithElicitation())
 	session := newMRTRSession("modern")

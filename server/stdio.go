@@ -241,17 +241,7 @@ func (s *stdioSession) RequestSampling(ctx context.Context, request mcp.CreateMe
 	defer cleanup()
 
 	// Create the JSON-RPC request
-	jsonRPCRequest := struct {
-		JSONRPC string                  `json:"jsonrpc"`
-		ID      int64                   `json:"id"`
-		Method  string                  `json:"method"`
-		Params  mcp.CreateMessageParams `json:"params"`
-	}{
-		JSONRPC: mcp.JSONRPC_VERSION,
-		ID:      id,
-		Method:  string(mcp.MethodSamplingCreateMessage),
-		Params:  request.CreateMessageParams,
-	}
+	jsonRPCRequest := samplingRPCRequest(id, request)
 
 	// Marshal and send the request
 	requestBytes, err := json.Marshal(jsonRPCRequest)
@@ -311,15 +301,7 @@ func (s *stdioSession) ListRoots(ctx context.Context, request mcp.ListRootsReque
 	defer cleanup()
 
 	// Create the JSON-RPC request
-	jsonRPCRequest := struct {
-		JSONRPC string `json:"jsonrpc"`
-		ID      int64  `json:"id"`
-		Method  string `json:"method"`
-	}{
-		JSONRPC: mcp.JSONRPC_VERSION,
-		ID:      id,
-		Method:  string(mcp.MethodListRoots),
-	}
+	jsonRPCRequest := rootsRPCRequest(id, request)
 
 	// Marshal and send the request
 	requestBytes, err := json.Marshal(jsonRPCRequest)

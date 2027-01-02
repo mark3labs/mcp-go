@@ -1708,14 +1708,7 @@ func (s *StreamableHTTPServer) handleGet(w HTTPResponseWriter, r *HTTPRequest) {
 				}
 				handoff := &requestHandoff{request: &samplingReq.queuedRequestState}
 				// Send sampling request to client via SSE
-				jsonrpcRequest := mcp.JSONRPCRequest{
-					JSONRPC: "2.0",
-					ID:      mcp.NewRequestId(samplingReq.requestID),
-					Request: mcp.Request{
-						Method: string(mcp.MethodSamplingCreateMessage),
-					},
-					Params: samplingReq.request.CreateMessageParams,
-				}
+				jsonrpcRequest := samplingRPCRequest(samplingReq.requestID, samplingReq.request)
 				select {
 				case writeChan <- writeRequestMessage{message: jsonrpcRequest, handoff: handoff}:
 				case <-done:
@@ -1746,13 +1739,7 @@ func (s *StreamableHTTPServer) handleGet(w HTTPResponseWriter, r *HTTPRequest) {
 				}
 				handoff := &requestHandoff{request: &rootsReq.queuedRequestState}
 				// Send list roots request to client via SSE
-				jsonrpcRequest := mcp.JSONRPCRequest{
-					JSONRPC: "2.0",
-					ID:      mcp.NewRequestId(rootsReq.requestID),
-					Request: mcp.Request{
-						Method: string(mcp.MethodListRoots),
-					},
-				}
+				jsonrpcRequest := rootsRPCRequest(rootsReq.requestID, rootsReq.request)
 				select {
 				case writeChan <- writeRequestMessage{message: jsonrpcRequest, handoff: handoff}:
 				case <-done:
@@ -3112,12 +3099,13 @@ func requestClient[T interface {
 	item T,
 	response chan samplingResponseItem,
 ) (samplingResponseItem, error) {
-	scoped, sent := ctx.Value(requestScopedSSEKey{}).(*requestScopedSSE)
+	scoped, _ := ctx.Value(requestScopedSSEKey{}).(*requestScopedSSE)
+	task, _ := ctx.Value(taskInputKey{}).(*taskEntry)
 	// Store the pending request. Registration is refused once the session has
 	// been cleaned up, so the caller does not wait for a response that can no
 	// longer be delivered.
 	pendingKey := pendingRequestKey{sessionID: s.sessionID, requestID: requestID}
-	pending := pendingClientRequest{method: mcp.MCPMethod(request.Method), response: response, onPOST: sent}
+	pending := pendingClientRequest{method: mcp.MCPMethod(request.Method), response: response, onPOST: scoped != nil || task != nil}
 	if err := s.pendingRequests.add(pendingKey, pending, s.lifetime, s.ownerBound); err != nil {
 		return samplingResponseItem{}, err
 	}
@@ -3132,8 +3120,22 @@ func requestClient[T interface {
 		}
 	}
 	var done <-chan struct{}
+	var sent bool
 	var scopedItem *scopedRequest // set once the request was written, recorded, or is being written on the POST stream
-	if sent {
+	if task != nil {
+		// The tools/call POST belongs to task creation. Only a tasks/result
+		// stream for this task can take its pending input, once per request.
+		for !sent {
+			select {
+			case scoped = <-task.resultStreams:
+				sent, scopedItem = scoped.trySend(ctx, request)
+			case r := <-response:
+				return r, nil
+			case <-ctx.Done():
+				return samplingResponseItem{}, ctx.Err()
+			}
+		}
+	} else if scoped != nil {
 		sent, scopedItem = scoped.trySend(ctx, request)
 		if !sent {
 			s.pendingRequests.moveToGET(pendingKey, pending)
@@ -3327,14 +3329,7 @@ func (s *streamableHttpSession) RequestSampling(ctx context.Context, request mcp
 	// Prefer the originating POST's SSE stream, as RequestElicitation does,
 	// so a client without a standalone GET stream still receives the request.
 	// Fall back to the GET stream otherwise.
-	jsonrpcRequest := mcp.JSONRPCRequest{
-		JSONRPC: "2.0",
-		ID:      mcp.NewRequestId(requestID),
-		Request: mcp.Request{
-			Method: string(mcp.MethodSamplingCreateMessage),
-		},
-		Params: request.CreateMessageParams,
-	}
+	jsonrpcRequest := samplingRPCRequest(requestID, request)
 	response, err := requestClient(ctx, s, "sampling", requestID, jsonrpcRequest, s.samplingRequestChan, samplingRequest, responseChan)
 	if err != nil {
 		return nil, err
@@ -3364,13 +3359,7 @@ func (s *streamableHttpSession) ListRoots(ctx context.Context, request mcp.ListR
 	// Prefer the originating POST's SSE stream, as RequestElicitation does,
 	// so a client without a standalone GET stream still receives the request.
 	// Fall back to the GET stream otherwise.
-	jsonrpcRequest := mcp.JSONRPCRequest{
-		JSONRPC: "2.0",
-		ID:      mcp.NewRequestId(requestID),
-		Request: mcp.Request{
-			Method: string(mcp.MethodListRoots),
-		},
-	}
+	jsonrpcRequest := rootsRPCRequest(requestID, request)
 	response, err := requestClient(ctx, s, "list roots", requestID, jsonrpcRequest, s.rootsRequestChan, rootsRequest, responseChan)
 	if err != nil {
 		return nil, err
