@@ -2830,6 +2830,12 @@ func (s *MCPServer) executeRegularToolAsTask(
 	s.completeTask(entry, s.limitToolResult(result), nil)
 }
 
+func (s *MCPServer) notificationHandler(method string) NotificationHandlerFunc {
+	s.notificationHandlersMu.RLock()
+	defer s.notificationHandlersMu.RUnlock()
+	return s.notificationHandlers[method]
+}
+
 func (s *MCPServer) handleNotification(
 	ctx context.Context,
 	notification mcp.JSONRPCNotification,
@@ -2842,11 +2848,7 @@ func (s *MCPServer) handleNotification(
 		return nil
 	}
 
-	s.notificationHandlersMu.RLock()
-	handler, ok := s.notificationHandlers[notification.Method]
-	s.notificationHandlersMu.RUnlock()
-
-	if ok {
+	if handler := s.notificationHandler(notification.Method); handler != nil {
 		handler(ctx, notification)
 	}
 	return nil
