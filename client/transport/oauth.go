@@ -59,7 +59,8 @@ type OAuthConfig struct {
 	RedirectURI string
 	// Scopes is the list of OAuth scopes to request. When empty, all scopes
 	// that the protected resource metadata lists in scopes_supported are
-	// requested.
+	// requested. That metadata is not read when AuthServerMetadataURL is set,
+	// so no scopes are requested then.
 	Scopes []string
 	// TokenStore is the storage for OAuth tokens
 	TokenStore TokenStore

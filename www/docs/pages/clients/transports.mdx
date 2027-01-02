@@ -449,7 +449,8 @@ func createAuthenticatedStreamableHTTPClient() (*client.Client, error) {
             ClientSecret:          "your-client-secret",
             CredentialsIssuer:     "https://auth.example.com",
             RedirectURI:           "http://localhost:8085/callback",
-            // Without Scopes, all scopes the server publishes are requested.
+            // Without Scopes, the client requests all scopes_supported in the
+            // protected resource metadata it discovers, if there are any.
             Scopes:                []string{"mcp:read", "mcp:write"},
         },
     )
