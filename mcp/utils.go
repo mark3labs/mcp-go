@@ -971,7 +971,7 @@ func decodeToolUseInput(raw json.RawMessage) (any, error) {
 }
 
 // normalizeContentNumbers runs only on freshly decoded wire blocks. Tool inputs
-// and resource metadata keep wide integers. Other fields retain the usual
+// and metadata keep wide integers. Other fields retain the usual
 // encoding/json representation, including structuredContent with its raw copy.
 func normalizeContentNumbers(content any) {
 	switch block := content.(type) {
@@ -985,7 +985,8 @@ func normalizeContentNumbers(content any) {
 				normalizeContentNumbers(value)
 				continue
 			}
-			preserve := key == "resource" && block["type"] == ContentTypeResource ||
+			preserve := key == "_meta" ||
+				key == "resource" && block["type"] == ContentTypeResource ||
 				key == "input" && block["type"] == ContentTypeToolUse
 			block[key] = normalizeNumbers(value, preserve)
 		}
