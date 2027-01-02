@@ -32,6 +32,11 @@ type StreamableHTTPCOption func(*StreamableHTTP)
 // https://modelcontextprotocol.io/specification/2025-03-26/basic/transports#listening-for-messages-from-the-server
 // NOTICE: Even enabled, the server may not support this feature.
 //
+// When the connection ends, the client reconnects after the time the server
+// asked for with the SSE retry field, or else after a default delay. It sends
+// the last event ID it received, if any, so that a server that records its
+// events can replay the ones sent in between.
+//
 // Deprecated: protocol version 2026-07-28 removed the standalone GET stream
 // (SEP-2575). A transport with this option enabled keeps the connection on a
 // legacy protocol version; use Client.Listen to open a subscriptions/listen
@@ -47,6 +52,9 @@ func WithContinuousListening() StreamableHTTPCOption {
 // [WithContinuousListening]. After a connection attempt fails, the delay
 // before the next attempt doubles, starting at initialDelay and capped at
 // maxDelay. The delay resets to initialDelay once a connection ends cleanly.
+// If the server asked for a reconnection time with the SSE retry field, the
+// client waits that long after a clean end, and at least that long after a
+// failure.
 //
 // Without this option the listener retries at a fixed interval, preserving
 // the historical behavior. Values are sanitized: a non-positive initialDelay
@@ -161,7 +169,9 @@ func WithHTTPMaxMessageBytes(n int64) StreamableHTTPCOption {
 //
 // Before protocol version 2026-07-28, a response stream the server ends
 // before the response, once it has sent an event ID, is resumed with a GET
-// carrying Last-Event-ID (SEP-1699). Streams that break off are not resumed
+// carrying Last-Event-ID (SEP-1699). Response streams that break off are not
+// resumed; the stream of [WithContinuousListening] is, unless an event was
+// over this limit
 // (https://modelcontextprotocol.io/specification/2025-11-25/basic/transports#resumability-and-redelivery).
 // A server may keep a resumed request open indefinitely, so callers should
 // give requests a deadline.
@@ -1056,7 +1066,7 @@ func (c *StreamableHTTP) SendRequest(
 
 	case "text/event-stream":
 		// Server is using SSE for streaming responses
-		sseResponse, err := c.handleSSEResponse(ctx, ctx, resp.Body, &request.ID)
+		sseResponse, err := c.handleSSEResponse(ctx, ctx, resp.Body, &request.ID, &sseCursor{})
 		if err != nil {
 			return nil, err
 		}
@@ -1218,7 +1228,9 @@ func (c *StreamableHTTP) sendHTTP(
 // It returns the final result for the request once received, or an error.
 // A nil expectedID ignores responses for continuous listening.
 // Handlers of server requests received on the stream run under handlerCtx.
-func (c *StreamableHTTP) handleSSEResponse(ctx, handlerCtx context.Context, reader io.ReadCloser, expectedID *mcp.RequestId) (*JSONRPCResponse, error) {
+// cursor is updated when the stream ends, but not when ctx does: the reader
+// can outlive this call then, so it works on a copy.
+func (c *StreamableHTTP) handleSSEResponse(ctx, handlerCtx context.Context, reader io.ReadCloser, expectedID *mcp.RequestId, cursor *sseCursor) (*JSONRPCResponse, error) {
 	// Create a channel for this specific request
 	responseChan := make(chan *JSONRPCResponse, 1)
 	// readErrChan reports how the SSE stream ended: nil means a clean EOF.
@@ -1226,6 +1238,8 @@ func (c *StreamableHTTP) handleSSEResponse(ctx, handlerCtx context.Context, read
 
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
+
+	current := *cursor
 
 	// Start a goroutine to process the SSE stream
 	go func() {
@@ -1236,7 +1250,6 @@ func (c *StreamableHTTP) handleSSEResponse(ctx, handlerCtx context.Context, read
 			}
 		}()
 
-		var cursor sseCursor
 		delivered := false
 		handle := func(event, data string) {
 			// Try to unmarshal as a response first
@@ -1280,14 +1293,14 @@ func (c *StreamableHTTP) handleSSEResponse(ctx, handlerCtx context.Context, read
 				responseChan <- &message
 			}
 		}
-		readErr := c.readSSEWithCursor(ctx, reader, &cursor, handle)
+		readErr := c.readSSEWithCursor(ctx, reader, &current, handle)
 
 		// Before protocol version 2026-07-28, a server may end the stream
 		// before the response, once it has sent an event ID, and the client
 		// polls it by reconnecting (SEP-1699). A stream that breaks off
 		// fails the request, as before.
-		for readErr == nil && expectedID != nil && !delivered && ctx.Err() == nil && cursor.lastEventID != "" && !c.isModern() {
-			_, readErr = c.resumeSSE(ctx, &cursor, handle)
+		for readErr == nil && expectedID != nil && !delivered && ctx.Err() == nil && current.lastEventID != "" && !c.isModern() {
+			_, readErr = c.resumeSSE(ctx, &current, handle)
 			if readErr != nil {
 				readErr = fmt.Errorf("failed to resume the SSE stream for the response: %w", readErr)
 			}
@@ -1305,6 +1318,7 @@ func (c *StreamableHTTP) handleSSEResponse(ctx, handlerCtx context.Context, read
 		}
 		return response, nil
 	case readErr := <-readErrChan:
+		*cursor = current
 		if readErr != nil {
 			return nil, readErr
 		}
@@ -1389,11 +1403,13 @@ func (c *StreamableHTTP) readSSE(ctx context.Context, reader io.ReadCloser, hand
 
 // sseCursor holds what a client needs to resume an SSE stream (SEP-1699):
 // the ID of the last event dispatched and the reconnection time the server
-// asked for with the retry field, if any.
+// asked for with the retry field, if any. updated is set whenever the server
+// sends either.
 type sseCursor struct {
 	lastEventID string
 	retry       time.Duration
 	hasRetry    bool
+	updated     bool
 }
 
 // readSSEWithCursor is readSSE that also records the id and retry fields
@@ -1422,6 +1438,7 @@ func (c *StreamableHTTP) readSSEWithCursor(ctx context.Context, reader io.ReadCl
 	commitID := func() {
 		if cursor != nil && hasID {
 			cursor.lastEventID = id
+			cursor.updated = true
 		}
 		hasID = false
 	}
@@ -1490,6 +1507,7 @@ func (c *StreamableHTTP) readSSEWithCursor(ctx context.Context, reader io.ReadCl
 				if ms, err := strconv.ParseUint(value, 10, 31); err == nil && value != "" && strings.Trim(value, "0123456789") == "" {
 					cursor.retry = time.Duration(ms) * time.Millisecond
 					cursor.hasRetry = true
+					cursor.updated = true
 				}
 			}
 		}
@@ -1608,6 +1626,8 @@ func (c *StreamableHTTP) listenForever(ctx context.Context, gen int) {
 	cancelHandlers := func() {}
 	defer func() { cancelHandlers() }()
 	handlerSession := ""
+	// Event IDs and the retry time last as long as the session, as handlers do.
+	cursor := &sseCursor{}
 	for {
 		// No per-connection timeout - persistent SSE connections are meant to
 		// stay open indefinitely:
@@ -1627,8 +1647,9 @@ func (c *StreamableHTTP) listenForever(ctx context.Context, gen int) {
 			cancelHandlers()
 			handlerCtx, cancelHandlers = c.handlerContext(ctx, session, gen)
 			handlerSession = session
+			cursor = &sseCursor{}
 		}
-		opened, err := c.createGETConnectionToServer(connCtx, handlerCtx)
+		opened, err := c.createGETConnectionToServer(connCtx, handlerCtx, cursor)
 		c.listenDone(gen)
 		moved := connCtx.Err() != nil
 		cancelConn()
@@ -1671,19 +1692,29 @@ func (c *StreamableHTTP) listenForever(ctx context.Context, gen int) {
 			continue
 		}
 
-		if err != nil {
-			c.logger.Error("failed to listen to server", "err", err, "retryIn", delay)
-		} else {
+		if err == nil {
 			// The stream ended cleanly: reconnect after baseDelay and let later
 			// failures start backing off from baseDelay again.
 			delay = baseDelay
 		}
+		wait := delay
+		if cursor.hasRetry {
+			// The server's retry time replaces the delay, but after a failure
+			// it doesn't shorten it.
+			wait = max(cursor.retry, minSSEReconnectDelay)
+			if err != nil {
+				wait = max(wait, delay)
+			}
+		}
+		if err != nil {
+			c.logger.Error("failed to listen to server", "err", err, "retryIn", wait)
+		}
 
-		// Use context-aware sleep
+		// handlerCtx ends with ctx, and with the session: a retry time the
+		// server asked for on one session must not hold up the next.
 		select {
-		case <-time.After(delay):
-		case <-ctx.Done():
-			return
+		case <-time.After(wait):
+		case <-handlerCtx.Done():
 		}
 
 		if err != nil {
@@ -1715,15 +1746,45 @@ var (
 	retryInterval = 1 * time.Second // a variable is convenient for testing
 )
 
+// completeStreamWindow is how soon after resuming a stream the server has to
+// end it, without an event ID or a retry time, for the stream to count as
+// complete. It leaves a server time to search its event store, and a server
+// that ends idle streams usually keeps them open for longer.
+const completeStreamWindow = 10 * time.Second
+
+// rejectsEventID reports whether status, the answer to a GET that carried
+// Last-Event-ID and was refused, may be about that ID. It leaves out the
+// statuses that a GET without the ID would most likely get as well: those
+// about authorization, timing, or an unavailable server.
+func rejectsEventID(status int) bool {
+	switch status {
+	case http.StatusUnauthorized, http.StatusForbidden, http.StatusRequestTimeout,
+		http.StatusConflict, http.StatusTooEarly, http.StatusTooManyRequests,
+		http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return false
+	}
+	return true
+}
+
 // createGETConnectionToServer opens the GET stream and reads it until it
 // ends. opened reports whether the server accepted the stream. Handlers of
 // server requests received on it run under handlerCtx.
-func (c *StreamableHTTP) createGETConnectionToServer(ctx, handlerCtx context.Context) (opened bool, err error) {
+//
+// It resumes from cursor, and updates it. It clears the event ID if resuming
+// from it again would keep the listener from receiving anything new.
+func (c *StreamableHTTP) createGETConnectionToServer(ctx, handlerCtx context.Context, cursor *sseCursor) (opened bool, err error) {
 	ctx, cancel := c.contextAwareOfClientClose(ctx)
+
+	header := make(http.Header)
+	// net/http refuses a header with a control character other than a tab.
+	refused := func(r rune) bool { return r < ' ' && r != '\t' || r == 0x7f }
+	if cursor.lastEventID != "" && !strings.ContainsFunc(cursor.lastEventID, refused) {
+		header.Set("Last-Event-ID", cursor.lastEventID)
+	}
 
 	// If a new session has started since, handlerCtx is not for its requests:
 	// the caller has to connect again.
-	resp, err := c.sendHTTP(ctx, http.MethodGet, nil, "text/event-stream", nil, sendHTTPOptions{onSession: receivedOn(handlerCtx)})
+	resp, err := c.sendHTTP(ctx, http.MethodGet, nil, "text/event-stream", header, sendHTTPOptions{onSession: receivedOn(handlerCtx)})
 	if err != nil {
 		cancel()
 		// A GET 404 comes back with the body still open.
@@ -1742,6 +1803,9 @@ func (c *StreamableHTTP) createGETConnectionToServer(ctx, handlerCtx context.Con
 	}
 
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted {
+		if rejectsEventID(resp.StatusCode) {
+			cursor.lastEventID = ""
+		}
 		body := readErrorBody(resp.Body)
 		return false, fmt.Errorf("request failed with status %d: %s", resp.StatusCode, body)
 	}
@@ -1750,6 +1814,7 @@ func (c *StreamableHTTP) createGETConnectionToServer(ctx, handlerCtx context.Con
 	// "text/event-stream; charset=utf-8" (same handling as SendRequest).
 	mediaType, _, _ := mime.ParseMediaType(resp.Header.Get("Content-Type"))
 	if mediaType != "text/event-stream" {
+		cursor.lastEventID = ""
 		return false, fmt.Errorf("unexpected content type: %s", resp.Header.Get("Content-Type"))
 	}
 
@@ -1760,9 +1825,21 @@ func (c *StreamableHTTP) createGETConnectionToServer(ctx, handlerCtx context.Con
 	// messages. To be more compatible, we should handle this response, however, as the transport layer is message-based,
 	// currently, there is no convenient way to handle this response.
 	// So we ignore the response here. It's not a bug, but may be not compatible with other SDKs.
-	_, err = c.handleSSEResponse(ctx, handlerCtx, resp.Body, nil)
+	cursor.updated = false
+	openedAt := time.Now()
+	_, err = c.handleSSEResponse(ctx, handlerCtx, resp.Body, nil, cursor)
 	if err != nil {
+		if errors.Is(err, ErrMessageTooLarge) {
+			// Resuming would only get the same event again.
+			cursor.lastEventID = ""
+		}
 		return true, fmt.Errorf("failed to handle SSE response: %w", err)
+	}
+	if !cursor.updated && time.Since(openedAt) < completeStreamWindow {
+		// The stream is complete, as when the server restarted and only its
+		// event store still knows it. New messages go to another stream, which
+		// a GET without an event ID opens.
+		cursor.lastEventID = ""
 	}
 
 	return true, nil
