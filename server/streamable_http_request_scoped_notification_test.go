@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -275,6 +276,198 @@ func TestStreamableHTTP_NotificationHandlerNotificationsReachGET(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestStreamableHTTP_NotificationHandlerOutputDuringConcurrentPOST(t *testing.T) {
+	tests := []struct {
+		name       string
+		toolSSE    bool
+		buffered   bool
+		drainFirst bool
+		store      EventStore
+	}{
+		{name: "streaming", toolSSE: true},
+		{name: "buffered", buffered: true},
+		{name: "resumable", toolSSE: true, store: NewInMemoryEventStore()},
+		{name: "JSON after POST drain", drainFirst: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				srv := NewMCPServer("test", "1")
+				started := make(chan struct{})
+				block, release := context.WithCancel(t.Context())
+				defer release()
+				srv.AddTool(mcp.NewTool("block"), func(ctx context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+					if tt.toolSSE {
+						assert.NoError(t, srv.SendNotificationToClient(ctx, "test/tool", nil))
+					}
+					close(started)
+					<-block.Done()
+					return mcp.NewToolResultText("done"), nil
+				})
+				srv.AddNotificationHandler("notifications/test", func(ctx context.Context, _ mcp.JSONRPCNotification) {
+					assert.NoError(t, srv.SendNotificationToClient(ctx, "test/sent", nil))
+					ClientSessionFromContext(ctx).NotificationChannel() <- newNotification("test/direct", nil)
+					assert.NoError(t, srv.SendProgressNotificationToClient(ctx, mcp.NewProgressNotification("token", 1, nil, nil)))
+				})
+				handler := NewStreamableHTTPServer(srv, WithEventStore(tt.store))
+				defer func() { _ = handler.Shutdown(t.Context()) }()
+				id := handler.sessionIdManager.Generate()
+				require.True(t, handler.registerInitializedSession(t.Context(), id, handler.newSession(id)))
+				header := http.Header{"Content-Type": {"application/json"}, HeaderKeySessionID: {id}}
+
+				tool := newFlushableHTTPResponseWriter()
+				var writer HTTPResponseWriter = tool
+				if tt.buffered {
+					writer = &tool.bufferingHTTPResponseWriter
+				}
+				go handler.Handle(writer, &HTTPRequest{
+					Method: http.MethodPost, Header: header, Context: t.Context(),
+					Body: []byte(`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"block"}}`),
+				})
+				requireWithin(t, started, "tools/call to start")
+				synctest.Wait()
+
+				// Wait for the 202 before opening GET. The blocked tool's forwarder
+				// gets the first chance to consume anything on the shared channel.
+				post := newFlushableHTTPResponseWriter()
+				handler.Handle(post, &HTTPRequest{
+					Method: http.MethodPost, Header: header, Context: t.Context(),
+					Body: []byte(`{"jsonrpc":"2.0","method":"notifications/test"}`),
+				})
+				require.Equal(t, http.StatusAccepted, post.status)
+				require.Empty(t, post.body)
+				if tt.drainFirst {
+					release()
+				}
+				synctest.Wait()
+
+				get := newFlushableHTTPResponseWriter()
+				go handler.Handle(get, &HTTPRequest{Method: http.MethodGet, Header: header, Context: t.Context()})
+				synctest.Wait()
+				require.Equal(t, "text/event-stream", get.header.Get("Content-Type"))
+				events := sseMessages(t, string(get.body))
+				require.Len(t, events, 3)
+				require.JSONEq(t, `{"jsonrpc":"2.0","method":"test/sent"}`, string(events[0]))
+				require.JSONEq(t, `{"jsonrpc":"2.0","method":"test/direct"}`, string(events[1]))
+				require.JSONEq(t, `{"jsonrpc":"2.0","method":"notifications/progress","params":{"progressToken":"token","progress":1}}`, string(events[2]))
+				if tt.store != nil {
+					firstID, _ := readOwnerSSEEvent(t, bufio.NewReader(bytes.NewReader(get.body)))
+					require.NotEmpty(t, firstID)
+					resume := header.Clone()
+					resume.Set("Last-Event-ID", firstID)
+					replay := newFlushableHTTPResponseWriter()
+					go handler.Handle(replay, &HTTPRequest{Method: http.MethodGet, Header: resume, Context: t.Context()})
+					synctest.Wait()
+					require.Equal(t, events[1:], sseMessages(t, string(replay.body)))
+				}
+
+				release()
+				synctest.Wait()
+				require.Equal(t, http.StatusOK, tool.status)
+				result := tool.body
+				if tt.toolSSE {
+					require.Equal(t, "text/event-stream", tool.header.Get("Content-Type"))
+					frames := sseMessages(t, string(tool.body))
+					require.Len(t, frames, 2)
+					require.JSONEq(t, `{"jsonrpc":"2.0","method":"test/tool"}`, string(frames[0]))
+					result = frames[1]
+				} else {
+					require.Equal(t, "application/json", tool.header.Get("Content-Type"))
+				}
+				require.JSONEq(t, `{"jsonrpc":"2.0","id":7,"result":{"content":[{"type":"text","text":"done"}]}}`, string(result))
+			})
+		})
+	}
+}
+
+type warningLogSession struct{ SessionWithLogging }
+
+func (warningLogSession) GetLogLevel() mcp.LoggingLevel { return mcp.LoggingLevelWarning }
+
+func TestStreamableHTTP_NotificationHandlerPreservesHTTPContextSession(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		srv := NewMCPServer("test", "1", WithLogging())
+		started := make(chan struct{})
+		block, release := context.WithCancel(t.Context())
+		defer release()
+		srv.AddTool(mcp.NewTool("block"), func(context.Context, mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			close(started)
+			<-block.Done()
+			return mcp.NewToolResultText("done"), nil
+		})
+		srv.AddNotificationHandler("notifications/test", func(ctx context.Context, _ mcp.JSONRPCNotification) {
+			assert.NoError(t, srv.SendLogMessageToClient(ctx, mcp.NewLoggingMessageNotification(mcp.LoggingLevelInfo, "test", "filtered")))
+			assert.NoError(t, srv.SendLogMessageToClient(ctx, mcp.NewLoggingMessageNotification(mcp.LoggingLevelWarning, "test", "allowed")))
+		})
+		handler := NewStreamableHTTPServer(srv, WithHTTPContextFunc(func(ctx context.Context, _ *http.Request) context.Context {
+			return srv.WithContext(ctx, warningLogSession{ClientSessionFromContext(ctx).(SessionWithLogging)})
+		}))
+		defer func() { _ = handler.Shutdown(t.Context()) }()
+		id := handler.sessionIdManager.Generate()
+		session := handler.newSession(id)
+		session.SetLogLevel(mcp.LoggingLevelInfo)
+		require.True(t, handler.registerInitializedSession(t.Context(), id, session))
+		header := http.Header{"Content-Type": {"application/json"}, HeaderKeySessionID: {id}}
+
+		tool := newFlushableHTTPResponseWriter()
+		go handler.Handle(tool, &HTTPRequest{
+			Method: http.MethodPost, Header: header, Context: t.Context(),
+			Body: []byte(`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"block"}}`),
+		})
+		requireWithin(t, started, "tools/call to start")
+		synctest.Wait()
+		get := newFlushableHTTPResponseWriter()
+		go handler.Handle(get, &HTTPRequest{Method: http.MethodGet, Header: header, Context: t.Context()})
+		synctest.Wait()
+		require.Equal(t, "text/event-stream", get.header.Get("Content-Type"))
+
+		post := newFlushableHTTPResponseWriter()
+		handler.Handle(post, &HTTPRequest{
+			Method: http.MethodPost, Header: header, Context: t.Context(),
+			Body: []byte(`{"jsonrpc":"2.0","method":"notifications/test"}`),
+		})
+		require.Equal(t, http.StatusAccepted, post.status)
+		require.Empty(t, post.body)
+		synctest.Wait()
+		events := sseMessages(t, string(get.body))
+		require.Len(t, events, 1)
+		require.JSONEq(t, `{"jsonrpc":"2.0","method":"notifications/message","params":{"level":"warning","logger":"test","data":"allowed"}}`, string(events[0]))
+
+		release()
+		synctest.Wait()
+		require.Equal(t, "application/json", tool.header.Get("Content-Type"))
+		require.JSONEq(t, `{"jsonrpc":"2.0","id":7,"result":{"content":[{"type":"text","text":"done"}]}}`, string(tool.body))
+	})
+}
+
+func TestStreamableHTTP_NotificationHandlerRequestCancellation(t *testing.T) {
+	srv := NewMCPServer("test", "1", WithRoots())
+	cancelRequest := make(chan context.CancelFunc, 1)
+	finished := make(chan error, 1)
+	srv.AddNotificationHandler("notifications/test", func(ctx context.Context, _ mcp.JSONRPCNotification) {
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		cancelRequest <- cancel
+		_, err := srv.RequestRoots(ctx, mcp.ListRootsRequest{})
+		finished <- err
+	})
+	handler := NewStreamableHTTPServer(srv)
+	defer func() { _ = handler.Shutdown(t.Context()) }()
+	session := handler.newSession(handler.sessionIdManager.Generate())
+	ctx := srv.WithContext(t.Context(), notificationPostSession{session})
+	require.Nil(t, handler.handleNotificationPost(ctx, session, true, []byte(`{"jsonrpc":"2.0","method":"notifications/test"}`)))
+
+	// Once GET has written the request, its cancellation is a separate notification.
+	item := requireWithin(t, session.rootsRequestChan, "roots request")
+	require.True(t, item.take())
+	require.Nil(t, item.wrote())
+	(<-cancelRequest)()
+	require.ErrorIs(t, requireWithin(t, finished, "roots cancellation"), context.Canceled)
+	require.Empty(t, session.notificationChannel, "a request POST could take the cancellation")
+	require.Len(t, session.getNotifications, 1)
+	requireCancels(t, <-session.getNotifications, item.requestID)
 }
 
 func TestStreamableHTTP_NotificationServerRequestsReachGET(t *testing.T) {

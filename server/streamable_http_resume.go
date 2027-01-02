@@ -354,6 +354,8 @@ func (s *StreamableHTTPServer) startListeningPump(session *streamableHttpSession
 			select {
 			case nt := <-session.notificationChannel:
 				st.deliver(ctx, nt, false)
+			case nt := <-session.getNotifications:
+				st.deliver(ctx, nt, false)
 			case samplingReq := <-session.samplingRequestChan:
 				if !samplingReq.take() {
 					continue

@@ -983,13 +983,15 @@ func (s *StreamableHTTPServer) handlePost(w HTTPResponseWriter, r *HTTPRequest) 
 		}
 	}
 
-	// Check if a persistent session exists (for sampling support), otherwise create ephemeral session
-	// Persistent sessions are created by GET (continuous listening) connections
-	if session == nil && !era.modern {
-		if sessionInterface, exists := s.activeSessions.Load(sessionID); exists {
-			if persistentSession, ok := sessionInterface.(*streamableHttpSession); ok {
-				session = persistentSession
-			}
+	// Use the same lookup for session fallback and notification routing.
+	isNotification := len(jsonMessage.ID) == 0
+	canUseGET := isNotification && !s.disableStreaming && sessionID != ""
+	var active *streamableHttpSession
+	if !era.modern && (session == nil || canUseGET) {
+		value, _ := s.activeSessions.Load(sessionID)
+		active, _ = value.(*streamableHttpSession)
+		if session == nil {
+			session = active
 		}
 	}
 
@@ -1012,8 +1014,13 @@ func (s *StreamableHTTPServer) handlePost(w HTTPResponseWriter, r *HTTPRequest) 
 		defer s.server.unregisterListenSession(session)
 	}
 
-	// Set the client context before handling the message
-	ctx := s.server.WithContext(r.ctx(), session)
+	// Let the HTTP context hook decorate the session that routes sends to GET.
+	var clientSession ClientSession = session
+	routeToGET := canUseGET && active == session
+	if routeToGET {
+		clientSession = notificationPostSession{session}
+	}
+	ctx := s.server.WithContext(r.ctx(), clientSession)
 	ctx = WithSupportedProtocolVersions(ctx, s.supportedProtocolVersions())
 	ctx = withTaskLifetime(ctx, s.tasksCtx)
 	if s.contextFunc != nil {
@@ -1023,8 +1030,8 @@ func (s *StreamableHTTPServer) handlePost(w HTTPResponseWriter, r *HTTPRequest) 
 
 	// A notification POST has no response stream. Leave the session's queues
 	// for GET, even when the client waits for the 202 before opening it.
-	if len(jsonMessage.ID) == 0 {
-		response := s.handleNotificationPost(ctx, session, rawData)
+	if isNotification {
+		response := s.handleNotificationPost(ctx, session, routeToGET, rawData)
 		if response == nil {
 			w.WriteHeader(http.StatusAccepted)
 		} else {
@@ -1479,9 +1486,22 @@ type notificationPost struct {
 	once  sync.Once
 }
 
+// notificationPostSession is used only in the handler context. The registered
+// session and its shared notification channel remain available to request POSTs.
+type notificationPostSession struct{ *streamableHttpSession }
+
+// NotificationChannel routes both direct sends and server helpers to GET.
+func (s notificationPostSession) NotificationChannel() chan<- mcp.JSONRPCNotification {
+	return s.getNotifications
+}
+
+// UpgradeToSSEWhenReceiveNotification has no POST response to upgrade here.
+// Setting the shared flag would upgrade unrelated requests.
+func (notificationPostSession) UpgradeToSSEWhenReceiveNotification() {}
+
 // handleNotificationPost waits for validation and ordinary handlers. A handler
 // waiting for the client must let the POST finish so the client can open GET.
-func (s *StreamableHTTPServer) handleNotificationPost(ctx context.Context, session *streamableHttpSession, data json.RawMessage) mcp.JSONRPCMessage {
+func (s *StreamableHTTPServer) handleNotificationPost(ctx context.Context, session *streamableHttpSession, routeToGET bool, data json.RawMessage) mcp.JSONRPCMessage {
 	post := &notificationPost{}
 	ctx = context.WithValue(ctx, notificationPostKey{}, post)
 	handle := func(ctx context.Context) mcp.JSONRPCMessage {
@@ -1493,8 +1513,7 @@ func (s *StreamableHTTPServer) handleNotificationPost(ctx context.Context, sessi
 		return s.server.HandleMessage(ctx, data)
 	}
 
-	active, _ := s.activeSessions.Load(session.sessionID)
-	if s.disableStreaming || session.sessionID == "" || active != session {
+	if !routeToGET {
 		return handle(ctx)
 	}
 
@@ -1760,6 +1779,12 @@ func (s *StreamableHTTPServer) handleGet(w HTTPResponseWriter, r *HTTPRequest) {
 		for {
 			select {
 			case nt := <-session.notificationChannel:
+				select {
+				case writeChan <- &nt:
+				case <-done:
+					return
+				}
+			case nt := <-session.getNotifications:
 				select {
 				case writeChan <- &nt:
 				case <-done:
@@ -3078,6 +3103,7 @@ type streamableHttpSession struct {
 	doneOnce            sync.Once
 	sessionID           string
 	notificationChannel chan mcp.JSONRPCNotification // server -> client notifications
+	getNotifications    chan mcp.JSONRPCNotification // consumed only by the standalone GET stream
 	tools               *sessionToolsStore
 	resources           *sessionResourcesStore
 	resourceTemplates   *sessionResourceTemplatesStore
@@ -3128,6 +3154,9 @@ func newStreamableHttpSession(sessionID string, toolStore *sessionToolsStore, re
 		rootsRequestChan:       make(chan *rootsRequestItem, 10),
 		pendingRequests:        newPendingRequestTable(nil),
 		requestIDCounter:       requestIDCounter,
+	}
+	if sessionID != "" {
+		s.getNotifications = make(chan mcp.JSONRPCNotification, 100)
 	}
 	return s
 }
@@ -3239,7 +3268,12 @@ func requestClient[T interface {
 				// could reach the client first through another stream's
 				// consumer.
 				if item.markCancelled(&cancellation) {
-					s.cancelRequest(scoped, cancellation)
+					if post != nil {
+						// The withdrawal belongs to the notification handler's GET stream too.
+						queueNotification(ctx, notificationPostSession{s}, cancellation)
+					} else {
+						s.cancelRequest(nil, cancellation)
+					}
 				}
 			} else if scopedItem != nil && scopedItem.withdraw(cancellation) {
 				// While the POST stream is still writing the request, it owns
