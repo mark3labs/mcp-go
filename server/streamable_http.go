@@ -1070,6 +1070,7 @@ func (s *StreamableHTTPServer) handlePost(w HTTPResponseWriter, r *HTTPRequest) 
 	deliverResumable := func(msg any, last bool) {
 		if rst == nil {
 			rst = s.newResumableStream(sessionID, w)
+			rst.session = session
 		}
 		if ctx.Err() != nil {
 			rst.clearPostWriter()
@@ -2604,7 +2605,7 @@ type pendingRequestTable struct {
 // until the session ends. An ID used again afterwards gets a new lifetime.
 type sessionLifetime struct {
 	sessionID string
-	ended     bool // guarded by pendingRequestTable.mu
+	ended     atomic.Bool
 }
 
 func newPendingRequestTable(owners *sessionOwnerStore) *pendingRequestTable {
@@ -2646,7 +2647,7 @@ func (t *pendingRequestTable) endLifetime(sessionID string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if l := t.lifetimes[sessionID].Value(); l != nil {
-		l.ended = true
+		l.ended.Store(true)
 	}
 	delete(t.lifetimes, sessionID)
 }
@@ -2659,7 +2660,7 @@ func (t *pendingRequestTable) endLifetime(sessionID string) {
 func (t *pendingRequestTable) add(key pendingRequestKey, req pendingClientRequest, lifetime *sessionLifetime, ownerBound bool) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if lifetime != nil && lifetime.ended {
+	if lifetime != nil && lifetime.ended.Load() {
 		return fmt.Errorf("session %s was terminated", key.sessionID)
 	}
 	// A table created outside a server, as newStreamableHttpSession does for a
