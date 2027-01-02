@@ -144,3 +144,88 @@ func TestClient_ListRejectsRepeatedEmptyCursor(t *testing.T) {
 	require.ErrorIs(t, err, ErrRepeatedListCursor)
 	assert.Equal(t, 2, tr.callCount())
 }
+
+func TestClient_TaskAndSkillEmptyCursor(t *testing.T) {
+	t.Parallel()
+
+	const tasksPage = `"tasks":[{"taskId":"a"}]`
+	const skillsPage = `"skills":[{"uri":"skill://example/SKILL.md","frontmatter":{"name":"example","description":"Example skill"},"resources":"dynamic"}]`
+	tests := []struct {
+		name        string
+		method      mcp.MCPMethod
+		items       string
+		repeatedErr error
+		count       func(context.Context, *Client) (int, error)
+	}{
+		{"ListTasks", mcp.MethodTasksList, tasksPage, ErrRepeatedTaskListCursor, func(ctx context.Context, c *Client) (int, error) {
+			result, err := c.ListTasks(ctx, mcp.ListTasksRequest{})
+			if err != nil {
+				return 0, err
+			}
+			return len(result.Tasks), nil
+		}},
+		{"IterTasks", mcp.MethodTasksList, tasksPage, ErrRepeatedTaskListCursor, func(ctx context.Context, c *Client) (int, error) {
+			count := 0
+			for _, err := range c.IterTasks(ctx, mcp.ListTasksRequest{}) {
+				if err != nil {
+					return count, err
+				}
+				count++
+			}
+			return count, nil
+		}},
+		{"ListSkills", mcp.MethodSkillsList, skillsPage, ErrRepeatedListCursor, func(ctx context.Context, c *Client) (int, error) {
+			result, err := c.ListSkills(ctx, mcp.ListSkillsRequest{})
+			if err != nil {
+				return 0, err
+			}
+			return len(result.Skills), nil
+		}},
+		{"IterSkills", mcp.MethodSkillsList, skillsPage, ErrRepeatedListCursor, func(ctx context.Context, c *Client) (int, error) {
+			count := 0
+			for _, err := range c.IterSkills(ctx, mcp.ListSkillsRequest{}) {
+				if err != nil {
+					return count, err
+				}
+				count++
+			}
+			return count, nil
+		}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			endings := []struct {
+				name   string
+				cursor string
+				err    error
+			}{
+				{"absent", "", nil},
+				{"null", `,"nextCursor":null`, nil},
+				{"repeated", `,"nextCursor":""`, tt.repeatedErr},
+			}
+			for _, ending := range endings {
+				t.Run(ending.name, func(t *testing.T) {
+					tr := &paramsRecorder{scriptedPageTransport: scriptedPageTransport{
+						method: string(tt.method),
+						pages: []json.RawMessage{
+							json.RawMessage(`{` + tt.items + `,"nextCursor":""}`),
+							json.RawMessage(`{` + tt.items + ending.cursor + `}`),
+						},
+					}}
+					c := NewClient(tr, WithSession())
+
+					count, err := tt.count(t.Context(), c)
+					require.ErrorIs(t, err, ending.err)
+					if ending.err == nil {
+						assert.Equal(t, 2, count)
+					}
+					require.Len(t, tr.params, 2)
+					assert.NotContains(t, tr.params[0], `"cursor"`)
+					assert.Contains(t, tr.params[1], `"cursor":""`)
+				})
+			}
+		})
+	}
+}

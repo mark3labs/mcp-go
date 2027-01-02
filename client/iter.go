@@ -62,8 +62,7 @@ func (c *Client) IterTools(
 // IterSkills returns an iterator that lazily fetches pages of skills from
 // the server. Each iteration starts from the cursor in the original request.
 // Pages are fetched on demand as the iterator is consumed; breaking out of
-// the loop stops further requests. Invalid individual entries are omitted
-// by [Client.ListSkillsByPage].
+// the loop stops further requests. Invalid individual entries are omitted.
 //
 // If an error occurs while fetching a page, the iterator yields a single
 // (zero-value, error) pair and then stops.
@@ -72,14 +71,14 @@ func (c *Client) IterSkills(
 	request mcp.ListSkillsRequest,
 ) iter.Seq2[mcp.Skill, error] {
 	return func(yield func(mcp.Skill, error) bool) {
-		request := request
-		seen := map[mcp.Cursor]struct{}{request.Params.Cursor: {}}
+		seen := startCursors(request.Params.Cursor)
+		var next *mcp.Cursor
 		for {
 			if err := ctx.Err(); err != nil {
 				yield(mcp.Skill{}, err)
 				return
 			}
-			result, err := c.ListSkillsByPage(ctx, request)
+			result, newNext, err := listPage[mcp.ListSkillsResult](ctx, c, request.PaginatedRequest, next, request.Header, string(mcp.MethodSkillsList))
 			if err != nil {
 				yield(mcp.Skill{}, err)
 				return
@@ -89,14 +88,14 @@ func (c *Client) IterSkills(
 					return
 				}
 			}
-			if result.NextCursor == "" {
+			if newNext == nil {
 				return
 			}
-			if err := noteListCursor(seen, result.NextCursor); err != nil {
+			if err := noteListCursor(seen, *newNext); err != nil {
 				yield(mcp.Skill{}, err)
 				return
 			}
-			request.Params.Cursor = result.NextCursor
+			next = newNext
 		}
 	}
 }
@@ -239,14 +238,14 @@ func (c *Client) IterTasks(
 	request mcp.ListTasksRequest,
 ) iter.Seq2[mcp.Task, error] {
 	return func(yield func(mcp.Task, error) bool) {
-		request := request
-		seen := map[mcp.Cursor]struct{}{request.Params.Cursor: {}}
+		seen := startCursors(request.Params.Cursor)
+		var next *mcp.Cursor
 		for {
 			if err := ctx.Err(); err != nil {
 				yield(mcp.Task{}, err)
 				return
 			}
-			result, err := c.ListTasksByPage(ctx, request)
+			result, newNext, err := listPage[mcp.ListTasksResult](ctx, c, request.PaginatedRequest, next, request.Header, string(mcp.MethodTasksList))
 			if err != nil {
 				yield(mcp.Task{}, err)
 				return
@@ -256,15 +255,15 @@ func (c *Client) IterTasks(
 					return
 				}
 			}
-			if result.NextCursor == "" {
+			if newNext == nil {
 				return
 			}
-			if _, duplicate := seen[result.NextCursor]; duplicate {
-				yield(mcp.Task{}, fmt.Errorf("%w: %q", ErrRepeatedTaskListCursor, result.NextCursor))
+			if _, duplicate := seen[*newNext]; duplicate {
+				yield(mcp.Task{}, fmt.Errorf("%w: %q", ErrRepeatedTaskListCursor, *newNext))
 				return
 			}
-			seen[result.NextCursor] = struct{}{}
-			request.Params.Cursor = result.NextCursor
+			seen[*newNext] = struct{}{}
+			next = newNext
 		}
 	}
 }
