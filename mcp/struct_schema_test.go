@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -565,4 +566,77 @@ func TestSchemaFor_NonStringMapKeys(t *testing.T) {
 			"additionalProperties": false
 		}`, string(raw))
 	})
+}
+
+type (
+	selfPointer   *selfPointer
+	firstPointer  *secondPointer
+	secondPointer *firstPointer
+	pointerSlice  *[]pointerSlice
+	pointerStruct *struct{ Next pointerStruct }
+	selfSlice     []selfSlice
+)
+
+func TestSchemaFor_NonStringMapKeysEndlessValues(t *testing.T) {
+	type holder struct {
+		Nested map[string][]selfPointer `json:"nested"`
+	}
+	type taggedPointer struct {
+		Kind string      `json:"kind" jsonschema:"enum=a"`
+		Self selfPointer `json:"self"`
+	}
+	type taggedSlice struct {
+		Kind string    `json:"kind" jsonschema:"enum=a"`
+		Self selfSlice `json:"self"`
+	}
+
+	const leftOut = `{"type": "object", "properties": {}, "additionalProperties": false}`
+	for name, tc := range map[string]struct {
+		schema func() (json.RawMessage, error)
+		want   string
+	}{
+		"pointer to itself":      {SchemaForRaw[struct{ V map[int]selfPointer }], leftOut},
+		"pointers to each other": {SchemaForRaw[struct{ V map[int]firstPointer }], leftOut},
+		"pointer to its slice":   {SchemaForRaw[struct{ V map[int]pointerSlice }], leftOut},
+		"pointer to its struct":  {SchemaForRaw[struct{ V map[int]pointerStruct }], leftOut},
+		"inside a struct value":  {SchemaForRaw[struct{ V map[int]holder }], leftOut},
+		"inside a tagged struct": {SchemaForRaw[struct{ V map[int]taggedPointer }], leftOut},
+		"inside a nested map": {SchemaForRaw[struct {
+			V map[string]map[int]selfPointer
+		}], leftOut},
+		"root map": {SchemaForRaw[map[int]selfPointer], `null`},
+		"slice in a tagged struct": {SchemaForRaw[struct{ V map[int]taggedSlice }], `{
+			"type": "object",
+			"properties": {"V": {
+				"type": ["null", "object"],
+				"additionalProperties": {
+					"type": "object",
+					"properties": {"kind": {"type": "string", "enum": ["a"]}},
+					"required": ["kind"],
+					"additionalProperties": false
+				}
+			}},
+			"required": ["V"],
+			"additionalProperties": false
+		}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			type result struct {
+				raw json.RawMessage
+				err error
+			}
+			done := make(chan result, 1)
+			go func() {
+				raw, err := tc.schema()
+				done <- result{raw, err}
+			}()
+			select {
+			case got := <-done:
+				require.NoError(t, got.err)
+				assert.JSONEq(t, tc.want, string(got.raw))
+			case <-time.After(10 * time.Second):
+				t.Fatal("schema generation did not return")
+			}
+		})
+	}
 }

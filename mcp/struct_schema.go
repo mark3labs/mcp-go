@@ -63,16 +63,16 @@ func supportsSchemaTagFallback(t reflect.Type) bool {
 }
 
 func supportsSchemaTagFallbackType(t reflect.Type, seen map[reflect.Type]bool) bool {
+	if seen[t] {
+		return true
+	}
+	seen[t] = true
 	switch t.Kind() {
 	case reflect.Pointer, reflect.Array, reflect.Slice:
 		return supportsSchemaTagFallbackType(t.Elem(), seen)
 	case reflect.Map:
 		return supportsSchemaTagFallbackType(t.Elem(), seen)
 	case reflect.Struct:
-		if seen[t] {
-			return true
-		}
-		seen[t] = true
 		for i := 0; i < t.NumField(); i++ {
 			field := t.Field(i)
 			fieldType := field.Type
@@ -238,13 +238,17 @@ func (s *schemaFallbackState) schemaForFieldType(
 // schemaForMapValues describes the values of map type t. Native inference does
 // not look inside maps without string keys, so it never reports a value type it
 // cannot describe there, such as a recursive one. Those maps allow any value
-// instead of being left out of the schema.
+// instead of being left out of the schema. They do stay out if native inference
+// would never return for the value type.
 func (s *schemaFallbackState) schemaForMapValues(t reflect.Type, opts *jsonschema.ForOptions) (*jsonschema.Schema, error) {
 	if t.Key().Kind() == reflect.String {
 		return s.schemaForFieldType(t.Elem(), opts, false)
 	}
 	if s.active[t] {
 		return &jsonschema.Schema{}, nil
+	}
+	if !nativeInferenceReturns(t.Elem()) {
+		return nil, nil
 	}
 	s.active[t] = true
 	defer delete(s.active, t)
@@ -254,6 +258,61 @@ func (s *schemaFallbackState) schemaForMapValues(t reflect.Type, opts *jsonschem
 		return &jsonschema.Schema{}, nil
 	}
 	return values, nil
+}
+
+// nativeInferenceReturns reports whether jsonschema.ForType returns for t. Its
+// cycle check covers only named types that are not pointers, so it never returns
+// for a cycle without one, as in type P *P.
+func nativeInferenceReturns(t reflect.Type) bool {
+	const active, done = 1, 2
+	state := make(map[reflect.Type]int)
+	// A cycle through one of these types is safe, so each starts a new walk.
+	starts := []reflect.Type{t}
+	var walk func(reflect.Type) bool
+	walk = func(t reflect.Type) bool {
+		if state[t] != 0 {
+			return state[t] == done
+		}
+		state[t] = active
+		for _, next := range nativeInferenceTypes(t) {
+			if next.Name() != "" && next.Kind() != reflect.Pointer {
+				starts = append(starts, next)
+			} else if !walk(next) {
+				return false
+			}
+		}
+		state[t] = done
+		return true
+	}
+	for len(starts) > 0 {
+		next := starts[0]
+		starts = starts[1:]
+		if !walk(next) {
+			return false
+		}
+	}
+	return true
+}
+
+// nativeInferenceTypes returns the types inside t that native inference visits.
+func nativeInferenceTypes(t reflect.Type) []reflect.Type {
+	switch t.Kind() {
+	case reflect.Pointer, reflect.Array, reflect.Slice:
+		return []reflect.Type{t.Elem()}
+	case reflect.Map:
+		if t.Key().Kind() == reflect.String {
+			return []reflect.Type{t.Elem()}
+		}
+	case reflect.Struct:
+		var types []reflect.Type
+		for _, field := range reflect.VisibleFields(t) {
+			if (field.IsExported() || field.Anonymous) && !fieldJSONTagInfo(field).omit {
+				types = append(types, field.Type)
+			}
+		}
+		return types
+	}
+	return nil
 }
 
 // isJSONObjectKey reports whether encoding/json can write t as an object key.
