@@ -635,6 +635,78 @@ func startCursors(first mcp.Cursor) map[mcp.Cursor]struct{} {
 	return seen
 }
 
+// listTTLWindow records when a page with a positive TTL was received. Storing
+// the receipt time and TTL instead of adding them into a time.Time deadline
+// keeps large millisecond TTLs from overflowing time.Duration.
+type listTTLWindow struct {
+	receivedAt time.Time
+	ttlMs      int64
+}
+
+// listCacheHintMerger combines the caching hints from multiple list pages.
+// An explicit zero TTL takes precedence over an omitted TTL, which takes
+// precedence over the shortest positive lifetime. Positive lifetimes are
+// evaluated at result time so time spent fetching later pages is accounted
+// for when the aggregate result is returned.
+type listCacheHintMerger struct {
+	scope      mcp.CacheScope
+	sawZero    bool
+	sawOmitted bool
+	positive   []listTTLWindow
+}
+
+func newListCacheHintMerger(page *mcp.PaginatedResult, receivedAt time.Time) *listCacheHintMerger {
+	scope := page.CacheScope
+	if scope == "" {
+		scope = mcp.CacheScopePrivate
+	}
+	merger := &listCacheHintMerger{scope: scope}
+	merger.add(page, receivedAt)
+	return merger
+}
+
+func (m *listCacheHintMerger) add(page *mcp.PaginatedResult, receivedAt time.Time) {
+	if page.CacheScope != m.scope {
+		m.scope = mcp.CacheScopePrivate
+	}
+	if page.TTLMs == nil {
+		m.sawOmitted = true
+		return
+	}
+	if *page.TTLMs <= 0 {
+		m.sawZero = true
+		return
+	}
+	m.positive = append(m.positive, listTTLWindow{receivedAt: receivedAt, ttlMs: *page.TTLMs})
+}
+
+func (m *listCacheHintMerger) apply(result *mcp.PaginatedResult, now time.Time) {
+	result.CacheScope = m.scope
+	switch {
+	case m.sawZero:
+		ttl := int64(0)
+		result.TTLMs = &ttl
+	case m.sawOmitted || len(m.positive) == 0:
+		result.TTLMs = nil
+	default:
+		var minRemaining int64
+		for i, window := range m.positive {
+			elapsed := max(now.Sub(window.receivedAt), 0)
+			elapsedMs := int64(elapsed / time.Millisecond)
+			var remaining int64
+			if elapsedMs >= window.ttlMs {
+				remaining = 0
+			} else {
+				remaining = window.ttlMs - elapsedMs
+			}
+			if i == 0 || remaining < minRemaining {
+				minRemaining = remaining
+			}
+		}
+		result.TTLMs = &minRemaining
+	}
+}
+
 // ListResources lists all resources by following paginated responses.
 func (c *Client) ListResources(
 	ctx context.Context,
@@ -645,6 +717,10 @@ func (c *Client) ListResources(
 	if err != nil {
 		return nil, err
 	}
+	if next == nil {
+		return result, nil
+	}
+	hints := newListCacheHintMerger(&result.PaginatedResult, time.Now())
 	for next != nil {
 		if err := noteListCursor(seen, *next); err != nil {
 			return nil, err
@@ -657,11 +733,13 @@ func (c *Client) ListResources(
 			if err != nil {
 				return nil, err
 			}
+			hints.add(&newPageRes.PaginatedResult, time.Now())
 			result.Resources = append(result.Resources, newPageRes.Resources...)
 			result.NextCursor = newPageRes.NextCursor
 			next = newNext
 		}
 	}
+	hints.apply(&result.PaginatedResult, time.Now())
 	return result, nil
 }
 
@@ -687,6 +765,10 @@ func (c *Client) ListResourceTemplates(
 	if err != nil {
 		return nil, err
 	}
+	if next == nil {
+		return result, nil
+	}
+	hints := newListCacheHintMerger(&result.PaginatedResult, time.Now())
 	for next != nil {
 		if err := noteListCursor(seen, *next); err != nil {
 			return nil, err
@@ -699,11 +781,13 @@ func (c *Client) ListResourceTemplates(
 			if err != nil {
 				return nil, err
 			}
+			hints.add(&newPageRes.PaginatedResult, time.Now())
 			result.ResourceTemplates = append(result.ResourceTemplates, newPageRes.ResourceTemplates...)
 			result.NextCursor = newPageRes.NextCursor
 			next = newNext
 		}
 	}
+	hints.apply(&result.PaginatedResult, time.Now())
 	return result, nil
 }
 
@@ -744,6 +828,10 @@ func (c *Client) ListPrompts(
 	if err != nil {
 		return nil, err
 	}
+	if next == nil {
+		return result, nil
+	}
+	hints := newListCacheHintMerger(&result.PaginatedResult, time.Now())
 	for next != nil {
 		if err := noteListCursor(seen, *next); err != nil {
 			return nil, err
@@ -756,11 +844,13 @@ func (c *Client) ListPrompts(
 			if err != nil {
 				return nil, err
 			}
+			hints.add(&newPageRes.PaginatedResult, time.Now())
 			result.Prompts = append(result.Prompts, newPageRes.Prompts...)
 			result.NextCursor = newPageRes.NextCursor
 			next = newNext
 		}
 	}
+	hints.apply(&result.PaginatedResult, time.Now())
 	return result, nil
 }
 
@@ -815,6 +905,10 @@ func (c *Client) ListTools(
 	if err != nil {
 		return nil, err
 	}
+	if next == nil {
+		return result, nil
+	}
+	hints := newListCacheHintMerger(&result.PaginatedResult, time.Now())
 	for next != nil {
 		if err := noteListCursor(seen, *next); err != nil {
 			return nil, err
@@ -827,11 +921,13 @@ func (c *Client) ListTools(
 			if err != nil {
 				return nil, err
 			}
+			hints.add(&newPageRes.PaginatedResult, time.Now())
 			result.Tools = append(result.Tools, newPageRes.Tools...)
 			result.NextCursor = newPageRes.NextCursor
 			next = newNext
 		}
 	}
+	hints.apply(&result.PaginatedResult, time.Now())
 	return result, nil
 }
 
@@ -865,6 +961,10 @@ func (c *Client) ListSkills(
 	if err != nil {
 		return nil, err
 	}
+	if next == nil {
+		return result, nil
+	}
+	hints := newListCacheHintMerger(&result.PaginatedResult, time.Now())
 	for next != nil {
 		if err := noteListCursor(seen, *next); err != nil {
 			return nil, err
@@ -877,11 +977,13 @@ func (c *Client) ListSkills(
 			if err != nil {
 				return nil, err
 			}
+			hints.add(&newPageRes.PaginatedResult, time.Now())
 			result.Skills = append(result.Skills, newPageRes.Skills...)
 			result.NextCursor = newPageRes.NextCursor
 			next = newNext
 		}
 	}
+	hints.apply(&result.PaginatedResult, time.Now())
 	return result, nil
 }
 
@@ -1455,6 +1557,10 @@ func (c *Client) ListTasks(
 	if err != nil {
 		return nil, err
 	}
+	if next == nil {
+		return result, nil
+	}
+	hints := newListCacheHintMerger(&result.PaginatedResult, time.Now())
 	for next != nil {
 		if _, dup := seen[*next]; dup {
 			return nil, fmt.Errorf("%w: %q", ErrRepeatedTaskListCursor, *next)
@@ -1468,11 +1574,13 @@ func (c *Client) ListTasks(
 			if err != nil {
 				return nil, err
 			}
+			hints.add(&page.PaginatedResult, time.Now())
 			result.Tasks = append(result.Tasks, page.Tasks...)
 			result.NextCursor = page.NextCursor
 			next = newNext
 		}
 	}
+	hints.apply(&result.PaginatedResult, time.Now())
 	return result, nil
 }
 
