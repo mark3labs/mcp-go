@@ -2415,7 +2415,7 @@ func (s *MCPServer) handleToolCall(
 	}
 	s.nameMessageSpan(ctx, mcp.MethodToolsCall, request.Params.Name)
 
-	if supportsToolCallTasks && request.Params.Task == nil &&
+	if request.Params.Task == nil &&
 		tool.Tool.Execution != nil && tool.Tool.Execution.TaskSupport == mcp.TaskSupportRequired {
 		return nil, &requestError{
 			id:   id,
