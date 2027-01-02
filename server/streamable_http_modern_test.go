@@ -637,6 +637,7 @@ type listenMessage struct {
 	Method string `json:"method"`
 	Params struct {
 		Meta map[string]any `json:"_meta"`
+		URI  any            `json:"uri"`
 	} `json:"params"`
 }
 
@@ -761,6 +762,36 @@ func TestModernProtocol_ListenStreamReceivesListChanged(t *testing.T) {
 		t.Errorf("unexpected registered session %v", key)
 		return true
 	})
+}
+
+func TestModernProtocol_ListenStreamReceivesResourceUpdates(t *testing.T) {
+	mcpServer := NewMCPServer("modern-test", "1.0.0", WithResourceCapabilities(true, true))
+	httpServer := httptest.NewServer(NewStreamableHTTPServer(mcpServer))
+	defer httpServer.Close()
+
+	const uri = "file:///reports/today"
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	stream := openListenStream(ctx, t, httpServer.URL, 7, map[string]any{
+		"resourceSubscriptions": []string{uri},
+		"resourcesListChanged":  true,
+	})
+	require.Equal(t, mcp.MethodNotificationSubscriptionsAcknowledged, nextListenMessage(t, stream).Method)
+
+	// Any unwanted update would arrive before the subscribed one.
+	mcpServer.SendNotificationToAllClients(mcp.MethodNotificationResourceUpdated, map[string]any{"uri": "file:///reports/yesterday"})
+	mcpServer.SendNotificationToAllClients(mcp.MethodNotificationResourceUpdated, nil)
+	mcpServer.SendNotificationToAllClients(mcp.MethodNotificationResourceUpdated, map[string]any{"uri": 42})
+	mcpServer.SendNotificationToAllClients(mcp.MethodNotificationResourceUpdated, map[string]any{"uri": uri})
+	mcpServer.SendNotificationToAllClients(mcp.MethodNotificationResourcesListChanged, nil)
+
+	update := nextListenMessage(t, stream)
+	require.Equal(t, mcp.MethodNotificationResourceUpdated, update.Method)
+	assert.Equal(t, uri, update.Params.URI)
+	assert.Equal(t, float64(7), update.Params.Meta[mcp.MetaKeySubscriptionID])
+	changed := nextListenMessage(t, stream)
+	assert.Equal(t, mcp.MethodNotificationResourcesListChanged, changed.Method)
+	assert.Equal(t, float64(7), changed.Params.Meta[mcp.MetaKeySubscriptionID])
 }
 
 // A listen stream's session receives no broadcast before subscriptions/listen

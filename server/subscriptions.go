@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/mark3labs/mcp-go/mcp"
 )
@@ -50,6 +51,7 @@ type SessionWithSubscriptionFilter interface {
 type sessionWithOwnedSubscriptionFilter interface {
 	SessionWithSubscriptionFilter
 	activateSubscription(ctx context.Context, id any, filter mcp.SubscriptionFilter, acknowledge func() error) (func(), error)
+	subscriptionNotification(mcp.JSONRPCNotification) (mcp.JSONRPCNotification, bool)
 }
 
 // handleSubscriptionsListen serves the subscriptions/listen RPC introduced in
@@ -92,9 +94,7 @@ func (s *MCPServer) handleSubscriptionsListen(
 		defer filtered.SetSubscriptionFilter(mcp.SubscriptionFilter{})
 	}
 
-	// Resource subscriptions are expressed through the existing per-session
-	// subscription store, so notifications/resources/updated fan-out is
-	// unchanged.
+	// Also register the URIs with sessions that maintain a subscription store.
 	if subs, ok := session.(SessionWithResourceSubscriptions); ok {
 		// Track what actually took effect, and arm the cleanup before
 		// subscribing: a failure partway through the list must not leave the
@@ -220,6 +220,15 @@ func subscriptionAllowsNotification(session ClientSession, method string) bool {
 	return subscriptionFilterAllowsNotification(filter, method)
 }
 
+// Built-in listen streams match resource updates against the acknowledged URIs.
+func listenStreamAllowsNotification(filter mcp.SubscriptionFilter, notification mcp.Notification) bool {
+	if notification.Method == mcp.MethodNotificationResourceUpdated {
+		uri, ok := notification.Params.AdditionalFields["uri"].(string)
+		return ok && slices.Contains(filter.ResourceSubscriptions, uri)
+	}
+	return subscriptionFilterAllowsNotification(filter, notification.Method)
+}
+
 func subscriptionFilterAllowsNotification(filter mcp.SubscriptionFilter, method string) bool {
 	switch method {
 	case mcp.MethodNotificationToolsListChanged:
@@ -235,10 +244,6 @@ func subscriptionFilterAllowsNotification(filter mcp.SubscriptionFilter, method 
 		// therefore stays off the subscription stream. An extension that
 		// defines its own notifications negotiates them through its own
 		// capability and needs its own delivery path.
-		//
-		// notifications/resources/updated is unaffected: it is fanned out per
-		// subscribed URI through SessionWithResourceSubscriptions rather than
-		// broadcast.
 		return false
 	}
 }

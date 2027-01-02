@@ -278,24 +278,25 @@ func (s *MCPServer) broadcastToSession(session ClientSession, notification mcp.J
 }
 
 func prepareSubscriptionNotification(session ClientSession, notification mcp.JSONRPCNotification) (mcp.JSONRPCNotification, bool) {
-	if filtered, ok := session.(interface {
-		subscriptionNotification(mcp.JSONRPCNotification) (mcp.JSONRPCNotification, bool)
-	}); ok {
+	if filtered, ok := session.(sessionWithOwnedSubscriptionFilter); ok {
 		return filtered.subscriptionNotification(notification)
 	}
 	return notification, subscriptionAllowsNotification(session, notification.Method)
 }
 
 func (s *MCPServer) sendNotificationToSpecificClient(session ClientSession, notification mcp.JSONRPCNotification) error {
-	// Only list changes belong to the subscription stream. Acknowledgements
-	// and request-scoped notifications keep their existing delivery path.
+	allowed := true
 	switch notification.Method {
 	case mcp.MethodNotificationToolsListChanged, mcp.MethodNotificationPromptsListChanged, mcp.MethodNotificationResourcesListChanged:
-		var allowed bool
 		notification, allowed = prepareSubscriptionNotification(session, notification)
-		if !allowed {
-			return nil
+	case mcp.MethodNotificationResourceUpdated:
+		// Custom sessions keep their existing per-resource delivery path.
+		if filtered, ok := session.(sessionWithOwnedSubscriptionFilter); ok {
+			notification, allowed = filtered.subscriptionNotification(notification)
 		}
+	}
+	if !allowed {
+		return nil
 	}
 	// upgrades the client-server communication to SSE stream when the server sends notifications to the client
 	if sessionWithStreamableHTTPConfig, ok := session.(SessionWithStreamableHTTPConfig); ok {
