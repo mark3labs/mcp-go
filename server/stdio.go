@@ -94,6 +94,17 @@ type toolCallWork struct {
 	finish  func()
 }
 
+// inputQueueSize bounds the lines that wait while a notification handler runs.
+// The server stops reading its input while the queue is full.
+const inputQueueSize = 1000
+
+// inputLine is a line of client input, with the error that ended the input if
+// it is the last one.
+type inputLine struct {
+	line string
+	err  error
+}
+
 // StdioOption defines a function type for configuring StdioServer
 type StdioOption func(*StdioServer)
 
@@ -264,26 +275,14 @@ func (s *stdioSession) RequestSampling(ctx context.Context, request mcp.CreateMe
 		return nil, fmt.Errorf("failed to write sampling request: %w", err)
 	}
 
-	// Wait for the response or context cancellation
-	select {
-	case <-done:
-		return nil, ErrStdioServerClosed
-	case <-ctx.Done():
-		select {
-		case <-done:
-			return nil, ErrStdioServerClosed
-		default:
-		}
-		if len(responseChan) == 0 {
-			s.cancelRequest(ctx, id)
-		}
-		return nil, ctx.Err()
-	case response := <-responseChan:
-		if response.err != nil {
-			return nil, response.err
-		}
-		return response.result, nil
+	response, err := waitForResponse(ctx, s, id, done, responseChan)
+	if err != nil {
+		return nil, err
 	}
+	if response.err != nil {
+		return nil, response.err
+	}
+	return response.result, nil
 }
 
 // ListRoots sends an list roots request to the client and waits for the response.
@@ -332,26 +331,14 @@ func (s *stdioSession) ListRoots(ctx context.Context, request mcp.ListRootsReque
 		return nil, fmt.Errorf("failed to write list roots request: %w", err)
 	}
 
-	// Wait for the response or context cancellation
-	select {
-	case <-done:
-		return nil, ErrStdioServerClosed
-	case <-ctx.Done():
-		select {
-		case <-done:
-			return nil, ErrStdioServerClosed
-		default:
-		}
-		if len(responseChan) == 0 {
-			s.cancelRequest(ctx, id)
-		}
-		return nil, ctx.Err()
-	case response := <-responseChan:
-		if response.err != nil {
-			return nil, response.err
-		}
-		return response.result, nil
+	response, err := waitForResponse(ctx, s, id, done, responseChan)
+	if err != nil {
+		return nil, err
 	}
+	if response.err != nil {
+		return nil, response.err
+	}
+	return response.result, nil
 }
 
 // RequestElicitation sends an elicitation request to the client and waits for the response.
@@ -402,25 +389,38 @@ func (s *stdioSession) RequestElicitation(ctx context.Context, request mcp.Elici
 		return nil, fmt.Errorf("failed to write elicitation request: %w", err)
 	}
 
-	// Wait for the response or context cancellation
+	response, err := waitForResponse(ctx, s, id, done, responseChan)
+	if err != nil {
+		return nil, err
+	}
+	if response.err != nil {
+		return nil, response.err
+	}
+	return response.result, nil
+}
+
+// waitForResponse waits for the client's response to request id, until ctx ends
+// or the input does. A response that was read before the input ended counts.
+func waitForResponse[T any](ctx context.Context, s *stdioSession, id int64, done <-chan struct{}, responses <-chan *T) (*T, error) {
 	select {
+	case response := <-responses:
+		return response, nil
 	case <-done:
-		return nil, ErrStdioServerClosed
 	case <-ctx.Done():
 		select {
 		case <-done:
-			return nil, ErrStdioServerClosed
 		default:
+			if len(responses) == 0 {
+				s.cancelRequest(ctx, id)
+			}
+			return nil, ctx.Err()
 		}
-		if len(responseChan) == 0 {
-			s.cancelRequest(ctx, id)
-		}
-		return nil, ctx.Err()
-	case response := <-responseChan:
-		if response.err != nil {
-			return nil, response.err
-		}
-		return response.result, nil
+	}
+	select {
+	case response := <-responses:
+		return response, nil
+	default:
+		return nil, ErrStdioServerClosed
 	}
 }
 
@@ -577,13 +577,19 @@ func (s *StdioServer) handleNotifications(ctx context.Context, stdout io.Writer,
 // - The context is cancelled (returns context.Err())
 // - EOF is encountered (returns nil)
 // - An error occurs while reading or processing messages (returns the error)
-func (s *StdioServer) processInputStream(ctx context.Context, reader *bufio.Reader, stdout io.Writer) error {
+func (s *StdioServer) processInputStream(ctx context.Context, lines <-chan inputLine, stdout io.Writer) error {
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 
-		line, err := s.readNextLine(ctx, reader)
+		var input inputLine
+		select {
+		case input = <-lines:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		line, err := input.line, input.err
 		if err != nil {
 			if err == io.EOF {
 				// The final message may arrive without a trailing newline.
@@ -623,6 +629,40 @@ func (s *StdioServer) toolCallWorker() {
 			s.errLogger.Printf("Error writing tool response: %v", err)
 		}
 	}
+}
+
+// readInput queues the client's messages for processInputStream until the input
+// ends. A notification handler blocks processInputStream, and may itself wait
+// for the client, so responses and cancellations take effect here.
+func (s *StdioServer) readInput(ctx context.Context, reader *bufio.Reader, lines chan<- inputLine) {
+	for ctx.Err() == nil {
+		line, err := s.readNextLine(ctx, reader)
+		if s.handleClientResponse(json.RawMessage(line)) {
+			line = ""
+		}
+		var message struct {
+			Method mcp.MCPMethod `json:"method"`
+			ID     mcp.RequestId `json:"id"`
+		}
+		if json.Unmarshal([]byte(line), &message) == nil && message.Method == mcp.MethodNotificationCancelled && message.ID.IsNil() {
+			// Also queued below, for a request that is still in the queue.
+			s.handleMessage(ctx, nil, json.RawMessage(line), nil)
+		}
+		select {
+		case lines <- inputLine{line: line, err: err}:
+		case <-ctx.Done():
+		}
+		if err != nil {
+			return
+		}
+	}
+}
+
+// handleClientResponse routes a response to the server request waiting for it.
+func (s *StdioServer) handleClientResponse(rawMessage json.RawMessage) bool {
+	return s.handleSamplingResponse(rawMessage) ||
+		s.handleElicitationResponse(rawMessage) ||
+		s.handleListRootsResponse(rawMessage)
 }
 
 // readNextLine reads a single line from the input reader in a context-aware manner.
@@ -751,11 +791,19 @@ func (s *StdioServer) Listen(
 	go s.handleNotifications(ctx, stdout, session.notifications, flusher)
 
 	// Process input stream
-	err := s.processInputStream(ctx, reader, stdout)
+	lines := make(chan inputLine, inputQueueSize)
+	var readWg sync.WaitGroup
+	readWg.Go(func() {
+		s.readInput(ctx, reader, lines)
+		// Release a notification handler that waits for the client.
+		stdioSessionInstance.markStopped(writeGen)
+	})
+	err := s.processInputStream(ctx, lines, stdout)
 
 	// Shutdown workers gracefully
 	stdioSessionInstance.markStopped(writeGen)
 	cancelRequests()
+	readWg.Wait()
 	close(s.toolCallQueue)
 	s.workerWg.Wait()
 	s.requestWg.Wait()
@@ -783,21 +831,6 @@ func (s *StdioServer) processMessage(
 	if err := json.Unmarshal([]byte(line), &rawMessage); err != nil {
 		response := createErrorResponse(nil, mcp.PARSE_ERROR, "Parse error")
 		return s.writeResponse(response, writer)
-	}
-
-	// Check if this is a response to a sampling request
-	if s.handleSamplingResponse(rawMessage) {
-		return nil
-	}
-
-	// Check if this is a response to an elicitation request
-	if s.handleElicitationResponse(rawMessage) {
-		return nil
-	}
-
-	// Check if this is a response to an list roots request
-	if s.handleListRootsResponse(rawMessage) {
-		return nil
 	}
 
 	// Check if this is a tool call that might need sampling (and thus should be processed concurrently)
