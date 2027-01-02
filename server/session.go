@@ -1,7 +1,9 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
 	"maps"
@@ -175,14 +177,7 @@ func (s *MCPServer) RegisterSession(
 	session ClientSession,
 ) error {
 	sessionID := session.SessionID()
-	s.subscriptionsMu.Lock()
-	_, exists := s.sessions.LoadOrStore(sessionID, session)
-	if !exists && !canKeyBySession(session) {
-		s.lastSessionGeneration++
-		s.sessionGenerations[sessionID] = s.lastSessionGeneration
-	}
-	s.subscriptionsMu.Unlock()
-	if exists {
+	if _, exists := s.sessions.LoadOrStore(sessionID, session); exists {
 		return ErrSessionExists
 	}
 	s.hooks.RegisterSession(ctx, session)
@@ -233,31 +228,10 @@ func (s *MCPServer) SendLogMessageToClient(ctx context.Context, notification mcp
 	return s.sendNotificationCore(ctx, session, s.buildLogNotification(notification))
 }
 
-type notificationTarget struct {
-	session    ClientSession
-	generation uint64
-}
-
-func (s *MCPServer) loadNotificationTarget(id string) (notificationTarget, error) {
-	// Capture both values before any session callback can reuse the ID.
-	s.subscriptionsMu.RLock()
-	value, found := s.sessions.Load(id)
-	generation := s.sessionGenerations[id]
-	s.subscriptionsMu.RUnlock()
-	if !found {
-		return notificationTarget{}, ErrSessionNotFound
-	}
-	session, ok := value.(ClientSession)
-	if !ok || !session.Initialized() {
-		return notificationTarget{}, ErrSessionNotInitialized
-	}
-	return notificationTarget{session: session, generation: generation}, nil
-}
-
 func (s *MCPServer) sendNotificationToAllClients(notification mcp.JSONRPCNotification) {
-	s.sessions.Range(func(k, _ any) bool {
-		if target, err := s.loadNotificationTarget(k.(string)); err == nil {
-			_ = s.sendSubscriptionNotification(target, notification)
+	s.sessions.Range(func(k, v any) bool {
+		if session, ok := v.(ClientSession); ok && session.Initialized() {
+			s.broadcastToSession(session, notification)
 		}
 		return true
 	})
@@ -268,45 +242,67 @@ func (s *MCPServer) sendNotificationToAllClients(notification mcp.JSONRPCNotific
 }
 
 func (s *MCPServer) broadcastToSession(session ClientSession, notification mcp.JSONRPCNotification) {
-	_ = s.sendSubscriptionNotification(notificationTarget{session: session}, notification)
+	// From protocol version 2026-07-28 every server-to-client notification is
+	// opt-in: a session that opened a subscriptions/listen stream receives
+	// only the types it asked for (SEP-2575). Sessions that never opened one
+	// are unaffected.
+	var allowed bool
+	notification, allowed = prepareSubscriptionNotification(session, notification)
+	if !allowed {
+		return
+	}
+	if sessionWithStreamableHTTPConfig, ok := session.(SessionWithStreamableHTTPConfig); ok {
+		sessionWithStreamableHTTPConfig.UpgradeToSSEWhenReceiveNotification()
+	}
+	if !queueNotification(context.Background(), session, notification) {
+		// Channel is blocked, if there's an error hook, use it
+		if s.hooks != nil && len(s.hooks.OnError) > 0 {
+			err := ErrNotificationChannelBlocked
+			// Copy hooks pointer to local variable to avoid race condition
+			hooks := s.hooks
+			go func(sessionID string, hooks *Hooks) {
+				defer func() {
+					if r := recover(); r != nil {
+						log.Printf("mcp-go: panic in OnError hook (notification blocked, session %s): %v", sessionID, r)
+					}
+				}()
+				ctx := context.Background()
+				// Use the error hook to report the blocked channel
+				hooks.onError(ctx, nil, "notification", map[string]any{
+					"method":    notification.Method,
+					"sessionID": sessionID,
+				}, fmt.Errorf("notification channel blocked for session %s: %w", sessionID, err))
+			}(session.SessionID(), hooks)
+		}
+	}
 }
 
-func (s *MCPServer) sendSubscriptionNotification(target notificationTarget, notification mcp.JSONRPCNotification) error {
-	session := target.session
-	owned, ok := session.(sessionWithOwnedSubscriptionFilter)
-	if !ok {
-		return s.sendCustomSubscriptionNotification(target, notification)
+func prepareSubscriptionNotification(session ClientSession, notification mcp.JSONRPCNotification) (mcp.JSONRPCNotification, bool) {
+	if filtered, ok := session.(sessionWithOwnedSubscriptionFilter); ok {
+		return filtered.subscriptionNotification(notification)
 	}
-	notification, allowed := owned.subscriptionNotification(notification)
+	return notification, subscriptionAllowsNotification(session, notification.Method)
+}
+
+func (s *MCPServer) sendNotificationToSpecificClient(session ClientSession, notification mcp.JSONRPCNotification) error {
+	allowed := true
+	switch notification.Method {
+	case mcp.MethodNotificationToolsListChanged, mcp.MethodNotificationPromptsListChanged, mcp.MethodNotificationResourcesListChanged:
+		notification, allowed = prepareSubscriptionNotification(session, notification)
+	case mcp.MethodNotificationResourceUpdated:
+		// Custom sessions keep their existing per-resource delivery path.
+		if filtered, ok := session.(sessionWithOwnedSubscriptionFilter); ok {
+			notification, allowed = filtered.subscriptionNotification(notification)
+		}
+	}
 	if !allowed {
 		return nil
 	}
-	return s.enqueueNotification(session.SessionID(), notificationChannel(session), notification)
-}
-
-func (s *MCPServer) sendNotificationToSpecificClient(target notificationTarget, notification mcp.JSONRPCNotification) error {
-	// Acknowledgements and request-scoped notifications bypass the subscription filter.
-	switch notification.Method {
-	case mcp.MethodNotificationToolsListChanged, mcp.MethodNotificationPromptsListChanged,
-		mcp.MethodNotificationResourcesListChanged, mcp.MethodNotificationResourceUpdated:
-		return s.sendSubscriptionNotification(target, notification)
+	// upgrades the client-server communication to SSE stream when the server sends notifications to the client
+	if sessionWithStreamableHTTPConfig, ok := session.(SessionWithStreamableHTTPConfig); ok {
+		sessionWithStreamableHTTPConfig.UpgradeToSSEWhenReceiveNotification()
 	}
-	session := target.session
-	return s.enqueueNotification(session.SessionID(), notificationChannel(session), notification)
-}
-
-func notificationChannel(session ClientSession) chan<- mcp.JSONRPCNotification {
-	if httpSession, ok := session.(SessionWithStreamableHTTPConfig); ok {
-		httpSession.UpgradeToSSEWhenReceiveNotification()
-	}
-	return session.NotificationChannel()
-}
-
-func (s *MCPServer) enqueueNotification(sessionID string, ch chan<- mcp.JSONRPCNotification, notification mcp.JSONRPCNotification) error {
-	select {
-	case ch <- notification:
-		return nil
-	default:
+	if !queueNotification(context.Background(), session, notification) {
 		// Channel is blocked, if there's an error hook, use it
 		if s.hooks != nil && len(s.hooks.OnError) > 0 {
 			err := ErrNotificationChannelBlocked
@@ -324,25 +320,30 @@ func (s *MCPServer) enqueueNotification(sessionID string, ch chan<- mcp.JSONRPCN
 					"method":    notification.Method,
 					"sessionID": sID,
 				}, fmt.Errorf("notification channel blocked for session %s: %w", sID, err))
-			}(sessionID, hooks)
+			}(session.SessionID(), hooks)
 		}
 		return ErrNotificationChannelBlocked
 	}
+	return nil
 }
 
 func (s *MCPServer) SendLogMessageToSpecificClient(sessionID string, notification mcp.LoggingMessageNotification) error {
-	target, err := s.loadNotificationTarget(sessionID)
-	if err != nil {
-		return err
+	sessionValue, ok := s.sessions.Load(sessionID)
+	if !ok {
+		return ErrSessionNotFound
 	}
-	sessionLogging, ok := target.session.(SessionWithLogging)
+	session, ok := sessionValue.(ClientSession)
+	if !ok || !session.Initialized() {
+		return ErrSessionNotInitialized
+	}
+	sessionLogging, ok := session.(SessionWithLogging)
 	if !ok {
 		return ErrSessionDoesNotSupportLogging
 	}
 	if !notification.Params.Level.ShouldSendTo(sessionLogging.GetLogLevel()) {
 		return nil
 	}
-	return s.sendNotificationToSpecificClient(target, s.buildLogNotification(notification))
+	return s.sendNotificationToSpecificClient(session, s.buildLogNotification(notification))
 }
 
 // UnregisterSession removes from storage session that is shut down.
@@ -350,10 +351,7 @@ func (s *MCPServer) UnregisterSession(
 	ctx context.Context,
 	sessionID string,
 ) {
-	s.subscriptionsMu.Lock()
 	sessionValue, ok := s.sessions.LoadAndDelete(sessionID)
-	delete(s.sessionGenerations, sessionID)
-	s.subscriptionsMu.Unlock()
 	if !ok {
 		return
 	}
@@ -362,21 +360,56 @@ func (s *MCPServer) UnregisterSession(
 	}
 }
 
+// newNotification builds a notification from the params object given to one of
+// the SendNotification methods. A "_meta" object among the params becomes the
+// Meta of the notification, because [mcp.NotificationParams] doesn't encode it
+// as one of the AdditionalFields. The params of the caller aren't modified.
+func newNotification(method string, params map[string]any) mcp.JSONRPCNotification {
+	meta := notificationMeta(params["_meta"])
+	if meta != nil {
+		params = maps.Clone(params)
+		delete(params, "_meta")
+	}
+	return mcp.JSONRPCNotification{
+		JSONRPC: mcp.JSONRPC_VERSION,
+		Notification: mcp.Notification{
+			Method: method,
+			Params: mcp.NotificationParams{
+				Meta:             meta,
+				AdditionalFields: params,
+			},
+		},
+	}
+}
+
+// notificationMeta returns a copy of value as a _meta object, because the
+// notification is encoded later and the caller may reuse its map. The copy is
+// made by way of JSON, with numbers intact, so it includes nested values and
+// accepts other types, such as [mcp.Meta]. The result is nil when value doesn't
+// encode as an object.
+func notificationMeta(value any) map[string]any {
+	if value == nil {
+		return nil
+	}
+	data, err := json.Marshal(value)
+	if err != nil {
+		return nil
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	var meta map[string]any
+	if err := decoder.Decode(&meta); err != nil {
+		return nil
+	}
+	return meta
+}
+
 // SendNotificationToAllClients sends a notification to all the currently active clients.
 func (s *MCPServer) SendNotificationToAllClients(
 	method string,
 	params map[string]any,
 ) {
-	notification := mcp.JSONRPCNotification{
-		JSONRPC: mcp.JSONRPC_VERSION,
-		Notification: mcp.Notification{
-			Method: method,
-			Params: mcp.NotificationParams{
-				AdditionalFields: params,
-			},
-		},
-	}
-	s.sendNotificationToAllClients(notification)
+	s.sendNotificationToAllClients(newNotification(method, params))
 }
 
 // newCancelledNotification builds the notifications/cancelled that withdraws
@@ -446,16 +479,7 @@ func (s *MCPServer) SendNotificationToClient(
 	if session == nil || !session.Initialized() {
 		return ErrNotificationNotInitialized
 	}
-	notification := mcp.JSONRPCNotification{
-		JSONRPC: mcp.JSONRPC_VERSION,
-		Notification: mcp.Notification{
-			Method: method,
-			Params: mcp.NotificationParams{
-				AdditionalFields: params,
-			},
-		},
-	}
-	return s.sendNotificationCore(ctx, session, notification)
+	return s.sendNotificationCore(ctx, session, newNotification(method, params))
 }
 
 // SendProgressNotificationToClient sends a progress notification, such as one
@@ -489,24 +513,19 @@ func (s *MCPServer) SendNotificationToSpecificClient(
 	method string,
 	params map[string]any,
 ) error {
-	target, err := s.loadNotificationTarget(sessionID)
-	if err != nil {
-		return err
+	sessionValue, ok := s.sessions.Load(sessionID)
+	if !ok {
+		return ErrSessionNotFound
 	}
-	return s.sendSessionNotification(target, method, params)
+	session, ok := sessionValue.(ClientSession)
+	if !ok || !session.Initialized() {
+		return ErrSessionNotInitialized
+	}
+	return s.sendSessionNotification(session, method, params)
 }
 
-func (s *MCPServer) sendSessionNotification(target notificationTarget, method string, params map[string]any) error {
-	notification := mcp.JSONRPCNotification{
-		JSONRPC: mcp.JSONRPC_VERSION,
-		Notification: mcp.Notification{
-			Method: method,
-			Params: mcp.NotificationParams{
-				AdditionalFields: params,
-			},
-		},
-	}
-	return s.sendNotificationToSpecificClient(target, notification)
+func (s *MCPServer) sendSessionNotification(session ClientSession, method string, params map[string]any) error {
+	return s.sendNotificationToSpecificClient(session, newNotification(method, params))
 }
 
 // AddSessionTool adds a tool for a specific session

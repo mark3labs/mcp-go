@@ -404,7 +404,11 @@ func TestInputSamplingPreservesStructuredContent(t *testing.T) {
 
 			var response InputResponse
 			require.NoError(t, json.Unmarshal([]byte(message), &response))
+			require.NoError(t, response.DecodeFor(MethodListRoots))
+			require.NotNil(t, response.Roots)
 			require.NoError(t, response.DecodeFor(MethodSamplingCreateMessage))
+			assert.Nil(t, response.Roots)
+			require.NotNil(t, response.Sampling)
 			encoded, err = json.Marshal(response)
 			require.NoError(t, err)
 			assert.Contains(t, string(encoded), `"id":9007199254740993`)

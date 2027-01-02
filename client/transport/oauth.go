@@ -73,10 +73,10 @@ type OAuthConfig struct {
 	// return ErrPKCERequired for an empty code challenge or code verifier.
 	PKCEEnabled bool
 	// SkipIssuerMetadataValidation turns off the check that authorization
-	// server metadata found through protected resource metadata declares the
-	// issuer it was requested for (RFC 8414 §3.3). Turning it off weakens
-	// security; it is meant only for authorization servers known to publish
-	// a mismatched issuer.
+	// server metadata found through protected resource metadata, or at the root
+	// of the MCP server's host, declares the issuer it was requested for (RFC
+	// 8414 §3.3). Turning it off weakens security; it is meant only for
+	// authorization servers known to publish a mismatched issuer.
 	SkipIssuerMetadataValidation bool
 	// HTTPClient is an optional HTTP client to use for requests.
 	// If nil, a default HTTP client with a 30 second timeout is used. It
@@ -739,7 +739,7 @@ func (h *OAuthHandler) validateAdvertisedPRMURL(candidate string) error {
 	}
 	// url.Parse accepts relative references (empty Scheme and Host)
 	// without error. Reject those explicitly so two empty values do not
-	// EqualFold-match each other and bypass origin validation.
+	// match each other and bypass origin validation.
 	if base.Scheme == "" || base.Host == "" {
 		return fmt.Errorf("base URL %q is not absolute (missing scheme or host)", baseURL)
 	}
@@ -750,11 +750,8 @@ func (h *OAuthHandler) validateAdvertisedPRMURL(candidate string) error {
 	if parsed.Scheme == "" || parsed.Host == "" {
 		return fmt.Errorf("advertised PRM URL %q is not absolute (missing scheme or host)", candidate)
 	}
-	if !strings.EqualFold(parsed.Scheme, base.Scheme) {
-		return fmt.Errorf("advertised PRM URL scheme %q does not match base %q", parsed.Scheme, base.Scheme)
-	}
-	if !strings.EqualFold(parsed.Host, base.Host) {
-		return fmt.Errorf("advertised PRM URL host %q does not match base %q", parsed.Host, base.Host)
+	if !sameOrigin(parsed, base) {
+		return fmt.Errorf("advertised PRM URL origin %s://%s does not match base %s://%s", parsed.Scheme, parsed.Host, base.Scheme, base.Host)
 	}
 	return nil
 }
@@ -1033,6 +1030,7 @@ func (h *OAuthHandler) fetchServerMetadata(ctx context.Context) (metadataDiscove
 	authServerMetadataURL := h.config.AuthServerMetadataURL
 	protectedResourceMetadataURL := h.config.ProtectedResourceMetadataURL
 	validateIssuer := !h.config.SkipIssuerMetadataValidation
+	serverURL := h.baseURL
 	baseURL, baseURLErr := h.extractBaseURL()
 	h.metadataMu.Unlock()
 
@@ -1042,7 +1040,7 @@ func (h *OAuthHandler) fetchServerMetadata(ctx context.Context) (metadataDiscove
 		if err != nil {
 			return metadataDiscoveryResult{}, err
 		}
-		return metadataDiscoveryResult{metadata: metadata}, nil
+		return metadataDiscoveryResult{metadata: metadata, resourceURL: configuredResourceURL(serverURL)}, nil
 	}
 
 	// Always extract base URL for fallback scenarios
@@ -1083,12 +1081,24 @@ func (h *OAuthHandler) fetchServerMetadata(ctx context.Context) (metadataDiscove
 	defer resp.Body.Close()
 
 	var protectedResource OAuthProtectedResource
+	found := resp.StatusCode == http.StatusOK
+	if found {
+		if err := json.NewDecoder(newBoundedReader(resp.Body, maxOAuthBodyBytes)).Decode(&protectedResource); err != nil {
+			return metadataDiscoveryResult{}, fmt.Errorf("failed to decode protected resource response: %w", err)
+		}
+		// A host may answer unknown paths with JSON such as {}. At a URL the
+		// server didn't advertise, a document that names neither a resource nor
+		// an authorization server therefore counts as no document.
+		if !explicitMetadataURL && protectedResource.Resource == "" && len(protectedResource.AuthorizationServers) == 0 {
+			found = false
+		}
+	}
 
 	// If we can't get the protected resource metadata, try OAuth Authorization Server discovery.
 	// However, if the resource_metadata URL was explicitly provided (via RFC 9728), don't
 	// fall back to baseURL-derived discovery — the server specifically indicated where to
 	// find metadata, so falling back would mask the signal.
-	if resp.StatusCode != http.StatusOK {
+	if !found {
 		if explicitMetadataURL {
 			return metadataDiscoveryResult{}, fmt.Errorf("protected resource metadata discovery failed for explicit URL %q: status %d", protectedResourceURL, resp.StatusCode)
 		}
@@ -1100,9 +1110,14 @@ func (h *OAuthHandler) fetchServerMetadata(ctx context.Context) (metadataDiscove
 				// Intermediate fetch errors are intentionally discarded so the caller
 				// can fall through to the next candidate URL, mirroring the prior
 				// behavior where metadataFetchErr was cleared on the first success.
-				if metadata, _ := h.fetchMetadataFromURL(ctx, u); metadata != nil {
+				// A host may also answer unknown paths with JSON such as {}. No
+				// later step accepts metadata without an issuer, so skip that too.
+				if metadata, _ := h.fetchMetadataFromURL(ctx, u); metadata != nil && metadata.Issuer != "" {
 					return metadataDiscoveryResult{metadata: metadata}, nil
 				}
+			}
+			if metadata := h.fetchRootServerMetadata(ctx, baseURL, validateIssuer); metadata != nil {
+				return metadataDiscoveryResult{metadata: metadata}, nil
 			}
 			// The errors discarded above may come from a caller that gave up.
 			// Default endpoints are kept, so they must not stand in for that.
@@ -1117,8 +1132,6 @@ func (h *OAuthHandler) fetchServerMetadata(ctx context.Context) (metadataDiscove
 			return metadataDiscoveryResult{metadata: metadata}, nil
 		}
 		protectedResource = *rootResource
-	} else if err := json.NewDecoder(newBoundedReader(resp.Body, maxOAuthBodyBytes)).Decode(&protectedResource); err != nil {
-		return metadataDiscoveryResult{}, fmt.Errorf("failed to decode protected resource response: %w", err)
 	}
 
 	// RFC 9728 §3.3/§7.3: the resource identifier a protected resource
@@ -1220,6 +1233,28 @@ func (h *OAuthHandler) fetchServerMetadata(ctx context.Context) (metadataDiscove
 	return metadataDiscoveryResult{metadata: metadata, resourceURL: resourceURL}, nil
 }
 
+// configuredResourceURL returns the RFC 8707 resource indicator for the MCP
+// server at serverURL when the authorization server is configured and no
+// protected resource metadata names the resource. The host is in lower case and
+// a bare origin has no trailing slash, as in the canonical URI of the MCP
+// authorization spec. Only ASCII letters are lowercased, as in origin, and the
+// port and an IPv6 zone identifier are kept as they are. Credentials and the
+// query are left out, because the indicator is sent to the authorization
+// server. It returns "" when serverURL is not an absolute URL.
+func configuredResourceURL(serverURL string) string {
+	u, err := url.Parse(serverURL)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return ""
+	}
+	// A parsed host contains "%" only before an IPv6 zone identifier.
+	address, _, _ := strings.Cut(u.Host, "%")
+	resource := url.URL{Scheme: u.Scheme, Host: asciiLower(address) + u.Host[len(address):]}
+	if u.Path != "/" {
+		resource.Path, resource.RawPath = u.Path, u.RawPath
+	}
+	return resource.String()
+}
+
 // fetchRootProtectedResource fetches the protected resource metadata at the
 // root of baseURL's origin, the second well-known URI the MCP authorization
 // spec has clients try. triedURL is the one already requested; nothing is
@@ -1275,6 +1310,48 @@ func (h *OAuthHandler) fetchRootProtectedResource(ctx context.Context, baseURL, 
 	return &doc
 }
 
+// fetchRootServerMetadata fetches the authorization server metadata at the root
+// of baseURL's origin. Protocol version 2025-03-26 discards the path of the MCP
+// server URL to find it. Nothing is fetched when baseURL has no path, because
+// its own discovery URLs are the ones at the root.
+//
+// RFC 8414 §3.3: the issuer in the document must be the one its URL was built
+// from, which is the origin here. Without the check, whoever controls the root
+// could name the issuer of a token that was issued elsewhere and receive its
+// refresh token. A document that names another issuer is skipped, not an error,
+// because a host may serve another server's metadata at its root.
+func (h *OAuthHandler) fetchRootServerMetadata(ctx context.Context, baseURL string, validateIssuer bool) *AuthServerMetadata {
+	u, err := url.Parse(baseURL)
+	if err != nil || strings.Trim(u.Path, "/") == "" {
+		return nil
+	}
+	root := &url.URL{Scheme: u.Scheme, Host: u.Host}
+	for _, metadataURL := range authorizationServerMetadataURLs(root.String()) {
+		metadata, _ := h.fetchMetadataFromURL(ctx, metadataURL)
+		if metadata == nil || metadata.Issuer == "" {
+			continue
+		}
+		if validateIssuer && !issuerIsRoot(metadata.Issuer, root) {
+			continue
+		}
+		return metadata
+	}
+	return nil
+}
+
+// issuerIsRoot reports whether issuer names root, the origin of an MCP server,
+// and nothing beyond it. Only the origin is normalized (via sameOrigin), since
+// root is spelled the way the application configured it. A path or userinfo
+// makes it another issuer, and an issuer has no query or fragment (RFC 8414
+// §2). A single trailing slash is ignored.
+func issuerIsRoot(issuer string, root *url.URL) bool {
+	u, err := url.Parse(issuer)
+	if err != nil || !sameOrigin(u, root) {
+		return false
+	}
+	return (u.Path == "" || u.Path == "/") && u.User == nil && !strings.ContainsAny(issuer, "?#")
+}
+
 // buildWellKnownURL constructs a well-known discovery URL by inserting the
 // given suffix between the authority and path of baseURL (RFC 8414 §3 /
 // RFC 9728 path-insertion semantics).
@@ -1299,13 +1376,11 @@ func buildWellKnownURL(baseURL string, suffix string) (string, error) {
 
 // resourceComponentsEqual reports whether two parsed resource identifiers
 // agree on every component an RFC 9728 §3.3 binding check compares outside
-// the path: scheme and host case-insensitively per RFC 3986 §3.1 / §3.2.2,
-// and query, fragment, and userinfo, which are significant.
+// the path: origin (via sameOrigin, avoiding Unicode case-folding mismatches
+// and normalizing default ports and IP literals), plus query, fragment, and
+// userinfo, which are significant.
 func resourceComponentsEqual(a, b *url.URL) bool {
-	if !strings.EqualFold(a.Scheme, b.Scheme) {
-		return false
-	}
-	if !strings.EqualFold(a.Host, b.Host) {
+	if !sameOrigin(a, b) {
 		return false
 	}
 	if a.RawQuery != b.RawQuery {

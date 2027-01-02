@@ -93,6 +93,9 @@ s.AddTaskTools(
 )
 ```
 
+Use `s.DeleteTools(tool1.Name, tool2.Name)` to remove these tools from the server.
+This stops new calls to the removed tools. Tasks that already started can still finish and return results.
+
 ## Handler Signature
 
 Task tool handlers use a dedicated function type that returns `*mcp.CreateTaskResult` instead of the regular `*mcp.CallToolResult`:

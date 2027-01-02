@@ -315,6 +315,8 @@ func WithHTTPServer(srv *http.Server) SSEOption {
 	}
 }
 
+// WithKeepAliveInterval turns on keep-alive pings and sets how often they are
+// sent. No pings are sent when the interval is zero or negative.
 func WithKeepAliveInterval(keepAliveInterval time.Duration) SSEOption {
 	return func(s *SSEServer) {
 		s.keepAlive = true
@@ -670,7 +672,7 @@ func (s *SSEServer) handleSSE(w http.ResponseWriter, r *http.Request) {
 	}()
 
 	// Start keep alive : ping
-	if s.keepAlive {
+	if s.keepAlive && s.keepAliveInterval > 0 {
 		go func() {
 			ticker := time.NewTicker(s.keepAliveInterval)
 			defer ticker.Stop()

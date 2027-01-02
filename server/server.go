@@ -214,9 +214,11 @@ func (e *requestError) Error() string {
 }
 
 func (e *requestError) ToJSONRPCError() mcp.JSONRPCError {
-	message := e.err.Error()
+	var message string
 	if e.message != nil {
 		message = *e.message
+	} else {
+		message = e.err.Error()
 	}
 	return mcp.JSONRPCError{
 		JSONRPC: mcp.JSONRPC_VERSION,
@@ -291,11 +293,6 @@ type MCPServer struct {
 	toolResultSizeLimit          int
 	sessions                     sync.Map
 	listenSessions               sync.Map // see registerListenSession
-	subscriptionsMu              sync.RWMutex
-	subscriptions                map[subscriptionKey][]*listenRegistration
-	resolvingSubscriptions       map[*listenRegistration]pendingSubscription
-	sessionGenerations           map[string]uint64
-	lastSessionGeneration        uint64
 	hooks                        *Hooks
 	taskHooks                    *TaskHooks
 	tasks                        map[string]*taskEntry
@@ -822,9 +819,6 @@ func NewMCPServer(
 		name:                       name,
 		version:                    version,
 		notificationHandlers:       make(map[string]NotificationHandlerFunc),
-		subscriptions:              make(map[subscriptionKey][]*listenRegistration),
-		resolvingSubscriptions:     make(map[*listenRegistration]pendingSubscription),
-		sessionGenerations:         make(map[string]uint64),
 		tasks:                      make(map[string]*taskEntry),
 		expiredTasks:               make(map[string]time.Time),
 		promptCompletionProvider:   &DefaultPromptCompletionProvider{},
@@ -1339,13 +1333,17 @@ func (s *MCPServer) ListTools() map[string]*ServerTool {
 	return toolsCopy
 }
 
-// DeleteTools removes tools from the server
+// DeleteTools removes regular and task tools from the server by name.
+// Tasks already created by these tools continue to run.
 func (s *MCPServer) DeleteTools(names ...string) {
 	s.toolsMu.Lock()
 	var exists bool
 	for _, name := range names {
-		if _, ok := s.tools[name]; ok {
+		_, regular := s.tools[name]
+		_, task := s.taskTools[name]
+		if regular || task {
 			delete(s.tools, name)
+			delete(s.taskTools, name)
 			s.toolNames = nil
 			delete(s.toolHeaderBindings, name)
 			exists = true
@@ -1569,6 +1567,7 @@ func (s *MCPServer) handleSubscribe(
 					id:   id,
 					code: resourceNotFoundCode(ctx),
 					err:  err,
+					data: resourceNotFoundData(request.Params.URI),
 				}
 			}
 		case SessionWithResourceSubscriptions:
@@ -2020,6 +2019,7 @@ func (s *MCPServer) handleReadResource(
 			request.Params.URI,
 			ErrResourceNotFound,
 		),
+		data: resourceNotFoundData(request.Params.URI),
 	}
 }
 
@@ -3200,8 +3200,8 @@ func (s *MCPServer) createTask(ctx context.Context, taskID string, toolName stri
 		}()
 	}
 
-	// Start TTL cleanup if specified
-	if ttl != nil && *ttl > 0 {
+	// Start TTL cleanup if specified and representable by time.Duration.
+	if ttl != nil && *ttl > 0 && *ttl <= maxTaskTTLMilliseconds {
 		go s.scheduleTaskCleanup(taskID, entry, *ttl)
 	}
 
@@ -3308,6 +3308,12 @@ func (s *MCPServer) listTasks(ctx context.Context) []mcp.Task {
 
 // completeTask marks a task as completed with the given result.
 func (s *MCPServer) completeTask(entry *taskEntry, result any, err error) {
+	// Error may panic, so call it before taking the lock.
+	var statusMessage string
+	if err != nil {
+		statusMessage = err.Error()
+	}
+
 	s.tasksMu.Lock()
 
 	// Guard against double completion
@@ -3321,7 +3327,7 @@ func (s *MCPServer) completeTask(entry *taskEntry, result any, err error) {
 
 	if err != nil {
 		entry.task.Status = mcp.TaskStatusFailed
-		entry.task.StatusMessage = err.Error()
+		entry.task.StatusMessage = statusMessage
 		entry.resultErr = err
 	} else {
 		entry.task.Status = mcp.TaskStatusCompleted
@@ -3415,10 +3421,17 @@ func (s *MCPServer) cancelTaskEntry(ctx context.Context, entry *taskEntry, messa
 	return nil
 }
 
+// maxTaskTTLMilliseconds is the largest task TTL in milliseconds that can be
+// represented by time.Duration without overflowing (~292 years).
+const maxTaskTTLMilliseconds = int64(1<<63-1) / int64(time.Millisecond)
+
 // scheduleTaskCleanup cancels unfinished task execution and removes the task from
 // storage after its TTL expires so clients have the full TTL window to retrieve results.
 // It only performs cleanup if the stored task entry matches expected.
 func (s *MCPServer) scheduleTaskCleanup(taskID string, expected *taskEntry, ttlMs int64) {
+	if ttlMs > maxTaskTTLMilliseconds {
+		return
+	}
 	time.Sleep(time.Duration(ttlMs) * time.Millisecond)
 
 	var cancel context.CancelFunc
@@ -3454,11 +3467,12 @@ func (s *MCPServer) sendTaskStatusNotification(entry *taskEntry, task mcp.Task) 
 	}
 	// Resolve the destination once. Even if Listen returns after this lookup,
 	// the selected queue belongs to the original listener.
-	target, err := s.loadNotificationTarget(entry.sessionID)
-	if err != nil {
+	value, _ := s.sessions.Load(entry.sessionID)
+	session, ok := value.(ClientSession)
+	if !ok || !session.Initialized() {
 		return
 	}
-	if listener, _ := target.session.(*stdioListener); listener != entry.stdioOwner {
+	if listener, _ := session.(*stdioListener); listener != entry.stdioOwner {
 		return
 	}
 
@@ -3481,7 +3495,7 @@ func (s *MCPServer) sendTaskStatusNotification(entry *taskEntry, task mcp.Task) 
 		taskMap["pollInterval"] = *task.PollInterval
 	}
 
-	_ = s.sendSessionNotification(target, mcp.MethodNotificationTasksStatus, taskMap)
+	_ = s.sendSessionNotification(session, mcp.MethodNotificationTasksStatus, taskMap)
 }
 
 // getSessionID extracts the session ID from the context.

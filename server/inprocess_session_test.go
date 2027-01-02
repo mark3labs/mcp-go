@@ -36,8 +36,7 @@ func TestInProcessSession_SubscriptionFilter(t *testing.T) {
 	session := NewInProcessSession("subscription-test", nil)
 	_, active := session.SubscriptionFilter()
 	require.False(t, active)
-	toolsChanged := mcp.Notification{Method: mcp.MethodNotificationToolsListChanged}
-	require.True(t, subscriptionAllowsNotification(session, toolsChanged))
+	require.True(t, subscriptionAllowsNotification(session, mcp.MethodNotificationToolsListChanged))
 
 	filter := mcp.SubscriptionFilter{ResourceSubscriptions: []string{"file:///watched"}}
 	session.SetSubscriptionFilter(filter)
@@ -45,7 +44,7 @@ func TestInProcessSession_SubscriptionFilter(t *testing.T) {
 	got, active := session.SubscriptionFilter()
 	require.True(t, active, "a resource-only subscription is active")
 	require.Equal(t, []string{"file:///watched"}, got.ResourceSubscriptions)
-	require.False(t, subscriptionAllowsNotification(session, toolsChanged))
+	require.False(t, subscriptionAllowsNotification(session, mcp.MethodNotificationToolsListChanged))
 
 	got.ResourceSubscriptions[0] = "file:///snapshot-mutation"
 	got, _ = session.SubscriptionFilter()
