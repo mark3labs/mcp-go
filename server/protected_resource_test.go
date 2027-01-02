@@ -71,6 +71,41 @@ func TestProtectedResourceMetadataPath(t *testing.T) {
 			resource: "/mcp",
 			want:     "/.well-known/oauth-protected-resource",
 		},
+		{
+			name:     "leading parent traversal cannot escape well-known prefix",
+			resource: "https://mcp.example.com/../../admin",
+			want:     "/.well-known/oauth-protected-resource/admin",
+		},
+		{
+			name:     "single parent segment falls back to base path",
+			resource: "https://mcp.example.com/..",
+			want:     "/.well-known/oauth-protected-resource",
+		},
+		{
+			name:     "nested parent traversal stays under well-known prefix",
+			resource: "https://mcp.example.com/mcp/../../other",
+			want:     "/.well-known/oauth-protected-resource/other",
+		},
+		{
+			name:     "excessive parent traversal does not collapse to root",
+			resource: "https://mcp.example.com/mcp/../../../",
+			want:     "/.well-known/oauth-protected-resource",
+		},
+		{
+			name:     "percent-encoded dot segments cannot escape well-known prefix",
+			resource: "https://mcp.example.com/%2e%2e/%2e%2e/admin",
+			want:     "/.well-known/oauth-protected-resource/admin",
+		},
+		{
+			name:     "percent-encoded dot segments alongside encoded slash stay under well-known prefix",
+			resource: "https://mcp.example.com/%2e%2e/%2E%2E/acme%2Fcorp/mcp",
+			want:     "/.well-known/oauth-protected-resource/acme%2Fcorp/mcp",
+		},
+		{
+			name:     "current-directory segment is normalized",
+			resource: "https://mcp.example.com/api/./mcp",
+			want:     "/.well-known/oauth-protected-resource/api/mcp",
+		},
 	}
 
 	for _, tt := range tests {
@@ -349,4 +384,33 @@ func TestSSEServer_WithoutProtectedResourceMetadata_WellKnown404(t *testing.T) {
 	defer resp.Body.Close()
 
 	assert.Equal(t, http.StatusNotFound, resp.StatusCode)
+}
+
+func TestStreamableHTTPServer_WithProtectedResourceMetadata_DotSegmentsStayUnderWellKnown(t *testing.T) {
+	mcpSrv := server.NewMCPServer("test", "1.0.0")
+	cfg := server.ProtectedResourceMetadataConfig{
+		Resource:             "https://mcp.example.com/../../mcp",
+		AuthorizationServers: []string{"https://auth.example.com"},
+	}
+
+	httpSrv := server.NewStreamableHTTPServer(mcpSrv,
+		server.WithProtectedResourceMetadata(cfg),
+		server.WithDisableStreaming(true),
+	)
+	ts := httptest.NewServer(httpSrv)
+	defer ts.Close()
+
+	// Metadata must stay under /.well-known/oauth-protected-resource/mcp.
+	resp, err := http.Get(ts.URL + "/.well-known/oauth-protected-resource/mcp")
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Equal(t, "application/json", resp.Header.Get("Content-Type"))
+
+	// The /mcp endpoint itself must not be hijacked to serve metadata.
+	resp2, err := http.Get(ts.URL + "/mcp")
+	require.NoError(t, err)
+	defer resp2.Body.Close()
+	assert.NotEqual(t, "application/json", resp2.Header.Get("Content-Type"),
+		"dot segments in resource path must not hijack /mcp to serve PRM")
 }

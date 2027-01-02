@@ -103,11 +103,24 @@ func ProtectedResourceMetadataPath(resource string) string {
 	if err != nil || !u.IsAbs() || u.Host == "" {
 		return WellKnownProtectedResourcePath
 	}
-	p := strings.Trim(u.EscapedPath(), "/")
+	p := normalizeResourcePath(u.EscapedPath())
 	if p == "" {
 		return WellKnownProtectedResourcePath
 	}
-	return path.Join(WellKnownProtectedResourcePath, p)
+	return WellKnownProtectedResourcePath + "/" + p
+}
+
+// normalizeResourcePath resolves dot segments (including percent-encoded
+// forms such as %2e and %2e%2e) within an escaped URL path so they stay
+// bounded to the resource's root rather than escaping the well-known prefix.
+func normalizeResourcePath(escaped string) string {
+	segments := strings.Split(escaped, "/")
+	for i, seg := range segments {
+		if unescaped, err := url.PathUnescape(seg); err == nil && (unescaped == "." || unescaped == "..") {
+			segments[i] = unescaped
+		}
+	}
+	return strings.Trim(path.Clean("/"+strings.Join(segments, "/")), "/")
 }
 
 // matchProtectedResourceMetadataPath compares escaped paths segment by segment,
